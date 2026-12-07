@@ -6,7 +6,7 @@ PgInline aims to embed the original PostgreSQL engine directly into a .NET proce
 
 Regular .NET JIT execution is the default; Native AOT is an additional target. PgInline exposes its own API, not an ADO.NET provider.
 
-**Status:** Experimental native PostgreSQL proof of concept. The default native build remains an ABI probe. The engine-enabled Linux x64 experiment has not yet been validated. It requires a preinitialized database and supports only one engine lifetime per process.
+**Status:** Experimental native PostgreSQL proof of concept. The default native build remains an ABI probe. The engine-enabled Linux x64 JIT smoke test has passed in CI. It requires a preinitialized database and supports only one engine lifetime per process.
 
 ## Layout
 
@@ -62,3 +62,9 @@ bash scripts/smoke-linux-x64.sh
 ```
 
 The script verifies the checksum of a pinned native PostgreSQL archive from pglite-rs, links it into a shared library, prepares a fresh database with upstream initdb, and runs the .NET JIT smoke test. SQL execution uses memory buffers through P/Invoke. No database server is started for the managed test. In-process creation of a fresh database, other platforms, Native AOT execution, extensions, and lifecycle safety remain unverified. See [native experiment](docs/native-poc.md).
+
+## License and releases
+
+PgInline's own code is licensed under the [MIT License](LICENSE). PostgreSQL and other third-party components remain subject to their own licenses. Native redistribution requires the corresponding license notices.
+
+See [NuGet release workflow](docs/nuget-publishing.md) for Trusted Publishing setup. The current proof of concept is not a distributable native NuGet package yet.

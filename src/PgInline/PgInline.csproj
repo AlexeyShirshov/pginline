@@ -3,6 +3,18 @@
     <IsAotCompatible>true</IsAotCompatible>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>true</IsPackable>
+    <PackageId>PgInline</PackageId>
+    <Authors>Alexey Shirshov</Authors>
     <Description>Native in-process PostgreSQL for .NET.</Description>
+    <PackageTags>postgresql;embedded;database;dotnet;native-aot</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/AlexeyShirshov/pginline</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/AlexeyShirshov/pginline</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>
