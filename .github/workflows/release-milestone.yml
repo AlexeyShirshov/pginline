@@ -98,8 +98,44 @@ jobs:
           path: ${{ runner.temp }}/pginline-release-smoke.log
           if-no-files-found: warn
 
-  create-release:
+  generate-notes:
     needs: [resolve, build-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      summary: ${{ steps.notes.outputs.summary }}
+
+    steps:
+      - name: Checkout trusted merged automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Generate optional release notes (read-only)
+        id: notes
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          VERIFIED_COMMIT: ${{ needs.resolve.outputs.commit }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'openrouter/free' }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_RELEASE_NOTES_MODEL: ${{ vars.OPENCODE_RELEASE_NOTES_MODEL || 'opencode/deepseek-v4.1-flash-free' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_RELEASE_NOTES_MODEL: ${{ vars.HF_RELEASE_NOTES_MODEL || 'Qwen/Qwen3-Coder-Next:cheapest' }}
+        run: python3 scripts/release_milestone.py generate --pr "$RELEASE_PR" --commit "$VERIFIED_COMMIT"
+
+  create-release:
+    needs: [resolve, build-test, generate-notes]
+    # Notes are optional even if the whole read-only notes job fails. Never
+    # bypass the actual release build and test gate or a cancelled workflow.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.build-test.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -119,10 +155,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
           VERIFIED_COMMIT: ${{ needs.resolve.outputs.commit }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'openrouter/free' }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_RELEASE_NOTES_MODEL: ${{ vars.HF_RELEASE_NOTES_MODEL || 'Qwen/Qwen3-Coder-Next:cheapest' }}
+          RELEASE_NOTES_B64: ${{ needs.generate-notes.outputs.summary }}
         run: python3 scripts/release_milestone.py prepare --pr "$RELEASE_PR" --commit "$VERIFIED_COMMIT"
 
       - name: Close milestone and issues
