@@ -218,6 +218,28 @@ int main(int argc, char **argv)
     rc = pginline_exchange(invalid, sizeof(invalid), &out);
     check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Invalid-frame error missing");
     pginline_free(out.data);
+    const uint8_t extended[] = {
+        80, 0, 0, 0, 26, 0, 83, 69, 76, 69, 67, 84, 32, 36, 49, 58, 58, 105, 110, 116, 0, 0, 1, 0, 0, 0, 23,
+        66, 0, 0, 0, 22, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 4, 0, 0, 0, 42, 0, 0,
+        68, 0, 0, 0, 6, 80, 0,
+        69, 0, 0, 0, 9, 0, 0, 0, 0, 0,
+        83, 0, 0, 0, 4
+    };
+    rc = pginline_exchange(extended, sizeof(extended) - 5, &out);
+    check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Missing Sync was accepted");
+    pginline_free(out.data);
+    uint8_t malformed[sizeof(extended)];
+    memcpy(malformed, extended, sizeof(extended));
+    malformed[28] = 0xff; /* impossible Bind frame length */
+    rc = pginline_exchange(malformed, sizeof(malformed), &out);
+    check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Malformed Bind frame was accepted");
+    pginline_free(out.data);
+    rc = pginline_exchange(extended, sizeof(extended), &out);
+    ok(rc, out);
+    const uint8_t row[] = {'D',0,0,0,12,0,1,0,0,0,2,'4','2'};
+    check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Native binary Bind did not return 42");
+    pginline_free(out.data);
+    puts("PASS: extended-frame-validation");
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();

@@ -24,7 +24,7 @@ public sealed class PgParameter
 
     public static PgParameter Null(PgType type) => Null((uint)type);
     public static PgParameter Null(uint typeOid) => new(typeOid, PgFormat.Text, null);
-    public static PgParameter Inferred(string? value) => FromText(0, value);
+    public static PgParameter Inferred(string? value) => FromText(0u, value);
     public static PgParameter FromText(PgType type, string? value) => FromText((uint)type, value);
     public static PgParameter FromText(uint typeOid, string? value)
     {

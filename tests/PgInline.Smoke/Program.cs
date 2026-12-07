@@ -136,6 +136,8 @@ internal static class Program
         Console.WriteLine("PASS: sql-error-recovery");
         Console.WriteLine("PASS: managed-diagnostic-lifetime");
 
+        ParameterSmoke.Run(db);
+
         // A different managed task must continue relative I/O while the native
         // worker performs queries. The same opening thread also checks cwd.
         probe.CheckRelativeFile();
@@ -154,7 +156,7 @@ internal static class Program
                 for (int i = 0; i < 20; i++)
                 {
                     int value = worker * 100 + i;
-                    Require(db.Query($"SELECT {value}").Rows[0][0] == value.ToString(CultureInfo.InvariantCulture),
+                    Require(db.Scalar<int>("SELECT $1", PgParameter.Int32(value)) == value,
                         "Cross-thread query result was corrupted.");
                 }
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
@@ -178,7 +180,7 @@ internal static class Program
         // Dispose from another caller thread; buffered results remain valid.
         Task.Factory.StartNew(db.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning,
             TaskScheduler.Default).GetAwaiter().GetResult();
-        Require(result.Rows[0][0] == "42", "Buffered result lifetime was lost during disposal.");
+        Require(result.Rows[0][0] == "42" && result.Get<int>(0, 0) == 42, "Buffered result lifetime was lost during disposal.");
         db.Dispose();
         ExpectFailure<ObjectDisposedException>(() => db.Query("SELECT 1"));
         ExpectFailure<InvalidOperationException>(() => PgInline.Open(blockedPath));

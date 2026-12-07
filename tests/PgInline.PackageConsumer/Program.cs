@@ -43,6 +43,18 @@ catch (PgSqlException ex)
     Require(ex.SqlState == "23505", "Incorrect SQLSTATE.");
 }
 Require(db.Query("SELECT count(*) FROM package_probe").Rows[0][0] == "1", "Recovery failed.");
+using (var statement = db.Prepare("SELECT id, $2::text AS label FROM package_probe WHERE id=$1",
+           PgType.Int32, PgType.Text))
+{
+    var bound = statement.Query(PgParameter.Int32(42), PgParameter.Text("Привет ' ; --"));
+    Require(bound.Get<int>(0, 0) == 42 && bound.Get<string>(0, 1) == "Привет ' ; --" &&
+            bound.Fields[0].TypeOid == 23, "Installed package failed native prepared binding/typed result.");
+    Require(statement.Query(PgParameter.Int32(-1), PgParameter.Text(null)).Rows.Count == 0,
+            "Installed package failed rebind.");
+}
+Require(db.Scalar<Guid>("SELECT $1", PgParameter.Uuid(Guid.Empty)) == Guid.Empty,
+        "Installed package failed binary UUID binding.");
+Console.WriteLine("PASS: package-parameterized-consumer");
 
 if (mode == "write")
 {

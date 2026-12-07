@@ -102,8 +102,18 @@ public sealed class PgInline : IDisposable
         {
             EnsureUsable();
             string name = "pginline_" + checked(++_nextStatement).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var reply = Exchange(WireRequest.Prepare(name, sql, parameterTypeOids), ReplyKind.Prepare);
-            return new PgPreparedStatement(this, name, reply.ParameterOids!);
+            try
+            {
+                var reply = Exchange(WireRequest.Prepare(name, sql, parameterTypeOids), ReplyKind.Prepare);
+                return new PgPreparedStatement(this, name, reply.ParameterOids!);
+            }
+            catch (PgSqlException)
+            {
+                // Parse might have registered a name before Describe failed.
+                // PostgreSQL Close of a missing statement is also harmless.
+                _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+                throw;
+            }
         }
     }
 
