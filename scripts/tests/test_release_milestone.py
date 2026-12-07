@@ -341,6 +341,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.api.milestones[0]["state"], "closed")
         self.assertIsNotNone(self.api.ref)
 
+    def test_installation_notes_use_exact_tag_version(self):
+        for tag in ("v0.1.1", "v0.2.0-alpha.2"):
+            with self.subTest(tag=tag):
+                version = tag[1:]
+                notes = release.installation_notes(tag)
+                self.assertIn(f"https://www.nuget.org/packages/PgInline/{version}", notes)
+                self.assertIn(f"dotnet add package PgInline --version {version}", notes)
+                self.assertIn(f"Install-Package PgInline -Version {version}", notes)
+                self.assertIn(f"Update-Package PgInline -Version {version}", notes)
+                self.assertIn("once this exact version", notes)
+        with self.assertRaises(release.ReleaseError):
+            release.installation_notes("latest")
+
     def test_finalize_is_idempotent(self):
         release.prepare(self.api, 40)
         release.finalize(self.api, TAG, COMMIT)
@@ -349,6 +362,7 @@ class ReleaseTests(unittest.TestCase):
         body = self.api.writes[-1][1]["body"]
         self.assertTrue(body.startswith(notes))
         self.assertIn("NuGet publishing runs independently", body)
+        self.assertIn(release.installation_notes(TAG), body)
         self.assertNotIn(release.METADATA_PREFIX, body)
         self.api.writes.clear()
         release.finalize(self.api, TAG, COMMIT)

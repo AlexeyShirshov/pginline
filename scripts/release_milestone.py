@@ -509,6 +509,27 @@ def close_milestone(api, tag, commit):
         print(f"Milestone {current['title']} already closed")
 
 
+def installation_notes(tag):
+    """Deterministic NuGet instructions for the exact release version."""
+    require(TAG.fullmatch(tag) is not None, "Invalid release tag")
+    version = tag[1:]
+    return (
+        "\n## Installation and upgrade\n\n"
+        f"NuGet: [PgInline {version}](https://www.nuget.org/packages/PgInline/{version}).\n\n"
+        "NuGet publishing runs independently. This GitHub release does not certify "
+        "NuGet package availability. Use the commands below once this exact version "
+        "is published to NuGet.\n\n"
+        "### .NET CLI\n\n"
+        "Run from the target project directory to install PgInline or update an existing reference:\n\n"
+        f"```bash\ndotnet add package PgInline --version {version}\n```\n\n"
+        "### Visual Studio Package Manager Console\n\n"
+        "Install:\n\n"
+        f"```powershell\nInstall-Package PgInline -Version {version}\n```\n\n"
+        "Update an existing reference:\n\n"
+        f"```powershell\nUpdate-Package PgInline -Version {version}\n```\n"
+    )
+
+
 def finalize(api, tag, commit):
     require(TAG.fullmatch(tag) is not None, "Invalid release tag")
     require(SHA.fullmatch(commit) is not None, "Invalid release commit")
@@ -523,7 +544,7 @@ def finalize(api, tag, commit):
         return
     _, notes = decode_metadata(annotation["message"])
     # A GitHub source release certifies the build/test gate, not package availability.
-    notes += "\n## Distribution\n\nNuGet publishing runs independently. This GitHub release does not certify NuGet package availability.\n"
+    notes += installation_notes(tag)
     api.post("releases", {
         "tag_name": tag,
         "target_commitish": commit,
