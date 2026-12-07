@@ -20,7 +20,40 @@ cp "$build/bridge/libpginline.so" "$stage/native/"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
 # Only the default PL/pgSQL module is shipped; arbitrary contrib extensions
 # and other loadable libraries are not part of this milestone.
-cp "$install/lib/postgresql/plpgsql.so" "$stage/runtime/lib/postgresql/"
+# The stock module expects backend symbols in the executable's global scope.
+# Relink its pinned PIC objects against our shared engine (DT_NEEDED by SONAME).
+# Keep the original installed module untouched for build-time initdb/postgres.
+plpgsql_objects="$build/pglite-rs/native/out/build/src/pl/plpgsql/src"
+gcc -shared -Wl,-z,defs -o "$stage/runtime/lib/postgresql/plpgsql.so" \
+    "$plpgsql_objects/"{pl_comp,pl_exec,pl_funcs,pl_gram,pl_handler,pl_scanner}.o \
+    "$stage/native/libpginline.so"
+
+# Test actual loader scope before packaging: the module must resolve the same
+# backend instance without making backend symbols visible to the host.
+python3 - "$stage" <<'PY'
+import ctypes
+import os
+from pathlib import Path
+import sys
+
+stage = Path(sys.argv[1])
+host = ctypes.CDLL(None)
+def require_private():
+    try:
+        ctypes.c_void_p.in_dll(host, "error_context_stack")
+    except ValueError:
+        return
+    raise SystemExit("PostgreSQL symbols escaped into the host global scope.")
+
+require_private()
+engine = ctypes.CDLL(str(stage / "native/libpginline.so"), mode=os.RTLD_NOW | os.RTLD_LOCAL)
+module = ctypes.CDLL(str(stage / "runtime/lib/postgresql/plpgsql.so"), mode=os.RTLD_NOW | os.RTLD_LOCAL)
+get_address = lambda library: ctypes.addressof(ctypes.c_void_p.in_dll(library, "error_context_stack"))
+if get_address(engine) != get_address(module):
+    raise SystemExit("PL/pgSQL resolved a different PostgreSQL engine instance.")
+require_private()
+print("PASS: plpgsql-local-loader")
+PY
 cp "$build/notices/"* "$stage/notices/"
 cp "$build/build-info.txt" "$stage/build-info.txt"
 cp "$root/native/upstream.lock" "$stage/notices/upstream.lock"
@@ -60,7 +93,8 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
 {
     printf '\nLinux dynamic dependencies (OS-provided):\n'
     ldd "$stage/native/libpginline.so"
-    ldd "$stage/runtime/lib/postgresql/plpgsql.so"
+    # For dependency inventory only: at runtime the matching SONAME is already loaded.
+    LD_LIBRARY_PATH="$stage/native" ldd "$stage/runtime/lib/postgresql/plpgsql.so"
 } >> "$stage/build-info.txt"
 if grep -q 'not found' "$stage/build-info.txt"; then
     echo "Missing native dynamic dependency." >&2; exit 1

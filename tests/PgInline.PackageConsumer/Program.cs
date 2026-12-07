@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using PgInline;
 using Engine = PgInline.PgInline;
 
@@ -12,6 +13,10 @@ Require(mode is "write" or "read", "Invalid mode.");
 Require(Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is null &&
         Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is null,
     "The consumer must use only package runtime resolution.");
+
+var host = NativeLibrary.GetMainProgramHandle();
+Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
+    "Unexpected PostgreSQL symbol in the host before opening the engine.");
 
 using var db = Engine.Open(path);
 Require(PgInlineRuntime.AbiVersion == 3, "Unexpected ABI.");
@@ -54,6 +59,10 @@ else
     Require(db.Query("SELECT count(*) FROM package_probe WHERE id = 99").Rows[0][0] == "0",
         "Uncommitted transaction survived shutdown.");
 }
+Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _) &&
+        !NativeLibrary.TryGetExport(host, "plpgsql_call_handler", out _),
+    "PostgreSQL or PL/pgSQL symbols escaped into the host global scope.");
+Console.WriteLine("PASS: package-loader-scope");
 db.Dispose();
 Console.WriteLine("PASS: clean-package-consumer-" + mode);
 

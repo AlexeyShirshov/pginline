@@ -38,7 +38,7 @@ if(PGINLINE_ENGINE_ARCHIVE)
         ZLIB::ZLIB Threads::Threads m ${CMAKE_DL_LIBS})
     target_link_options(pginline PRIVATE "-Wl,-z,defs" "-Wl,-Bsymbolic")
     foreach(symbol getenv setenv unsetenv putenv setlocale save_ps_display_args
-                   sigaction signal kill setitimer freopen fflush
+                   sigaction signal kill setitimer freopen fflush dlopen
                    getopt getopt_long optind optarg opterr optopt)
         target_link_options(pginline PRIVATE "-Wl,--wrap=${symbol}")
     endforeach()

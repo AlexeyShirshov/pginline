@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "host_isolation.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <locale.h>
 #include <limits.h>
@@ -150,6 +151,16 @@ FILE *__wrap_freopen(const char *path, const char *mode, FILE *stream)
 }
 int __real_fflush(FILE *stream);
 int __wrap_fflush(FILE *stream) { return stream ? __real_fflush(stream) : 0; }
+
+/* PostgreSQL normally loads extension DSOs with RTLD_GLOBAL. In a shared
+ * .NET host that can also promote the engine's dependencies globally.
+ * The reviewed PL/pgSQL module explicitly depends on libpginline.so;
+ * inter-extension global symbol lookup is outside the embedded contract. */
+void *__real_dlopen(const char *filename, int flags);
+void *__wrap_dlopen(const char *filename, int flags)
+{
+    return __real_dlopen(filename, (flags & ~RTLD_GLOBAL) | RTLD_LOCAL);
+}
 
 int pginline_worker_isolate(void)
 {
