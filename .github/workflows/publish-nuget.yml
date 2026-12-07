@@ -51,6 +51,9 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Test release automation
+        run: python3 -m unittest discover -s scripts/tests -p 'test_release_milestone.py'
+
       # PR native source builds are covered by native-smoke.yml. Release tags
       # must independently pass the same checks before packaging.
       - name: Install native build dependencies
@@ -137,3 +140,25 @@ jobs:
             --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
+
+  github-release:
+    if: github.repository == 'AlexeyShirshov/pginline' && startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout tagged release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Create GitHub release from annotated tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 scripts/release_milestone.py finalize \
+            --tag "$GITHUB_REF_NAME" --commit "$(git rev-parse HEAD)"
