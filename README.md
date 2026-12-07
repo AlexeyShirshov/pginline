@@ -36,14 +36,24 @@ See [architecture](docs/architecture.md) for limitations and the next implementa
 ## Native PostgreSQL experiment (Linux x64)
 
 ```csharp
-using PgInline;
+namespace Example;
 
-using var db = PgLite.Open("./data");
-db.Execute("CREATE TABLE test (id int)");
-db.Execute("INSERT INTO test VALUES (42)");
-var result = db.Query("SELECT * FROM test");
-Console.WriteLine(result.Rows[0][0]); // Expected: 42
+using PgInline = global::PgInline.PgInline;
+
+internal static class Program
+{
+    private static void Main()
+    {
+        using var db = PgInline.Open("./data");
+        db.Execute("CREATE TABLE test (id int)");
+        db.Execute("INSERT INTO test VALUES (42)");
+        var result = db.Query("SELECT * FROM test");
+        Console.WriteLine(result.Rows[0][0]); // Expected: 42
+    }
+}
 ```
+
+For top-level statements in the global namespace, use `PgInline.PgInline.Open("./data")` or a distinct type alias such as `using Engine = PgInline.PgInline;`.
 
 Run the integration smoke test on an unprivileged Linux x64 system with .NET 10 SDK, CMake, a C compiler, zlib development headers, curl and tar:
 

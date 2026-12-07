@@ -11,7 +11,7 @@ The static archive is linked into libpginline.so. Managed code calls the bridge 
 ## Explicit limitations
 
 - Linux x64, JIT only for this first integration attempt. Windows, Linux ARM64, macOS and Native AOT remain target requirements, not validated features.
-- The smoke script prepares the database using external initdb, which can run a transient bootstrap postgres process. PgLite.Open only opens an already-initialized data directory. No separate process is used for SQL execution. Fully in-process first-time initialization is a separate requirement that remains open.
+- The smoke script prepares the database using external initdb, which can run a transient bootstrap postgres process. PgInline.Open only opens an already-initialized data directory. No separate process is used for SQL execution. Fully in-process first-time initialization is a separate requirement that remains open.
 - Only a single engine lifetime in an isolated host process, on the opening thread. The engine changes process-global environment, cwd, signal handling and other native state; fatal error containment and cleanup are not proven. Do not embed this experiment in a production application.
 - Simple query protocol, text results, one row set, small bounded output. No public API stability, async, concurrency, parameters, extensions or pooling.
 - No distribution of upstream binaries in the repository. No claim that this integration compiles or passes until the smoke test is actually run.

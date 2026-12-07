@@ -8,15 +8,15 @@ namespace PgInline;
 /// <summary>Experimental single-engine, thread-affine embedded PostgreSQL session.</summary>
 /// <remarks>Only a preinitialized Linux x64 database is supported by this proof of concept.
 /// The PostgreSQL engine modifies process-global state. Do not use in production.</remarks>
-public sealed class PgLite : IDisposable
+public sealed class PgInline : IDisposable
 {
     private static int s_started;
     private readonly int _ownerThread = Environment.CurrentManagedThreadId;
     private bool _disposed;
 
-    private PgLite() { }
+    private PgInline() { }
 
-    public static PgLite Open(string dataDirectory, string? runtimeDirectory = null)
+    public static PgInline Open(string dataDirectory, string? runtimeDirectory = null)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException("The initial engine experiment targets Linux x64.");
@@ -35,7 +35,7 @@ public sealed class PgLite : IDisposable
         if (Interlocked.Exchange(ref s_started, 1) != 0)
             throw new InvalidOperationException("Only one engine lifetime per process is supported.");
 
-        var db = new PgLite();
+        var db = new PgInline();
         int rc = NativeMethods.Open(dataPath, runtimePath);
         if (rc != 0)
             throw new InvalidOperationException($"Native PostgreSQL startup failed (status {rc}). Restart the host process.");
