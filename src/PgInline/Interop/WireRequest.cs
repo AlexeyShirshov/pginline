@@ -23,6 +23,7 @@ internal sealed class WireRequest
     internal static byte[] Query(string sql, PgParameter[] parameters)
     {
         ArgumentNullException.ThrowIfNull(parameters);
+        if (parameters.Length > ushort.MaxValue) throw new ArgumentException("Too many PostgreSQL parameters.", nameof(parameters));
         var types = new uint[parameters.Length];
         for (int i = 0; i < parameters.Length; ++i)
         {

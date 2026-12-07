@@ -72,6 +72,70 @@ public sealed class PgParameter
     public static PgParameter Xid(uint? value) => value.HasValue ? Fixed32(PgType.Xid, unchecked((int)value.Value)) : Null(PgType.Xid);
     public static PgParameter Xid8(ulong? value) => value.HasValue ? Fixed64(PgType.Xid8, unchecked((long)value.Value)) : Null(PgType.Xid8);
 
+    private static readonly DateOnly s_dateEpoch = new(2000, 1, 1);
+    private static readonly DateTime s_timestampEpoch = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
+
+    public static PgParameter Date(DateOnly? value) => value.HasValue
+        ? Fixed32(PgType.Date, value.Value.DayNumber - s_dateEpoch.DayNumber) : Null(PgType.Date);
+
+    public static PgParameter Time(TimeOnly? value) => value.HasValue
+        ? Fixed64(PgType.Time, Microseconds(value.Value.Ticks)) : Null(PgType.Time);
+
+    /// <summary>A timestamp without time zone requires an unspecified DateTime.
+    /// No implicit time zone conversion or loss of sub-microsecond precision.</summary>
+    public static PgParameter Timestamp(DateTime? value)
+    {
+        if (!value.HasValue) return Null(PgType.Timestamp);
+        if (value.Value.Kind != DateTimeKind.Unspecified)
+            throw new ArgumentException("timestamp requires DateTimeKind.Unspecified.", nameof(value));
+        return Fixed64(PgType.Timestamp, Microseconds(value.Value.Ticks - s_timestampEpoch.Ticks));
+    }
+
+    /// <summary>A UTC instant. The original offset is not stored by PostgreSQL.</summary>
+    public static PgParameter TimestampTz(DateTimeOffset? value) => value.HasValue
+        ? Fixed64(PgType.TimestampTz, Microseconds(value.Value.UtcDateTime.Ticks - s_timestampEpoch.Ticks))
+        : Null(PgType.TimestampTz);
+
+    public static PgParameter TimeTz(PgTimeTz? value)
+    {
+        if (!value.HasValue) return Null(PgType.TimeTz);
+        var time = value.Value;
+        if (time.Offset.Ticks % TimeSpan.TicksPerSecond != 0 ||
+            time.Offset.Ticks <= -16 * TimeSpan.TicksPerHour || time.Offset.Ticks >= 16 * TimeSpan.TicksPerHour)
+            throw new ArgumentOutOfRangeException(nameof(value), "timetz offset must be whole seconds within ±15:59:59.");
+        byte[] bytes = new byte[12];
+        BinaryPrimitives.WriteInt64BigEndian(bytes, Microseconds(time.Time.Ticks));
+        // PostgreSQL stores the offset in seconds WEST of UTC.
+        BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(8), checked(-(int)(time.Offset.Ticks / TimeSpan.TicksPerSecond)));
+        return new((uint)PgType.TimeTz, PgFormat.Binary, bytes);
+    }
+
+    public static PgParameter Interval(PgInterval? value)
+    {
+        if (!value.HasValue) return Null(PgType.Interval);
+        byte[] bytes = new byte[16];
+        BinaryPrimitives.WriteInt64BigEndian(bytes, value.Value.Microseconds);
+        BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(8), value.Value.Days);
+        BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(12), value.Value.Months);
+        return new((uint)PgType.Interval, PgFormat.Binary, bytes);
+    }
+
+    public static PgParameter Tid(PgTid? value)
+    {
+        if (!value.HasValue) return Null(PgType.Tid);
+        byte[] bytes = new byte[6];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, value.Value.Block);
+        BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(4), value.Value.Offset);
+        return new((uint)PgType.Tid, PgFormat.Binary, bytes);
+    }
+
+    private static long Microseconds(long ticks)
+    {
+        if (ticks % 10 != 0)
+            throw new ArgumentException("PostgreSQL supports microseconds, not sub-microsecond ticks.");
+        return ticks / 10;
+    }
+
     private static PgParameter Fixed32(PgType type, int value)
     {
         byte[] bytes = new byte[4];
