@@ -1,0 +1,131 @@
+name: NuGet package
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nuget-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve package version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Use a version tag such as v0.1.0 or v0.1.0-alpha.1"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "::error::A release tag must point to a commit on main."
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            version="0.0.0-ci.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential zlib1g-dev
+
+      - name: Native PostgreSQL smoke test
+        run: bash scripts/smoke-linux-x64.sh
+
+      - name: Pack PgInline
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          dotnet pack src/PgInline/PgInline.csproj -c Release \
+            -p:ContinuousIntegrationBuild=true \
+            -p:PackageVersion="$PACKAGE_VERSION" \
+            -p:Version="$PACKAGE_VERSION" \
+            -o artifacts/nupkgs
+
+      - name: Verify package metadata
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+        run: python3 scripts/verify-nuget-package.py artifacts/nupkgs "$PACKAGE_VERSION"
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pginline-nupkg
+          path: artifacts/nupkgs/*.nupkg
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'AlexeyShirshov/pginline' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout release validation script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download verified package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pginline-nupkg
+          path: artifacts/nupkgs
+
+      - name: Check release readiness
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-nuget-package.py artifacts/nupkgs "${GITHUB_REF_NAME#v}" --release
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: NuGet login (OIDC)
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish to nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet nuget push artifacts/nupkgs/*.nupkg \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
