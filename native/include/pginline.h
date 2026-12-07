@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 3u
+#define PGINLINE_ABI_VERSION 4u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -51,7 +51,8 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *staging_dir
  * NUL-terminated absolute UTF-8 paths, borrowed request bytes for the call.
  * The callee initializes output. Any non-null returned data belongs to the
  * caller and must be released with pginline_free, independently of other
- * calls and engine shutdown. On success, exchange returns wire bytes.
+ * calls and engine shutdown. Exchange accepts one Query or a bounded extended
+ * sequence ending in Sync (see docs/native-abi.md), and returns wire bytes.
  * SQL ERROR is a normal exchange with ErrorResponse and ReadyForQuery.
  * On nonzero status, output is a UTF-8 diagnostic, possibly empty on OOM.
  * See docs/native-abi.md for supported requests and fatal-path restrictions.
