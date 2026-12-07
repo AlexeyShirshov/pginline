@@ -107,10 +107,10 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(release.ReleaseError):
                 release.branch_version(branch)
 
-    def test_annotated_tag_and_dispatch(self):
+    def test_annotated_tag_is_independent_of_dispatch(self):
         release.prepare(self.api, 40)
         self.assertEqual([path for path, _ in self.api.writes],
-                         ["git/tags", "git/refs", "actions/workflows/publish-nuget.yml/dispatches"])
+                         ["git/tags", "git/refs"])
         notes = self.api.annotation["message"]
         self.assertIn("PgInline 0.1.1", notes)
         self.assertIn("#6", notes)
@@ -118,7 +118,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("(open)", notes)
         self.assertIn("Implement the native ABI.", notes)
         self.assertNotIn("#40 — PR (closed)", notes)
-        self.assertEqual(self.api.writes[-1][1], {"ref": TAG})
+        self.assertIsNone(self.api.release)
 
     def test_retry_does_not_replace_tag(self):
         release.prepare(self.api, 40)
@@ -126,8 +126,7 @@ class ReleaseTests(unittest.TestCase):
         self.api.writes.clear()
         release.prepare(self.api, 40)
         self.assertEqual(self.api.annotation, original)
-        self.assertEqual([p for p, _ in self.api.writes],
-                         ["actions/workflows/publish-nuget.yml/dispatches"])
+        self.assertEqual(self.api.writes, [])
 
     def test_conflicting_tag_rejected(self):
         self.api.ref = {"object": {"type": "commit", "sha": "c" * 40}}
@@ -183,7 +182,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("## Changes (AI-generated summary)", self.api.annotation["message"])
         self.assertIn("Added ABI checks", self.api.annotation["message"])
         self.assertEqual(self.api.annotation["object"]["sha"], COMMIT)
-        self.assertEqual(self.api.writes[-1][1], {"ref": TAG})
+        self.assertEqual(self.api.writes[-1][1]["ref"], f"refs/tags/{TAG}")
 
     def test_model_failure_falls_back(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
@@ -253,13 +252,44 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.api.issues[0]["state_reason"], "not_planned")
         self.assertNotIn("issues/6", [path for path, _ in self.api.writes])
 
+    def test_verified_commit_mismatch_rejected(self):
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40, "c" * 40)
+        self.assertEqual(self.api.writes, [])
+
+    def test_dispatch_requires_github_release(self):
+        release.prepare(self.api, 40, COMMIT)
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.dispatch(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+        release.finalize(self.api, TAG, COMMIT)
+        release.dispatch(self.api, TAG, COMMIT)
+        self.assertEqual([path for path, _ in self.api.writes], [
+            "releases", "actions/workflows/publish-nuget.yml/dispatches",
+        ])
+        self.assertEqual(self.api.writes[-1][1], {"ref": TAG})
+
+    def test_publish_dispatch_failure_does_not_undo_release(self):
+        release.prepare(self.api, 40, COMMIT)
+        release.close_milestone(self.api, TAG, COMMIT)
+        release.finalize(self.api, TAG, COMMIT)
+        with patch.object(self.api, "post", side_effect=release.ReleaseError("Dispatch failed")):
+            with self.assertRaises(release.ReleaseError):
+                release.dispatch(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.release["tag_name"], TAG)
+        self.assertEqual(self.api.milestones[0]["state"], "closed")
+        self.assertIsNotNone(self.api.ref)
+
     def test_finalize_is_idempotent(self):
         release.prepare(self.api, 40)
         release.finalize(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes[-1][0], "releases")
         _, notes = release.decode_metadata(self.api.annotation["message"])
-        self.assertEqual(self.api.writes[-1][1]["body"], notes)
-        self.assertNotIn(release.METADATA_PREFIX, notes)
+        body = self.api.writes[-1][1]["body"]
+        self.assertTrue(body.startswith(notes))
+        self.assertIn("NuGet publishing runs independently", body)
+        self.assertNotIn(release.METADATA_PREFIX, body)
         self.api.writes.clear()
         release.finalize(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes, [])

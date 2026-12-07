@@ -1,4 +1,4 @@
-"""Tag a merged release PR, optionally summarize its diff, and dispatch publishing."""
+"""Resolve, tag and complete a verified release; dispatch NuGet independently."""
 import argparse
 import json
 import os
@@ -330,8 +330,10 @@ def milestone_members(api, milestone):
     return items
 
 
-def prepare(api, pr_number):
+def prepare(api, pr_number, expected_commit=None):
     pr, version, tag, commit, milestone = resolve_release(api, pr_number)
+    if expected_commit is not None:
+        require(commit == expected_commit, "Release merge commit changed after verification")
     current = read_tag(api, tag, commit, missing_ok=True)
     if current is None:
         issues = [
@@ -354,8 +356,21 @@ def prepare(api, pr_number):
         require(current["annotated"], f"Existing {tag} is lightweight; refusing to replace it")
         print(f"Reusing existing annotated tag {tag} at {commit}")
 
-    # GITHUB_TOKEN tag writes do not fire push workflows. Dispatch the existing
-    # trusted workflow on the tag; this also respects the tag-only nuget environment.
+    return tag, commit
+
+
+def dispatch(api, tag, commit):
+    require(TAG.fullmatch(tag) is not None, "Invalid release tag")
+    require(SHA.fullmatch(commit) is not None, "Invalid release commit")
+    annotation = read_tag(api, tag, commit)
+    require(annotation["annotated"], "Automatic publishing requires an annotated release tag")
+    existing = api.get("releases/tags/" + urllib.parse.quote(tag, safe=""), missing_ok=True)
+    require(existing is not None and existing["tag_name"] == tag
+            and not existing.get("draft", False),
+            "Create the GitHub release before dispatching NuGet publishing")
+    # The GITHUB_TOKEN tag write does not fire a push workflow. Explicitly
+    # dispatch the existing trusted workflow on the exact tag, independently
+    # of GitHub release creation and milestone closure.
     api.post("actions/workflows/publish-nuget.yml/dispatches", {"ref": tag})
     print(f"Dispatched publish-nuget.yml for {tag}; publication is not yet confirmed")
 
@@ -435,6 +450,8 @@ def finalize(api, tag, commit):
         print(f"GitHub release {tag} already exists; preserving it")
         return
     _, notes = decode_metadata(annotation["message"])
+    # A GitHub source release certifies the build/test gate, not package availability.
+    notes += "\n## Distribution\n\nNuGet publishing runs independently. This GitHub release does not certify NuGet package availability.\n"
     api.post("releases", {
         "tag_name": tag,
         "target_commitish": commit,
@@ -443,15 +460,18 @@ def finalize(api, tag, commit):
         "draft": False,
         "prerelease": "-" in tag,
     })
-    print(f"Created GitHub release {tag} after successful NuGet publication")
+    print(f"Created GitHub release {tag} after successful build and tests")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    resolve_parser = sub.add_parser("resolve")
+    resolve_parser.add_argument("--pr", type=int, required=True)
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--pr", type=int, required=True)
-    for command in ("close", "finalize"):
+    prepare_parser.add_argument("--commit", required=True)
+    for command in ("close", "finalize", "dispatch"):
         tag_parser = sub.add_parser(command)
         tag_parser.add_argument("--tag", required=True)
         tag_parser.add_argument("--commit", required=True)
@@ -459,13 +479,24 @@ def main():
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     api = Api(os.environ["GH_TOKEN"])
     try:
-        if args.command == "prepare":
+        if args.command == "resolve":
             require(args.pr > 0, "Invalid pull request number")
-            prepare(api, args.pr)
+            _, version, tag, commit, _ = resolve_release(api, args.pr)
+            output = f"version={version}\ntag={tag}\ncommit={commit}\n"
+            if os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                    file.write(output)
+            print(output, end="")
+        elif args.command == "prepare":
+            require(args.pr > 0, "Invalid pull request number")
+            require(SHA.fullmatch(args.commit) is not None, "Invalid verified merge commit")
+            prepare(api, args.pr, args.commit)
         elif args.command == "close":
             close_milestone(api, args.tag, args.commit)
-        else:
+        elif args.command == "finalize":
             finalize(api, args.tag, args.commit)
+        else:
+            dispatch(api, args.tag, args.commit)
     except ReleaseError as error:
         raise SystemExit(str(error)) from error
 
