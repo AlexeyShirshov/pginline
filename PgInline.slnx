@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="src/PgInline/PgInline.csproj" />
+  <Folder Name="/tests/">
+    <Project Path="tests/PgInline.Smoke/PgInline.Smoke.csproj" />
+  </Folder>
+</Solution>

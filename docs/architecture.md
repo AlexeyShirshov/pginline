@@ -1,0 +1,39 @@
+# Architecture
+
+## Requirements
+
+- Embed the original native PostgreSQL engine within the application process.
+- Default to regular .NET JIT execution; support Native AOT without a separate managed implementation.
+- Target Windows, Linux and macOS.
+- No separate database server, TCP transport, Docker, WASM or JavaScript/Rust runtime.
+- Own managed API; ADO.NET is explicitly out of scope.
+
+## Layers
+
+```text
+.NET application (JIT / Native AOT)
+    PgInline managed API
+        Internal LibraryImport bindings
+            Stable native C ABI
+                PostgreSQL engine (C)
+                    Operating system
+```
+
+The C ABI and engine are intended to reside in one shared library per platform, subject to upstream build constraints. The C boundary owns native allocations and error handling. PostgreSQL error jumps must never cross managed frames. Engine lifecycle, thread affinity, global state, fatal errors, initialization, persistence and extension loading must be investigated before promising isolation or multiple instances.
+
+## Platform targets
+
+Windows x64/ARM64, Linux x64/ARM64 and macOS x64/ARM64 are proposed targets. Windows, Linux and macOS are required; architecture coverage and Linux libc variants remain to be verified.
+
+Native binaries are intended to be distributed through NuGet runtime-specific assets. Native AOT may use the same shared libraries. Static linking is not required.
+
+## Implementation milestones
+
+1. Build and load the native ABI probe on all target operating systems, using both JIT and Native AOT.
+2. Select and pin the upstream PostgreSQL source and native embedding patches; review licenses and dependencies.
+3. Build the actual PostgreSQL engine as a shared library, initialize a database and execute a minimal SQL query entirely in-process.
+4. Define the C ABI for query execution, results, errors, memory ownership and engine shutdown. Validate lifecycle limitations before fixing the public API.
+5. Add the managed API, parameterized queries, transactions, persistence and integration tests.
+6. Validate platform matrix, packaging and extension compatibility (including pgvector).
+
+The initial scaffold implements only the ABI probe. No database or query API is available yet.
