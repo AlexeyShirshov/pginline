@@ -36,4 +36,4 @@ Native binaries are intended to be distributed through NuGet runtime-specific as
 5. Add the managed API, parameterized queries, transactions, persistence and integration tests.
 6. Validate platform matrix, packaging and extension compatibility (including pgvector).
 
-The default scaffold implements the ABI probe. A separate experimental Linux x64 engine-enabled build and minimal managed query API are described in [native-poc.md](native-poc.md). They are not yet validated and do not establish platform support.
+The default scaffold implements the ABI probe. A separate experimental Linux x64 engine-enabled build and minimal managed query API are described in [native-poc.md](native-poc.md). The original Linux x64 JIT experiment passed in CI. The 0.1.0 source-build baseline, standalone provider contract, and host-state audit are described in [native source build](native-source-build.md), [provider contract](provider-contract.md), [parity matrix](parity-matrix.json), and [host-state audit](host-state-audit.md). Other platforms and the future provider API remain unverified.

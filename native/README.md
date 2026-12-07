@@ -1,7 +1,7 @@
 # Native component
 
-This directory contains a minimal shared library and a versioned C ABI boundary. The default build contains only the ABI probe. The optional Linux experiment links a pinned upstream PostgreSQL archive.
+The default CMake configuration is still the ABI-only probe. The Linux x64 engine-enabled build uses `scripts/build-native-linux-x64.sh`, which fetches the exact source and embedding-patch revisions from `upstream.lock`, compiles the original PostgreSQL C engine, and links it with the PgInline C bridge.
 
-Evaluate the native portions of [pglite-bindings](https://github.com/electric-sql/pglite-bindings), [postgres-pglite](https://github.com/electric-sql/postgres-pglite), and [pglite-rs](https://github.com/Midwess/pglite-rs) before choosing an upstream revision and build strategy. Do not introduce a Rust or JavaScript runtime dependency. Preserve upstream license and copyright notices.
+See [native source build](../docs/native-source-build.md) for build dependencies, provenance, runtime resources and upstream update policy. The upstream C build recipe is reused from a pinned MIT-licensed source revision. Original license notices are preserved in [licenses](licenses/). No prebuilt engine is downloaded in the normal build.
 
-Set CMake's PGINLINE_ENGINE_ARCHIVE to a position-independent libpglite.a to enable the experimental native bridge. See ../docs/native-poc.md. Building and packaging the native engine from source across all target platforms remains future work.
+The current native ABI remains experimental. See [provider contract](../docs/provider-contract.md) and [host-state audit](../docs/host-state-audit.md) for design and limitations. Other platforms, a production-safe lifecycle and redistribution are later work.

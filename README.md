@@ -6,7 +6,7 @@ PgInline aims to embed the original PostgreSQL engine directly into a .NET proce
 
 Regular .NET JIT execution is the default; Native AOT is an additional target. PgInline exposes its own API, not an ADO.NET provider.
 
-**Status:** Experimental native PostgreSQL proof of concept. The default native build remains an ABI probe. The engine-enabled Linux x64 JIT smoke test has passed in CI. It requires a preinitialized database and supports only one engine lifetime per process.
+**Status:** Experimental native PostgreSQL proof of concept. The default native build remains an ABI probe. The original Linux x64 JIT PoC passed in CI; the default baseline now builds the pinned native source. It requires a preinitialized database and supports only one engine lifetime per process.
 
 ## Layout
 
@@ -55,13 +55,13 @@ internal static class Program
 
 For top-level statements in the global namespace, use `PgInline.PgInline.Open("./data")` or a distinct type alias such as `using Engine = PgInline.PgInline;`.
 
-Run the integration smoke test on an unprivileged Linux x64 system with .NET 10 SDK, CMake, a C compiler, zlib development headers, curl and tar:
+Run the integration smoke test on an unprivileged Linux x64 system with .NET 10 SDK and the build/test dependencies in [native source build](docs/native-source-build.md):
 
 ```sh
 bash scripts/smoke-linux-x64.sh
 ```
 
-The script verifies the checksum of a pinned native PostgreSQL archive from pglite-rs, links it into a shared library, prepares a fresh database with upstream initdb, and runs the .NET JIT smoke test. SQL execution uses memory buffers through P/Invoke. No database server is started for the managed test. In-process creation of a fresh database, other platforms, Native AOT execution, extensions, and lifecycle safety remain unverified. See [native experiment](docs/native-poc.md).
+The script compiles pinned PostgreSQL and embedding patches from source, links `libpginline.so`, prepares a fresh database with upstream initdb, and runs two .NET JIT hosts to check SQL, PID, persistence and host-state diagnostics. Linux process tracing checks that no child process is created during SQL execution. In-process creation of a fresh DB, other platforms, Native AOT, extensions and lifecycle safety remain future work. See [native source build](docs/native-source-build.md), [provider contract](docs/provider-contract.md), [parity matrix](docs/parity-matrix.json) and [host-state audit](docs/host-state-audit.md).
 
 ## License and releases
 

@@ -3,44 +3,64 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-    echo "This experiment supports Linux x64 only." >&2
-    exit 1
-fi
-if [[ "$(id -u)" == 0 ]]; then
-    echo "Run the experiment as an unprivileged user (initdb cannot run as root)." >&2
-    exit 1
-fi
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || {
+    echo "This experiment supports Linux x64 only." >&2; exit 1;
+}
+[[ "$(id -u)" != 0 ]] || {
+    echo "Run the experiment as an unprivileged user (initdb cannot run as root)." >&2; exit 1;
+}
+for tool in dotnet strace python3; do
+    command -v "$tool" >/dev/null || {
+        echo "Missing smoke dependency: $tool" >&2; exit 1;
+    }
+done
 
-tag=engine-06c837c6a303-p3
-asset=pglite-x86_64-unknown-linux-gnu.tar.gz
-sha=078768ace45226efd8ba650ee683dfe3af2a40bc80c00b84ea74ec418eb25be7
-engine="$root/artifacts/pglite-engine/$tag"
-runtime="$engine/runtime"
-build="$root/artifacts/native-postgres"
-mkdir -p "$engine" "$runtime"
-if [[ ! -f "$engine/$asset" ]]; then
-    curl -fL --retry 3 "https://github.com/Midwess/pglite-rs/releases/download/$tag/$asset" -o "$engine/$asset.tmp"
-    mv "$engine/$asset.tmp" "$engine/$asset"
+mkdir -p "$root/artifacts"
+if [[ $# == 0 ]]; then
+    build="$(mktemp -d "$root/artifacts/native-source.XXXXXX")"
+    bash "$root/scripts/build-native-linux-x64.sh" "$build"
+elif [[ $# == 1 ]]; then
+    # Explicitly reuse a local source build for development. CI always builds fresh.
+    build="$(realpath "$1")"
+    test -f "$build/build-info.txt"
+    while IFS= read -r pin; do grep -Fx "$pin" "$build/build-info.txt" >/dev/null; done < <(grep -E '^(PGLITE_RS_REVISION|POSTGRES_REVISION|POSTGRES_VERSION)=' "$root/native/upstream.lock")
+    echo "PASS: source-build"
+else
+    echo "Usage: $0 [existing-source-build-directory]" >&2; exit 2
 fi
-printf '%s  %s\n' "$sha" "$engine/$asset" | sha256sum --check
-tar -xzf "$engine/$asset" -C "$engine"
-tar -xf "$engine/pglite-runtime.tar" -C "$runtime"
-test -f "$engine/libpglite.a"
+runtime="$build/pglite-rs/native/out/install"
+test -f "$build/bridge/libpginline.so"
 test -x "$runtime/bin/initdb"
-test -x "$runtime/bin/postgres"
 
-cmake -S native -B "$build" -DCMAKE_BUILD_TYPE=Release \
-    -DPGINLINE_ENGINE_ARCHIVE="$engine/libpglite.a"
-cmake --build "$build" --parallel
-
-# Test fixture only: initdb may invoke a transient postgres bootstrap process.
-# The managed test itself must not spawn or connect to a PostgreSQL server.
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
-trap 'rm -rf -- "$fixture"' EXIT
+# Keep the fixture/logs on failure for diagnosis. Remove test data after success.
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-write" "$fixture/host-read"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+
+# Fixture preparation is deliberately outside the traced application processes.
+# In-process first-time bootstrap remains #5.
 "$runtime/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
     --auth=trust -U postgres -D "$fixture/data"
 
-export PGINLINE_NATIVE_PATH="$build/libpginline.so"
+export PGINLINE_NATIVE_PATH="$build/bridge/libpginline.so"
 export PGINLINE_RUNTIME_PATH="$runtime"
-dotnet run --project tests/PgInline.Smoke --configuration Release -- "$fixture/data"
+dotnet build "$root/tests/PgInline.Smoke/PgInline.Smoke.csproj" \
+    --configuration Release --output "$fixture/managed"
+
+dotnet_exe="$(command -v dotnet)"
+printf 'PgInline host stdin sentinel\n' > "$fixture/stdin"
+
+run_host() (
+    local mode="$1"
+    mkdir "$fixture/host-$mode"
+    cd "$fixture/host-$mode"
+    # Run the already-built managed host directly, not dotnet run (which builds
+    # and launches child processes). PostgreSQL and .NET must share a PID.
+    strace -f -qq -e trace=process -o "$fixture/$mode.trace" \
+        "$dotnet_exe" "$fixture/managed/PgInline.Smoke.dll" \
+        "--$mode" "$fixture/data" < "$fixture/stdin"
+    python3 "$root/scripts/verify-host-trace.py" "$fixture/$mode.trace"
+)
+
+run_host write
+run_host read
+echo "PASS: persistence-across-processes"

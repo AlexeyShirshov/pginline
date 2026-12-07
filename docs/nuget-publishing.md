@@ -18,7 +18,7 @@ PgInline uses [NuGet Trusted Publishing](https://learn.microsoft.com/nuget/nuget
 
 [.github/workflows/publish-nuget.yml](../.github/workflows/publish-nuget.yml)
 
-Pull requests and manual runs on ordinary branches run the Linux x64 PostgreSQL smoke test, pack the managed project, validate metadata and upload a CI artifact. They cannot publish. A tag of the form `vX.Y.Z` (optionally with a prerelease suffix) uses the version without the initial v. A manual run on an existing release tag can also publish.
+Pull requests run the Linux x64 PostgreSQL source-build smoke in `native-smoke.yml`, and independently pack the managed project, validate metadata and upload a CI artifact in the NuGet workflow. Manual runs on ordinary branches and release-tag runs independently execute the native source-build baseline before packing. They cannot publish. A tag of the form `vX.Y.Z` (optionally with a prerelease suffix) uses the version without the initial v. A manual run on an existing release tag can also publish.
 
 The publish job downloads the exact package produced by the package job, checks its release payload, and only then requests temporary NuGet credentials via `NuGet/login`. Only the publish job has `id-token: write`. The external actions are pinned to commit SHAs.
 
