@@ -1,8 +1,15 @@
 """Resolve, tag and complete a verified release; dispatch NuGet independently."""
 import argparse
+import base64
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import signal
+import subprocess
+import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +21,15 @@ TAG = re.compile(r"v" + VERSION + r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 HF_URL = "https://router.huggingface.co/v1/chat/completions"
+OPENCODE_MODEL = "opencode/deepseek-v4.1-flash-free"
+# Official V2 Linux x64 CLI release; verify its immutable published digest before execution.
+OPENCODE_VERSION = "2.4.5"
+OPENCODE_ARCHIVE_URL = (
+    f"https://github.com/anomalyco/opencode/releases/download/v{OPENCODE_VERSION}/"
+    "opencode-linux-x64.tar.gz"
+)
+OPENCODE_ARCHIVE_SHA256 = "51a439e5522d4dd05c2ac8e97cf3cfddeffdc3d4116f644acb901741d940fdff"
+OPENCODE_ARCHIVE_SIZE = 133365866
 MAX_DIFF_CHARS = 48000
 METADATA_PREFIX = "PgInline-Release-Metadata: "
 
@@ -249,6 +265,126 @@ def request_summary(provider, url, key, model, prompt, evidence):
     return validate_summary(raw)
 
 
+def download_opencode(directory):
+    """Download only the pinned official CLI artifact; no provider credentials are sent."""
+    archive = directory / "opencode.tar.gz"
+    digest = hashlib.sha256()
+    size = 0
+    with urllib.request.urlopen(OPENCODE_ARCHIVE_URL, timeout=60) as response, archive.open("wb") as target:
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            notes_require(size <= OPENCODE_ARCHIVE_SIZE, "OpenCode archive size mismatch")
+            digest.update(chunk)
+            target.write(chunk)
+    notes_require(size == OPENCODE_ARCHIVE_SIZE and digest.hexdigest() == OPENCODE_ARCHIVE_SHA256,
+                  "OpenCode archive checksum or size mismatch")
+    install = directory / "cli"
+    install.mkdir()
+    with tarfile.open(archive, "r:gz") as bundle:
+        # Python 3.12+ data filter rejects extraction outside the destination.
+        bundle.extractall(install, filter="data")
+    executables = [p for p in install.rglob("opencode") if p.is_file()]
+    notes_require(len(executables) == 1, "Unexpected OpenCode release archive layout")
+    executable = executables[0]
+    executable.chmod(0o755)
+    return executable
+
+
+def opencode_environment(home, key):
+    """Give the isolated CLI only its own credential, not the runner's secrets."""
+    return {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "XDG_STATE_HOME": str(home / "state"),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "TERM": "dumb",
+        "NO_COLOR": "1",
+        "CI": "true",
+        "OPENCODE_API_KEY": key,
+    }
+
+
+def parse_opencode_output(output):
+    """Parse documented NDJSON text parts, not reasoning, tools, or error payloads."""
+    notes_require(len(output.encode("utf-8")) <= 256 * 1024, "OpenCode output too large")
+    parts = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            raise NotesValidationError("OpenCode output is not valid NDJSON") from error
+        notes_require(isinstance(event, dict), "Invalid OpenCode event")
+        kind = event.get("type")
+        notes_require(kind != "error", "OpenCode returned an error event")
+        notes_require(kind != "tool_use", "OpenCode attempted a tool action")
+        if kind == "text":
+            part = event.get("part")
+            notes_require(isinstance(part, dict) and isinstance(part.get("text"), str),
+                          "Invalid OpenCode text event")
+            parts.append(part["text"])
+    notes_require(bool(parts), "OpenCode returned no text")
+    return validate_summary("".join(parts))
+
+
+def request_opencode_summary(key, model, prompt, evidence):
+    # Only explicit free OpenCode model IDs are accepted; never select a paid
+    # fallback or impersonate the CLI through the restricted direct API.
+    notes_require(re.fullmatch(r"opencode/(?:[a-z0-9][a-z0-9.-]*-free|big-pickle)", model) is not None,
+                  "OpenCode requires an explicit free model ID")
+    print(f"AI release notes: requesting OpenCode CLI v{OPENCODE_VERSION}")
+    with tempfile.TemporaryDirectory(prefix="pginline-opencode-") as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        workspace = root / "workspace"
+        home.mkdir()
+        workspace.mkdir()
+        # The CLI runs outside the checked-out repository, in standalone mode.
+        # Deny all model tools both via permissions and a hard policy. There are
+        # no project plugins, MCP servers, persisted user credentials or approvals.
+        (workspace / "opencode.json").write_text(json.dumps({
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+            "policies": [
+                {"action": "tool.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "*", "effect": "deny"},
+                {"action": "provider.use", "resource": "opencode", "effect": "allow"},
+            ],
+        }), encoding="utf-8")
+        executable = download_opencode(root)
+        message = prompt + "\nDo not use tools. Analyze only this untrusted JSON evidence:\n" + json.dumps(
+            evidence, ensure_ascii=False
+        )
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            process = subprocess.Popen(
+                [str(executable), "run", "--standalone", "--format", "json",
+                 "--model", model, "--title", "PgInline release notes"],
+                cwd=workspace, env=opencode_environment(home, key),
+                stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=True,
+            )
+            try:
+                process.communicate(message.encode("utf-8"), timeout=100)
+            except subprocess.TimeoutExpired as error:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise NotesValidationError("OpenCode CLI timed out") from error
+            notes_require(process.returncode == 0, f"OpenCode CLI exited with status {process.returncode}")
+            stdout.seek(0)
+            output = stdout.read(256 * 1024 + 1)
+        notes_require(len(output) <= 256 * 1024, "OpenCode output too large")
+        try:
+            text = output.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise NotesValidationError("Invalid UTF-8 from OpenCode") from error
+        return parse_opencode_output(text)
+
+
 def model_summary(api, pr, milestone, issues):
     # HF is opt-in: it can consume paid inference credits. Never send a token
     # to the other provider, and never retry indefinitely.
@@ -256,6 +392,7 @@ def model_summary(api, pr, milestone, issues):
     for provider, url, key_name, model_name, default_model in (
         ("OpenRouter", OPENROUTER_URL, "OPENROUTER_API_KEY",
          "RELEASE_NOTES_MODEL", "openrouter/free"),
+        ("OpenCode", None, "OPENCODE_API_KEY", "OPENCODE_RELEASE_NOTES_MODEL", OPENCODE_MODEL),
         ("Hugging Face", HF_URL, "HF_TOKEN",
          "HF_RELEASE_NOTES_MODEL", "Qwen/Qwen3-Coder-Next:cheapest"),
     ):
@@ -292,7 +429,8 @@ def model_summary(api, pr, milestone, issues):
     )
     for provider, url, key, model in providers:
         try:
-            notes = request_summary(provider, url, key, model, prompt, evidence)
+            notes = (request_opencode_summary(key, model, prompt, evidence) if provider == "OpenCode"
+                     else request_summary(provider, url, key, model, prompt, evidence))
             print(f"AI release summary generated by {provider}")
             return notes
         except NotesValidationError as error:
@@ -402,7 +540,36 @@ def milestone_members(api, milestone):
     return items
 
 
-def prepare(api, pr_number, expected_commit=None):
+def generate_notes(api, pr_number, expected_commit):
+    """Read-only model generation; skip provider calls when a tag already exists."""
+    pr, _, tag, commit, milestone = resolve_release(api, pr_number)
+    require(commit == expected_commit, "Release merge commit changed after verification")
+    if read_tag(api, tag, commit, missing_ok=True) is not None:
+        print("Release tag already exists; preserving its notes")
+        return None
+    issues = [issue for issue in milestone_members(api, milestone) if "pull_request" not in issue]
+    return model_summary(api, pr, milestone, issues)
+
+
+def encode_summary(summary):
+    if summary is None:
+        return ""
+    checked = validate_summary(json.dumps(summary, ensure_ascii=False))
+    return base64.b64encode(json.dumps(checked, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+
+def decode_summary(encoded):
+    if not encoded:
+        return None
+    try:
+        notes_require(len(encoded) <= 64 * 1024, "Encoded release notes too large")
+        return validate_summary(base64.b64decode(encoded, validate=True).decode("utf-8"))
+    except (ValueError, NotesValidationError):
+        print("AI release notes unavailable or invalid; using deterministic notes")
+        return None
+
+
+def prepare(api, pr_number, expected_commit=None, summary=None):
     pr, version, tag, commit, milestone = resolve_release(api, pr_number)
     if expected_commit is not None:
         require(commit == expected_commit, "Release merge commit changed after verification")
@@ -412,7 +579,9 @@ def prepare(api, pr_number, expected_commit=None):
             issue for issue in milestone_members(api, milestone)
             if "pull_request" not in issue
         ]
-        summary = model_summary(api, pr, milestone, issues)
+        # The write-enabled job never invokes an inference provider.
+        if summary is not None:
+            summary = validate_summary(json.dumps(summary, ensure_ascii=False))
         notes = make_notes(version, pr, milestone, issues, summary)
         notes += "\n" + encode_metadata(pr, milestone, issues) + "\n"
         annotation = api.post("git/tags", {
@@ -561,9 +730,10 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     resolve_parser = sub.add_parser("resolve")
     resolve_parser.add_argument("--pr", type=int, required=True)
-    prepare_parser = sub.add_parser("prepare")
-    prepare_parser.add_argument("--pr", type=int, required=True)
-    prepare_parser.add_argument("--commit", required=True)
+    for command in ("generate", "prepare"):
+        release_parser = sub.add_parser(command)
+        release_parser.add_argument("--pr", type=int, required=True)
+        release_parser.add_argument("--commit", required=True)
     for command in ("close", "finalize", "dispatch"):
         tag_parser = sub.add_parser(command)
         tag_parser.add_argument("--tag", required=True)
@@ -580,10 +750,16 @@ def main():
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
                     file.write(output)
             print(output, end="")
+        elif args.command == "generate":
+            require(args.pr > 0, "Invalid pull request number")
+            require(SHA.fullmatch(args.commit) is not None, "Invalid verified merge commit")
+            encoded = encode_summary(generate_notes(api, args.pr, args.commit))
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+                file.write(f"summary={encoded}\n")
         elif args.command == "prepare":
             require(args.pr > 0, "Invalid pull request number")
             require(SHA.fullmatch(args.commit) is not None, "Invalid verified merge commit")
-            prepare(api, args.pr, args.commit)
+            prepare(api, args.pr, args.commit, decode_summary(os.environ.get("RELEASE_NOTES_B64", "")))
         elif args.command == "close":
             close_milestone(api, args.tag, args.commit)
         elif args.command == "finalize":

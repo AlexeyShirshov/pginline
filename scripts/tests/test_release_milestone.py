@@ -98,7 +98,7 @@ class FakeApi:
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeApi()
-        self.env = patch.dict("os.environ", {"OPENROUTER_API_KEY": "", "HF_TOKEN": ""})
+        self.env = patch.dict("os.environ", {"OPENROUTER_API_KEY": "", "HF_TOKEN": "", "OPENCODE_API_KEY": ""})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -180,7 +180,9 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "model_summary", return_value={
             "summary": ["Added ABI checks"], "limitations": ["Linux only"],
         }):
-            release.prepare(self.api, 40)
+            summary = release.generate_notes(self.api, 40, COMMIT)
+        self.assertEqual(self.api.writes, [])
+        release.prepare(self.api, 40, COMMIT, release.decode_summary(release.encode_summary(summary)))
         self.assertIn("## Changes (AI-generated summary)", self.api.annotation["message"])
         self.assertIn("Added ABI checks", self.api.annotation["message"])
         self.assertEqual(self.api.annotation["object"]["sha"], COMMIT)
@@ -189,7 +191,8 @@ class ReleaseTests(unittest.TestCase):
     def test_model_failure_falls_back(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
                 patch.object(release.urllib.request, "build_opener", side_effect=TimeoutError):
-            release.prepare(self.api, 40)
+            summary = release.generate_notes(self.api, 40, COMMIT)
+        release.prepare(self.api, 40, COMMIT, summary)
         self.assertIn("## Pull request description", self.api.annotation["message"])
 
     def test_fenced_json_is_accepted(self):
@@ -249,6 +252,87 @@ class ReleaseTests(unittest.TestCase):
         request.assert_not_called()
         self.assertIn("GitHub evidence preparation failed", output.getvalue())
         self.assertNotIn("untrusted-data", output.getvalue())
+
+    def test_opencode_fallback_precedes_hugging_face(self):
+        with patch.dict("os.environ", {
+            "OPENROUTER_API_KEY": "router-key",
+            "OPENCODE_API_KEY": "opencode-key",
+            "HF_TOKEN": "hf-key",
+            "OPENCODE_RELEASE_NOTES_MODEL": release.OPENCODE_MODEL,
+        }), patch.object(release, "request_summary", side_effect=TimeoutError) as direct, \
+                patch.object(release, "request_opencode_summary", return_value={
+                    "summary": ["Added ABI checks"], "limitations": [],
+                }) as cli:
+            notes = release.generate_notes(self.api, 40, COMMIT)
+        self.assertEqual(notes["summary"], ["Added ABI checks"])
+        self.assertEqual(direct.call_count, 1)
+        self.assertEqual(cli.call_args.args[:2], ("opencode-key", release.OPENCODE_MODEL))
+        self.assertEqual(self.api.writes, [])
+
+    def test_opencode_failure_continues_to_hugging_face(self):
+        with patch.dict("os.environ", {
+            "OPENROUTER_API_KEY": "", "OPENCODE_API_KEY": "opencode-key",
+            "HF_TOKEN": "hf-key", "OPENCODE_RELEASE_NOTES_MODEL": release.OPENCODE_MODEL,
+        }), patch.object(release, "request_opencode_summary", side_effect=TimeoutError), \
+                patch.object(release, "request_summary", return_value={
+                    "summary": ["HF fallback"], "limitations": [],
+                }) as direct:
+            notes = release.generate_notes(self.api, 40, COMMIT)
+        self.assertEqual(notes["summary"], ["HF fallback"])
+        self.assertEqual(direct.call_args.args[0], "Hugging Face")
+
+    def test_opencode_does_not_run_on_successful_openrouter(self):
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-key",
+                                        "OPENCODE_API_KEY": "opencode-key"}), \
+                patch.object(release, "request_summary", return_value={
+                    "summary": ["Router success"], "limitations": [],
+                }), patch.object(release, "request_opencode_summary") as cli:
+            notes = release.generate_notes(self.api, 40, COMMIT)
+        self.assertEqual(notes["summary"], ["Router success"])
+        cli.assert_not_called()
+
+    def test_opencode_output_and_secret_isolation(self):
+        text = '{"summary":["Added ABI checks"],"limitations":[]}'
+        events = [
+            {"type": "step_start"},
+            {"type": "reasoning", "part": {"text": "not release content"}},
+            {"type": "text", "part": {"text": text[:17]}},
+            {"type": "text", "part": {"text": text[17:]}},
+            {"type": "step_finish"},
+        ]
+        output = "\n".join(release.json.dumps(event) for event in events)
+        self.assertEqual(release.parse_opencode_output(output)["summary"], ["Added ABI checks"])
+        for event in ({"type": "error"}, {"type": "tool_use"}, {"type": "text", "part": {}}):
+            with self.assertRaises(release.NotesValidationError):
+                release.parse_opencode_output(output + "\n" + release.json.dumps(event))
+        with patch.dict("os.environ", {"GH_TOKEN": "write-token", "HF_TOKEN": "hf-key",
+                                        "OPENROUTER_API_KEY": "router-key"}):
+            env = release.opencode_environment(Path("/tmp/isolated"), "opencode-key")
+        self.assertEqual(env["OPENCODE_API_KEY"], "opencode-key")
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "HF_TOKEN", "OPENROUTER_API_KEY", "GITHUB_OUTPUT"):
+            self.assertNotIn(name, env)
+
+    def test_opencode_rejects_nonfree_model_before_download(self):
+        with patch.object(release, "download_opencode") as download:
+            with self.assertRaises(release.NotesValidationError):
+                release.request_opencode_summary("key", "opencode/kimi-k3", "prompt", {})
+        download.assert_not_called()
+
+    def test_generate_skip_existing_tag_and_prepare_no_provider(self):
+        release.prepare(self.api, 40, COMMIT)
+        self.api.writes.clear()
+        with patch.object(release, "model_summary") as model:
+            self.assertIsNone(release.generate_notes(self.api, 40, COMMIT))
+            release.prepare(self.api, 40, COMMIT)
+        model.assert_not_called()
+        self.assertEqual(self.api.writes, [])
+
+    def test_summary_transfer_invalid_data_falls_back(self):
+        for bad in ("not-base64!", "a" * 70000, release.base64.b64encode(b"{}").decode()):
+            self.assertIsNone(release.decode_summary(bad))
+        self.assertIsNone(release.decode_summary(""))
+        sample = {"summary": ["ABI — native"], "limitations": []}
+        self.assertEqual(release.decode_summary(release.encode_summary(sample)), sample)
 
     def test_close_only_snapshot_then_milestone(self):
         release.prepare(self.api, 40)
