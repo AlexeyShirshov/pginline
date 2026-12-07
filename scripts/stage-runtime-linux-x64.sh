@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Prepare the exact Linux x64 redistributable runtime and pristine catalog seed.
+# This is a BUILD-time operation: only this script runs initdb/postgres.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+build="$(realpath "$1")"
+source "$root/native/upstream.lock"
+install="$build/pglite-rs/native/out/install"
+stage="$build/package"
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]]
+test -f "$build/bridge/libpginline.so"
+test -f "$build/build-info.txt"
+test -x "$install/bin/initdb"
+test -f "$install/lib/postgresql/plpgsql.so"
+test ! -e "$stage"
+mkdir -p "$stage/native" "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/notices"
+cp "$build/bridge/libpginline.so" "$stage/native/"
+cp -a "$install/share/postgresql" "$stage/runtime/share/"
+# Only the default PL/pgSQL module is shipped; arbitrary contrib extensions
+# and other loadable libraries are not part of this milestone.
+cp "$install/lib/postgresql/plpgsql.so" "$stage/runtime/lib/postgresql/"
+cp "$build/notices/"* "$stage/notices/"
+cp "$build/build-info.txt" "$stage/build-info.txt"
+cp "$root/native/upstream.lock" "$stage/notices/upstream.lock"
+# Preserve the pinned project patches and upstream embedding patches.
+mkdir "$stage/notices/pginline-patches" "$stage/notices/pglite-rs-patches"
+cp "$root/native/patches/"*.patch "$stage/notices/pginline-patches/"
+cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
+# Source distribution licenses for PostgreSQL and the MIT embedding glue.
+# OS glibc/zlib and other DT_NEEDED libraries are not bundled.
+{
+    printf '%s\n' 'PgInline includes the original PostgreSQL engine and catalog data.'
+    printf '%s\n\n' 'The following license texts apply to the bundled components.'
+    printf '%s\n' '=== PostgreSQL (including default PL/pgSQL and catalog resources) ==='
+    cat "$stage/notices/postgresql-COPYRIGHT"
+    printf '\n%s\n' '=== pglite-rs native embedding glue ==='
+    cat "$stage/notices/pglite-rs-LICENSE"
+    printf '\n%s\n' '=== PgInline ==='
+    cat "$stage/notices/PgInline-LICENSE"
+    printf '\n%s\n' 'Pinned source, patches and build provenance: notices/ and build-info.txt.'
+    printf '%s\n' 'System shared libraries listed in build-info.txt must be provided by the OS.'
+} > "$stage/THIRD-PARTY-NOTICES.txt"
+
+# Record actual dependencies and reject unexpected/bundled external libraries.
+{
+    printf '\nLinux dynamic dependencies (OS-provided):\n'
+    ldd "$stage/native/libpginline.so"
+    ldd "$stage/runtime/lib/postgresql/plpgsql.so"
+} >> "$stage/build-info.txt"
+
+seed="$(mktemp -d "$build/seed.XXXXXX")"
+trap 'rm -rf -- "$seed"' EXIT
+"$install/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
+    --auth=trust -U postgres --wal-segsize=16 -D "$seed/data"
+"$install/bin/pg_controldata" "$seed/data" > "$stage/notices/seed-control.txt"
+python3 "$root/scripts/create-runtime-manifest.py" "$stage" "$seed/data" "$POSTGRES_VERSION"
+echo "PASS: build-time-template"
+echo "Runtime payload: $stage"
