@@ -1,0 +1,23 @@
+diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -347,13 +347,19 @@
+ static int
+ InteractiveBackend(StringInfo inBuf)
+ {
+ 	int			c;				/* character read from getc() */
+ 
++#ifdef __PGLITE__
++	/* Embedded startup must not read or redirect the host's stdin. */
++	if (is_pglite_active)
++		return EOF;
++#endif
++
+ 	/*
+ 	 * display a prompt and obtain input from the user
+ 	 */
+ 	printf("backend> ");
+ 	fflush(stdout);
+ 
+ 	resetStringInfo(inBuf);
+ 

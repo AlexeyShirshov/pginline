@@ -48,6 +48,10 @@ gitlink="$(git -C "$upstream" ls-tree HEAD -- postgres-pglite | awk '$1=="160000
 }
 checkout_pinned "$POSTGRES_REPOSITORY" "$POSTGRES_REVISION" "$upstream/postgres-pglite"
 
+# PgInline-specific patch: embedded startup must not read host stdin.
+git -C "$upstream/postgres-pglite" apply --check "$root/native/patches/0001-private-embedded-startup.patch"
+git -C "$upstream/postgres-pglite" apply "$root/native/patches/0001-private-embedded-startup.patch"
+
 # Reuse the pinned, reviewed MIT-licensed C build recipe. It applies the
 # native patches, compiles position-independent PostgreSQL objects and
 # installs the matching catalog, extension and initialization resources.
@@ -70,7 +74,8 @@ test -f "$runtime/share/postgresql/postgres.bki"
 [[ "$("$runtime/bin/initdb" --version)" == "initdb (PostgreSQL) $POSTGRES_VERSION" ]]
 
 cmake -S "$root/native" -B "$output/bridge" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=gcc -DPGINLINE_ENGINE_ARCHIVE="$engine/libpglite.a"
+    -DCMAKE_C_COMPILER=gcc -DPGINLINE_ENGINE_ARCHIVE="$engine/libpglite.a" \
+    -DPGINLINE_ENGINE_SOURCE="$upstream/postgres-pglite" -DPGINLINE_ENGINE_BUILD="$engine/build"
 cmake --build "$output/bridge" --parallel
 
 # These are build-tree resources, not a redistributable NuGet payload.
@@ -88,6 +93,8 @@ cp "$root/LICENSE" "$output/notices/PgInline-LICENSE"
     flex --version
     printf '\nUpstream patch checksums:\n'
     (cd "$upstream/native/patches" && sha256sum ./*.patch)
+    printf '\nPgInline patch checksums:\n'
+    (cd "$root/native/patches" && sha256sum ./*.patch)
     printf '\nPatched PostgreSQL source:\n'
     git -C "$upstream/postgres-pglite" diff --stat
     printf '\nEngine:\n'

@@ -68,3 +68,5 @@ The script compiles pinned PostgreSQL and embedding patches from source, links `
 PgInline's own code is licensed under the [MIT License](LICENSE). PostgreSQL and other third-party components remain subject to their own licenses. Native redistribution requires the corresponding license notices.
 
 See [NuGet release workflow](docs/nuget-publishing.md) for Trusted Publishing setup. The current proof of concept is not a distributable native NuGet package yet.
+
+For the 0.1.1 native boundary and Linux host-isolation contract, see [Native ABI v2](docs/native-abi.md).

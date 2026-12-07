@@ -7,7 +7,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 1, $"Unexpected native ABI version: {version}");
+        Require(version == 2, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)
@@ -15,10 +15,26 @@ internal static class Program
 
         // Preserve the original single-directory smoke invocation.
         var mode = args.Length == 1 ? "--write" : args[0];
-        Require(args.Length is 1 or 2 && mode is "--write" or "--read",
+        Require(args.Length is 1 or 2 && mode is "--write" or "--read" or "--bad-startup",
             "Usage: PgInline.Smoke [--write|--read] initialized-data-directory");
 
         var dataPath = Path.GetFullPath(args[^1]);
+        if (mode == "--bad-startup")
+        {
+            try
+            {
+                using var bad = PgInline.Open(dataPath);
+                throw new InvalidOperationException("Invalid cluster unexpectedly opened.");
+            }
+            catch (PgNativeException error)
+            {
+                Require(error.Status == 4 && error.Message.Contains("PostgreSQL", StringComparison.Ordinal),
+                    $"Unexpected startup diagnostic: {error.Message}");
+                Console.WriteLine($"Startup diagnostic: {error.Message}");
+                Console.WriteLine("PASS: startup-error-contained");
+            }
+            return;
+        }
         var probe = new HostStateProbe();
         probe.Capture("before");
 
@@ -38,7 +54,7 @@ internal static class Program
 
         if (mode == "--write")
         {
-            db.Execute("CREATE TABLE test (id int)");
+            db.Execute("CREATE TABLE test (id int PRIMARY KEY)");
             db.Execute("INSERT INTO test VALUES (42)");
         }
 
@@ -59,11 +75,49 @@ internal static class Program
             "Unexpected empty row set.");
         Console.WriteLine("PASS: text-null-empty-results");
 
+        var syntax = ExpectSqlError(db, "SELEC 1", "42601");
+        Require(syntax.Position is > 0, "Syntax position was not preserved.");
+        Require(db.Query("SELECT 1").Rows[0][0] == "1", "Recovery after syntax error failed.");
+        var unique = ExpectSqlError(db, "INSERT INTO test VALUES (42)", "23505");
+        Require(unique.ConstraintName == "test_pkey" && unique.TableName == "test" && unique.Detail is not null,
+            "Constraint diagnostics were not preserved.");
+        Require(db.Query("SELECT count(*) FROM test").Rows[0][0] == "1", "Recovery after constraint error failed.");
+        for (int i = 0; i < 20; i++)
+            Require(db.Query($"SELECT {i}").Rows[0][0] == i.ToString(CultureInfo.InvariantCulture), "Repeated exchange failed.");
+        Require(syntax.SqlState == "42601" && unique.ConstraintName == "test_pkey", "Diagnostic lifetime corrupted.");
+        Console.WriteLine("PASS: sql-error-recovery");
+        Console.WriteLine("PASS: managed-diagnostic-lifetime");
+
+        // A different managed task must continue relative I/O while the native
+        // worker performs queries. The same opening thread also checks cwd.
+        probe.CheckRelativeFile();
+        Task.Run(probe.CheckRelativeFile).GetAwaiter().GetResult();
+        var hostIo = Task.Run(() =>
+        {
+            for (int i = 0; i < 20; i++) probe.CheckRelativeFile();
+        });
+        db.Query("SELECT 1");
+        hostIo.GetAwaiter().GetResult();
         probe.Capture("after-query");
         db.Dispose();
         probe.Capture("closed");
         probe.Report();
         Console.WriteLine("PASS: shutdown");
+    }
+
+    private static PgSqlException ExpectSqlError(PgInline db, string sql, string sqlState)
+    {
+        try
+        {
+            db.Execute(sql);
+        }
+        catch (PgSqlException error)
+        {
+            Require(error.SqlState == sqlState && error.Severity == "ERROR" && !string.IsNullOrWhiteSpace(error.Message),
+                $"Expected SQLSTATE {sqlState}, received {error.SqlState}: {error.Message}");
+            return error;
+        }
+        throw new InvalidOperationException($"Expected SQLSTATE {sqlState}.");
     }
 
     private static void Require(bool condition, string message)

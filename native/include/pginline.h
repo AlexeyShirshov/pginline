@@ -1,8 +1,7 @@
 #ifndef PGINLINE_H
 #define PGINLINE_H
-
+#include <stddef.h>
 #include <stdint.h>
-
 #if defined(_WIN32)
 # if defined(PGINLINE_BUILD)
 #  define PGINLINE_API __declspec(dllexport)
@@ -14,25 +13,50 @@
 # define PGINLINE_API __attribute__((visibility("default")))
 # define PGINLINE_CALL
 #endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-PGINLINE_API uint32_t PGINLINE_CALL pginline_abi_version(void);
+#define PGINLINE_ABI_VERSION 2u
+typedef struct pginline_buffer {
+    uint8_t *data;
+    size_t length;
+} pginline_buffer;
 
-/* Experimental single-engine ABI (available in engine-enabled builds only).
- * The result bytes are borrowed until the next call or close.
- * All engine calls must use the same OS thread.
+enum pginline_status {
+    PGINLINE_OK = 0,
+    PGINLINE_INVALID_ARGUMENT = 1,
+    PGINLINE_INVALID_STATE = 2,
+    PGINLINE_OUT_OF_MEMORY = 3,
+    PGINLINE_STARTUP_FAILED = 4,
+    PGINLINE_ENGINE_FAILED = 5,
+    PGINLINE_ISOLATION_FAILED = 6,
+    PGINLINE_RESPONSE_LIMIT = 7
+};
+
+PGINLINE_API uint32_t PGINLINE_CALL pginline_abi_version(void);
+PGINLINE_API uint32_t PGINLINE_CALL pginline_buffer_size(void);
+PGINLINE_API void PGINLINE_CALL pginline_free(void *data);
+
+/* Single engine lifetime per process. Engine-enabled builds only.
+ * Synchronous serialized operations; engine-owned native worker.
+ * NUL-terminated absolute UTF-8 paths, borrowed request bytes for the call.
+ * The callee initializes output. Any non-null returned data belongs to the
+ * caller and must be released with pginline_free, independently of other
+ * calls and engine shutdown. On success, exchange returns wire bytes.
+ * SQL ERROR is a normal exchange with ErrorResponse and ReadyForQuery.
+ * On nonzero status, output is a UTF-8 diagnostic, possibly empty on OOM.
+ * See docs/native-abi.md for supported requests and fatal-path restrictions.
  */
-#include <stddef.h>
-PGINLINE_API int PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir);
-PGINLINE_API int PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t input_len,
-                                                const uint8_t **output, size_t *output_len);
-PGINLINE_API int PGINLINE_CALL pginline_close(void);
+PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir,
+                                               const char *runtime_dir,
+                                               pginline_buffer *output);
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
+                                                   size_t input_len,
+                                                   pginline_buffer *output);
+PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *output);
 
 #ifdef __cplusplus
 }
 #endif
-
 #endif

@@ -40,7 +40,8 @@
         "https://github.com/AlexeyShirshov/pginline/issues/34"
       ],
       "markers": [
-        "abi-probe"
+        "abi-probe",
+        "native-owned-buffers"
       ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs"
@@ -161,12 +162,17 @@
       "id": "error-boundary",
       "capability": "Recoverable SQLSTATE/errors, native buffer ownership and fatal-path contract",
       "owner": "native",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/25",
         "https://github.com/AlexeyShirshov/pginline/issues/6"
       ],
-      "markers": [],
+      "markers": [
+        "sql-error-recovery",
+        "managed-diagnostic-lifetime",
+        "startup-error-contained",
+        "fatal-protocol-contained"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs"
       ]
@@ -175,11 +181,14 @@
       "id": "host-isolation",
       "capability": "Unchanged cwd, environment, streams, signal/timer state",
       "owner": "native",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/4"
       ],
-      "markers": [],
+      "markers": [
+        "host-isolation",
+        "host-signal-timer-isolation"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs"
       ]

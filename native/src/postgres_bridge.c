@@ -4,6 +4,9 @@
  * and its engine.rs. No Rust runtime is linked.
  */
 #include "pginline.h"
+#include "host_isolation.h"
+#include <errno.h>
+#include <pthread.h>
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,7 +18,7 @@
 /* Native engine ABI, pinned by the experimental build script. */
 struct Port;
 extern void pgl_native_setup(void);
-extern FILE *pgl_freopen(const char *, const char *, int);
+extern void pgl_set_popen_fn(FILE *(*)(const char *, const char *));
 extern void pgl_set_rw_cbs(ssize_t (*)(void *, size_t), ssize_t (*)(void *, size_t));
 extern int pgl_setPGliteActive(int);
 extern int pgl_backend_main(int, char **);
@@ -39,8 +42,7 @@ static size_t input_size, input_offset;
 static uint8_t *response;
 static size_t response_size, response_capacity;
 static int response_failed;
-static char *original_cwd;
-static char *backend_argv[32];
+static char *backend_argv[48];
 
 static ssize_t receive_bytes(void *buffer, size_t count)
 {
@@ -129,128 +131,276 @@ static int pump(int closing)
              * catches that exit without terminating the host process. */
             if (closing && rc == 99 && input_offset == input_size && !response_failed)
                 return 0;
-            fprintf(stderr, "PgInline: unexpected backend pump status %d (closing=%d)\n", rc, closing);
-            return -5;
+            return PGINLINE_ENGINE_FAILED;
         }
         if (response_failed)
-            return -6;
+            return PGINLINE_RESPONSE_LIMIT;
     }
     return 0;
 }
 
-PGINLINE_API int PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir)
+
+static int32_t buffer_copy(pginline_buffer *out, const void *data, size_t length)
 {
-    if (state || !data_dir || !runtime_dir)
-        return -1;
-    /* Retain argv until process exit; PostgreSQL may keep pointers. */
-    state = 2;
-    original_cwd = getcwd(NULL, 0);
-    if (!original_cwd)
-        return -2;
+    *out = (pginline_buffer){0};
+    if (!length) return PGINLINE_OK;
+    uint8_t *copy = malloc(length);
+    if (!copy) return PGINLINE_OUT_OF_MEMORY;
+    memcpy(copy, data, length);
+    out->data = copy; out->length = length;
+    return PGINLINE_OK;
+}
 
-    size_t path_len = strlen(runtime_dir) + sizeof("/bin/postgres");
-    char *program = malloc(path_len);
-    if (!program)
-        return -2;
-    snprintf(program, path_len, "%s/bin/postgres", runtime_dir);
-    const char *args[] = {
-        program, "--single", "-O", "-j",
-        "-c", "search_path=public",
-        "-c", "exit_on_error=false",
-        "-c", "log_checkpoints=false",
-        "-c", "max_worker_processes=0",
-        "-c", "max_parallel_workers=0",
-        "-c", "max_parallel_workers_per_gather=0",
-        "-c", "max_parallel_maintenance_workers=0",
-        "-D", data_dir, "postgres"
-    };
-    int argc = (int)(sizeof(args) / sizeof(args[0]));
-    for (int i = 0; i < argc; ++i) {
-        backend_argv[i] = strdup(args[i]);
-        if (!backend_argv[i])
-            return -2;
-    }
-    free(program);
-    backend_argv[argc] = NULL;
+static int32_t fail(pginline_buffer *out, int32_t status, const char *message)
+{
+    (void)buffer_copy(out, message, strlen(message));
+    return status;
+}
+static int32_t engine_fail(pginline_buffer *out, int32_t status, const char *fallback)
+{
+    const char *message = pginline_diagnostic();
+    return fail(out, status, message ? message : fallback);
+}
+static FILE *deny_program(const char *command, const char *mode)
+{
+    (void)command; (void)mode; errno = EPERM; return NULL;
+}
 
-    if (setenv("PGDATA", data_dir, 1) || setenv("PGUSER", "postgres", 1) ||
-        setenv("PGDATABASE", "postgres", 1) || setenv("TZ", "UTC", 1) ||
-        setenv("PGTZ", "UTC", 1) || setenv("PGCLIENTENCODING", "UTF8", 1) ||
-        setenv("LANG", "C", 1))
-        return -2;
+/* Distinct callback return values: upstream pgl_native_call returns a
+ * nonnegative exit status when it catches exit(). Never confuse exit(0)
+ * with successful return. All PG calls including recovery are contained
+ * by an outer trampoline. abort/_exit/native faults remain fatal. */
+#define CALL_OK 0x5047
+#define CALL_FAILED (-1)
+#define CALL_LIMIT (-2)
 
-    pgl_native_setup();
-    pgl_freopen("/dev/null", "r", 0);
-    pgl_set_rw_cbs(receive_bytes, send_bytes);
-    pgl_setPGliteActive(1);
-    if (pgl_native_call(pgl_backend_main, argc, backend_argv) != 99)
-        return -3;
+static int startup_call(int argc, char **argv)
+{
+    if (pgl_native_call(pgl_backend_main, argc, argv) != 99) return CALL_FAILED;
     pgl_startPGlite();
-
-    /* PostgreSQL protocol v3 startup packet, transported through memory. */
     static const char parameters[] =
         "user\0postgres\0database\0postgres\0client_encoding\0UTF8\0";
     uint8_t startup[8 + sizeof(parameters)];
     put_u32(startup, (uint32_t)sizeof(startup));
     put_u32(startup + 4, 196608u);
     memcpy(startup + 8, parameters, sizeof(parameters));
-
     begin_exchange(startup, sizeof(startup));
     int rc = ProcessStartupPacket(pgl_getMyProcPort(), true, true);
-    if (rc == 0) {
-        pgl_sendConnData();
-        pgl_pq_flush();
-    }
+    if (!rc) { pgl_sendConnData(); pgl_pq_flush(); }
     end_exchange();
-    if (rc || response_failed || contains_message('E') ||
-        !contains_message('R') || !contains_message('Z'))
-        return -4;
-    state = 1;
-    return 0;
+    return rc || response_failed || contains_message('E') ||
+        !contains_message('R') || !contains_message('Z') ? CALL_FAILED : CALL_OK;
 }
 
-PGINLINE_API int PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t input_len,
-                                                const uint8_t **output, size_t *output_len)
+static int query_call(int argc, char **argv)
 {
-    if (state != 1 || !input || !input_len || !output || !output_len)
-        return -1;
-
-    *output = NULL;
-    *output_len = 0;
-    begin_exchange(input, input_len);
+    (void)argc; (void)argv;
     int rc = pump(0);
-    if (!rc) {
-        PostgresSendReadyForQueryIfNecessary();
-        pgl_pq_flush();
-    }
-    end_exchange();
-    if (rc || response_failed) {
-        state = 2; /* No recovery after a transport failure in this PoC. */
-        return rc ? rc : -6;
-    }
-    *output = response;
-    *output_len = response_size;
-    return 0;
+    if (!rc) { PostgresSendReadyForQueryIfNecessary(); pgl_pq_flush(); }
+    if (rc == PGINLINE_RESPONSE_LIMIT || response_failed) return CALL_LIMIT;
+    return rc ? CALL_FAILED : CALL_OK;
 }
 
-PGINLINE_API int PGINLINE_CALL pginline_close(void)
+static int close_call(int argc, char **argv)
 {
-    if (state != 1)
-        return -1;
-    state = 2;
+    (void)argc; (void)argv;
     static const uint8_t terminate[] = {'X', 0, 0, 0, 4};
     begin_exchange(terminate, sizeof(terminate));
     int rc = pump(1);
     end_exchange();
+    if (rc) return CALL_FAILED;
     pgl_setPGliteActive(0);
     pgl_run_atexit_funcs();
     pgl_native_reset();
-    if (chdir(original_cwd) != 0 && rc == 0)
-        rc = -7;
-    free(original_cwd);
-    original_cwd = NULL;
-    free(response);
-    response = NULL;
-    response_capacity = response_size = 0;
-    return rc;
+    return CALL_OK;
+}
+
+static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginline_buffer *out)
+{
+    int isolate = pginline_worker_isolate();
+    if (isolate) {
+        char message[256];
+        snprintf(message, sizeof(message), "Cannot isolate Linux engine worker: %s", strerror(isolate));
+        return fail(out, PGINLINE_ISOLATION_FAILED, message);
+    }
+    pginline_clear_diagnostics();
+    pginline_install_diagnostics();
+    size_t path_len = strlen(runtime_dir) + sizeof("/bin/postgres");
+    char *program = malloc(path_len);
+    if (!program) return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot allocate program path");
+    snprintf(program, path_len, "%s/bin/postgres", runtime_dir);
+    const char *args[] = {
+        program, "--single", "-O", "-j",
+        "-c", "search_path=public", "-c", "exit_on_error=false",
+        "-c", "log_checkpoints=false", "-c", "log_min_messages=error",
+        "-c", "timezone=UTC", "-c", "log_timezone=UTC",
+        "-c", "update_process_title=off", "-c", "max_worker_processes=0",
+        "-c", "max_parallel_workers=0", "-c", "max_parallel_workers_per_gather=0",
+        "-c", "max_parallel_maintenance_workers=0", "-D", data_dir, "postgres"
+    };
+    int argc = (int)(sizeof(args) / sizeof(args[0]));
+    for (int i = 0; i < argc; ++i) {
+        backend_argv[i] = strdup(args[i]);
+        if (!backend_argv[i]) {
+            free(program);
+            return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot allocate PostgreSQL startup arguments");
+        }
+    }
+    free(program); backend_argv[argc] = NULL;
+    if (pginline_env_set("PGDATA", data_dir) || pginline_env_set("PGUSER", "postgres") ||
+        pginline_env_set("PGDATABASE", "postgres") || pginline_env_set("TZ", "UTC") ||
+        pginline_env_set("PGTZ", "UTC") || pginline_env_set("PGCLIENTENCODING", "UTF8") ||
+        pginline_env_set("LANG", "C"))
+        return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot initialize private PostgreSQL environment");
+    pgl_native_setup();
+    pgl_set_popen_fn(deny_program);
+    pgl_set_rw_cbs(receive_bytes, send_bytes);
+    pgl_setPGliteActive(1);
+    int rc = pgl_native_call(startup_call, argc, backend_argv);
+    end_exchange();
+    if (rc != CALL_OK)
+        return engine_fail(out, PGINLINE_STARTUP_FAILED,
+            "PostgreSQL startup failed: check data directory, PG_VERSION and configuration");
+    return PGINLINE_OK;
+}
+
+static int32_t exchange_engine(const uint8_t *input, size_t length, pginline_buffer *out)
+{
+    pginline_clear_diagnostics();
+    begin_exchange(input, length);
+    int rc = pgl_native_call(query_call, 0, NULL);
+    end_exchange();
+    if (rc == CALL_LIMIT)
+        return fail(out, PGINLINE_RESPONSE_LIMIT, "PostgreSQL response exceeded the 16 MiB buffer limit");
+    if (rc != CALL_OK)
+        return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL engine failed during request execution");
+    if (!contains_message('Z'))
+        return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL did not reach ReadyForQuery");
+    return buffer_copy(out, response, response_size);
+}
+
+static int32_t close_engine(pginline_buffer *out)
+{
+    pginline_clear_diagnostics();
+    int rc = pgl_native_call(close_call, 0, NULL);
+    end_exchange();
+    free(response); response = NULL; response_capacity = response_size = 0;
+    return rc == CALL_OK ? PGINLINE_OK :
+        engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL shutdown failed");
+}
+
+/* One synchronous slot, serialized API callers. PG globals and jump buffers
+ * never leave this native thread. Scheduling/cancellation remains future work. */
+enum operation { OP_OPEN, OP_EXCHANGE, OP_CLOSE, OP_STOP };
+struct request {
+    enum operation op;
+    const char *data_dir, *runtime_dir;
+    const uint8_t *input;
+    size_t length;
+    pginline_buffer *out;
+    int32_t result;
+};
+static pthread_t worker;
+static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t work_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t work_changed = PTHREAD_COND_INITIALIZER;
+static struct request slot;
+static bool pending, finished, worker_created;
+/* state: 0 unused, 1 active, 2 consumed/poisoned; protected by api_lock. */
+
+static void *worker_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&work_lock);
+    for (;;) {
+        while (!pending) pthread_cond_wait(&work_changed, &work_lock);
+        struct request req = slot;
+        pending = false;
+        pthread_mutex_unlock(&work_lock);
+        int32_t rc = PGINLINE_OK;
+        switch (req.op) {
+            case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
+            case OP_EXCHANGE: rc = exchange_engine(req.input, req.length, req.out); break;
+            case OP_CLOSE: rc = close_engine(req.out); break;
+            case OP_STOP: break;
+        }
+        pthread_mutex_lock(&work_lock);
+        slot.result = rc; finished = true; pthread_cond_broadcast(&work_changed);
+        if (req.op == OP_CLOSE || req.op == OP_STOP || (req.op == OP_OPEN && rc != PGINLINE_OK)) {
+            pthread_mutex_unlock(&work_lock); return NULL;
+        }
+    }
+}
+
+static int32_t submit(struct request req)
+{
+    pthread_mutex_lock(&work_lock);
+    slot = req; finished = false; pending = true;
+    pthread_cond_broadcast(&work_changed);
+    while (!finished) pthread_cond_wait(&work_changed, &work_lock);
+    int32_t result = slot.result;
+    pthread_mutex_unlock(&work_lock); return result;
+}
+static void join_worker(void) { pthread_join(worker, NULL); worker_created = false; }
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir,
+                                               pginline_buffer *out)
+{
+    if (!out) return PGINLINE_INVALID_ARGUMENT;
+    *out = (pginline_buffer){0};
+    if (!data_dir || !runtime_dir || data_dir[0] != '/' || runtime_dir[0] != '/')
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Data and runtime paths must be absolute");
+    pthread_mutex_lock(&api_lock);
+    int32_t rc;
+    if (state) rc = fail(out, PGINLINE_INVALID_STATE, "Only one PostgreSQL engine lifetime is supported");
+    else {
+        state = 2;
+        if (pthread_create(&worker, NULL, worker_main, NULL))
+            rc = fail(out, PGINLINE_ISOLATION_FAILED, "Cannot start PostgreSQL worker thread");
+        else {
+            worker_created = true;
+            rc = submit((struct request){.op = OP_OPEN, .data_dir = data_dir, .runtime_dir = runtime_dir, .out = out});
+            if (rc == PGINLINE_OK) state = 1;
+            else join_worker();
+        }
+    }
+    pthread_mutex_unlock(&api_lock); return rc;
+}
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
+{
+    if (!out) return PGINLINE_INVALID_ARGUMENT;
+    *out = (pginline_buffer){0};
+    if (!input || length < 5 || length > 16u * 1024u * 1024u)
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request size");
+    uint32_t declared = ((uint32_t)input[1] << 24) | ((uint32_t)input[2] << 16) |
+                        ((uint32_t)input[3] << 8) | input[4];
+    if (declared != length - 1 ||
+        (input[0] == 'Q' && (length < 6 || input[length - 1] != 0 || memchr(input + 5, 0, length - 6))))
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request frame");
+    /* Reserve a complete invalid type for the isolated FATAL protocol test;
+     * extended protocol, COPY messages and external Terminate are not supported. */
+    if (input[0] != 'Q' && input[0] != '?')
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Only simple query requests are supported");
+    pthread_mutex_lock(&api_lock);
+    int32_t rc;
+    if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
+    else {
+        rc = submit((struct request){.op = OP_EXCHANGE, .input = input, .length = length, .out = out});
+        if (rc != PGINLINE_OK) state = 2;
+    }
+    pthread_mutex_unlock(&api_lock); return rc;
+}
+PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
+{
+    if (!out) return PGINLINE_INVALID_ARGUMENT;
+    *out = (pginline_buffer){0};
+    pthread_mutex_lock(&api_lock);
+    int32_t rc = PGINLINE_OK;
+    if (worker_created) {
+        if (state == 1) rc = submit((struct request){.op = OP_CLOSE, .out = out});
+        else (void)submit((struct request){.op = OP_STOP, .out = out});
+        join_worker();
+    }
+    state = 2;
+    pthread_mutex_unlock(&api_lock); return rc;
 }
