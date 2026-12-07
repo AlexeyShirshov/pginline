@@ -25,12 +25,14 @@ class FakeApi:
             "base": {"ref": "main", "repo": {"full_name": release.REPOSITORY}},
             "milestone": None,
         }
-        self.milestones = [{"title": "0.1.1", "number": 2, "description": "Native ABI."}]
+        self.milestones = [{"title": "0.1.1", "number": 2, "description": "Native ABI.", "state": "open"}]
         self.issues = [
             {"number": 6, "title": "Define ABI", "state": "closed", "state_reason": "completed"},
             {"number": 4, "title": "Contain host state", "state": "open"},
             {"number": 40, "title": "PR", "state": "closed", "pull_request": {}},
         ]
+        for issue in self.issues:
+            issue["milestone"] = {"number": 2, "title": "0.1.1"}
         self.comparison = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
         self.files = [{
             "filename": "native/bridge.c", "status": "modified",
@@ -44,6 +46,8 @@ class FakeApi:
 
     def get(self, path, *, missing_ok=False):
         result = {
+            **{f"issues/{i['number']}": i for i in self.issues},
+            "milestones/2": self.milestones[0],
             "pulls/40": self.pr,
             f"compare/{COMMIT}...main": self.comparison,
             f"git/ref/tags/{TAG}": self.ref,
@@ -61,6 +65,17 @@ class FakeApi:
             "pulls/40/files": self.files,
             "pulls/40/commits": self.commits,
         }[path])
+
+    def patch(self, path, body):
+        self.writes.append((path, deepcopy(body)))
+        if path == "milestones/2":
+            self.milestones[0].update(body)
+            return deepcopy(self.milestones[0])
+        for issue in self.issues:
+            if path == f"issues/{issue['number']}":
+                issue.update(body)
+                return deepcopy(issue)
+        raise AssertionError(f"Unexpected patch: {path}")
 
     def post(self, path, body):
         self.writes.append((path, deepcopy(body)))
@@ -176,11 +191,75 @@ class ReleaseTests(unittest.TestCase):
             release.prepare(self.api, 40)
         self.assertIn("## Pull request description", self.api.annotation["message"])
 
+    def test_close_only_snapshot_then_milestone(self):
+        release.prepare(self.api, 40)
+        metadata, _ = release.decode_metadata(self.api.annotation["message"])
+        self.assertEqual(metadata["issues"], [4, 6])
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [
+            ("issues/4", {"state": "closed", "state_reason": "completed"}),
+            ("milestones/2", {"state": "closed"}),
+        ])
+        self.assertEqual(self.api.issues[1]["state"], "closed")
+        self.assertEqual(self.api.milestones[0]["state"], "closed")
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_changed_membership_rejected_before_writes(self):
+        release.prepare(self.api, 40)
+        self.api.issues.append({"number": 99, "title": "Later work", "state": "open"})
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_open_pull_request_prevents_closure(self):
+        release.prepare(self.api, 40)
+        self.api.issues[2]["state"] = "open"
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_manual_tags_never_close_issues(self):
+        self.api.ref = {"object": {"type": "commit", "sha": COMMIT}}
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+        self.api.ref = {"object": {"type": "tag", "sha": TAG_OBJECT}}
+        self.api.annotation = {
+            "tag": TAG, "message": "Manual notes",
+            "object": {"type": "commit", "sha": COMMIT},
+        }
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_mismatched_metadata_rejected(self):
+        release.prepare(self.api, 40)
+        metadata, notes = release.decode_metadata(self.api.annotation["message"])
+        metadata["milestone"] = 99
+        self.api.annotation["message"] = notes + release.METADATA_PREFIX + release.json.dumps(metadata)
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_closed_issue_reason_is_preserved(self):
+        self.api.issues[0]["state_reason"] = "not_planned"
+        release.prepare(self.api, 40)
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.issues[0]["state_reason"], "not_planned")
+        self.assertNotIn("issues/6", [path for path, _ in self.api.writes])
+
     def test_finalize_is_idempotent(self):
         release.prepare(self.api, 40)
         release.finalize(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes[-1][0], "releases")
-        self.assertEqual(self.api.writes[-1][1]["body"], self.api.annotation["message"])
+        _, notes = release.decode_metadata(self.api.annotation["message"])
+        self.assertEqual(self.api.writes[-1][1]["body"], notes)
+        self.assertNotIn(release.METADATA_PREFIX, notes)
         self.api.writes.clear()
         release.finalize(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes, [])

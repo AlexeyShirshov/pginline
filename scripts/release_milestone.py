@@ -14,6 +14,7 @@ TAG = re.compile(r"v" + VERSION + r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_DIFF_CHARS = 48000
+METADATA_PREFIX = "PgInline-Release-Metadata: "
 
 
 class ReleaseError(RuntimeError):
@@ -53,6 +54,9 @@ class Api:
 
     def post(self, path, body):
         return self.request("POST", path, body)
+
+    def patch(self, path, body):
+        return self.request("PATCH", path, body)
 
     def pages(self, path):
         items = []
@@ -259,7 +263,7 @@ def make_notes(version, pr, milestone, issues, summary=None):
     return "\n".join(lines)
 
 
-def prepare(api, pr_number):
+def resolve_release(api, pr_number):
     pr = api.get(f"pulls/{pr_number}")
     require(pr.get("merged") is True, "The pull request is not merged")
     require(pr["base"]["ref"] == "main", "The pull request must target main")
@@ -286,14 +290,57 @@ def prepare(api, pr_number):
     if pr.get("milestone"):
         require(pr["milestone"]["number"] == milestone["number"], "PR milestone mismatch")
 
+    return pr, version, tag, commit, milestone
+
+
+def encode_metadata(pr, milestone, issues):
+    data = {
+        "schema": 1,
+        "pr": pr["number"],
+        "milestone": milestone["number"],
+        "issues": sorted(i["number"] for i in issues),
+    }
+    return METADATA_PREFIX + json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def decode_metadata(message):
+    # The trailer is appended by code, after all PR and model-generated text.
+    # Older/manual annotations deliberately do not authorize automatic closure.
+    lines = message.rstrip("\n").split("\n")
+    if not lines or not lines[-1].startswith(METADATA_PREFIX):
+        return None, message
+    try:
+        data = json.loads(lines[-1][len(METADATA_PREFIX):])
+    except (ValueError, TypeError) as error:
+        raise ReleaseError("Invalid automated release metadata") from error
+    require(isinstance(data, dict) and set(data) == {"schema", "pr", "milestone", "issues"},
+            "Invalid automated release metadata")
+    require(type(data["schema"]) is int and data["schema"] == 1,
+            "Unsupported release metadata schema")
+    require(all(type(data[key]) is int and data[key] > 0 for key in ("pr", "milestone")),
+            "Invalid release PR or milestone number")
+    numbers = data["issues"]
+    require(isinstance(numbers, list) and all(type(n) is int and n > 0 for n in numbers)
+            and numbers == sorted(set(numbers)), "Invalid release issue snapshot")
+    return data, "\n".join(lines[:-1]).rstrip() + "\n"
+
+
+def milestone_members(api, milestone):
+    items = api.pages(f"issues?state=all&milestone={milestone['number']}")
+    return items
+
+
+def prepare(api, pr_number):
+    pr, version, tag, commit, milestone = resolve_release(api, pr_number)
     current = read_tag(api, tag, commit, missing_ok=True)
     if current is None:
         issues = [
-            issue for issue in api.pages(f"issues?state=all&milestone={milestone['number']}")
+            issue for issue in milestone_members(api, milestone)
             if "pull_request" not in issue
         ]
         summary = model_summary(api, pr, milestone, issues)
         notes = make_notes(version, pr, milestone, issues, summary)
+        notes += "\n" + encode_metadata(pr, milestone, issues) + "\n"
         annotation = api.post("git/tags", {
             "tag": tag, "message": notes, "object": commit, "type": "commit",
             "tagger": {
@@ -313,6 +360,68 @@ def prepare(api, pr_number):
     print(f"Dispatched publish-nuget.yml for {tag}; publication is not yet confirmed")
 
 
+def close_milestone(api, tag, commit):
+    """Called only by the release closure job after successful build and tests."""
+    require(TAG.fullmatch(tag) is not None, "Invalid release tag")
+    require(SHA.fullmatch(commit) is not None, "Invalid release commit")
+    annotation = read_tag(api, tag, commit)
+    if not annotation["annotated"]:
+        print(f"{tag} is a manual lightweight tag; no automatic milestone closure")
+        return
+    metadata, _ = decode_metadata(annotation["message"])
+    if metadata is None:
+        print(f"{tag} has no automatic milestone metadata; no issues will be closed")
+        return
+
+    _, _, expected_tag, expected_commit, milestone = resolve_release(api, metadata["pr"])
+    require(expected_tag == tag and expected_commit == commit,
+            "Release PR does not match the tagged commit and version")
+    require(milestone["number"] == metadata["milestone"], "Release milestone mismatch")
+    expected = set(metadata["issues"])
+
+    def verify_members(items):
+        actual = {i["number"] for i in items if "pull_request" not in i}
+        require(actual == expected,
+                f"Milestone membership changed since tagging: added {sorted(actual - expected)}, "
+                f"removed {sorted(expected - actual)}. Review release scope before retrying.")
+        require(not any("pull_request" in i and i["state"] == "open" for i in items),
+                "Milestone still has an open pull request; refusing to close it")
+
+    # Preflight the complete snapshot before writing. Do not silently include
+    # newly assigned work or close a task that was moved to a different milestone.
+    items = milestone_members(api, milestone)
+    verify_members(items)
+    for number in sorted(expected):
+        issue = api.get(f"issues/{number}")
+        require("pull_request" not in issue and issue.get("milestone") is not None
+                and issue["milestone"]["number"] == milestone["number"],
+                f"Issue #{number} no longer belongs to the release milestone")
+        if issue["state"] == "closed":
+            print(f"Issue #{number} already closed; preserving its state reason")
+            continue
+        require(milestone["state"] == "open",
+                "Milestone already closed but contains open issues; review before retrying")
+        saved = api.patch(f"issues/{number}", {"state": "closed", "state_reason": "completed"})
+        require(saved["state"] == "closed" and saved.get("state_reason") == "completed",
+                f"Could not verify completion of issue #{number}")
+        print(f"Closed issue #{number} as completed")
+
+    # Re-read membership and individual states; don't rely on possibly stale
+    # milestone aggregate counters. An interrupted run is safe to retry.
+    items = milestone_members(api, milestone)
+    verify_members(items)
+    require(all(i["state"] == "closed" for i in items),
+            "Milestone still has open work; refusing to close it")
+    current = api.get(f"milestones/{milestone['number']}")
+    require(current["title"] == tag[1:], "Milestone title changed during completion")
+    if current["state"] == "open":
+        saved = api.patch(f"milestones/{milestone['number']}", {"state": "closed"})
+        require(saved["state"] == "closed", "Could not verify milestone closure")
+        print(f"Closed milestone {current['title']} after successful build and tests")
+    else:
+        print(f"Milestone {current['title']} already closed")
+
+
 def finalize(api, tag, commit):
     require(TAG.fullmatch(tag) is not None, "Invalid release tag")
     require(SHA.fullmatch(commit) is not None, "Invalid release commit")
@@ -325,11 +434,12 @@ def finalize(api, tag, commit):
         require(existing["tag_name"] == tag, "Existing release tag mismatch")
         print(f"GitHub release {tag} already exists; preserving it")
         return
+    _, notes = decode_metadata(annotation["message"])
     api.post("releases", {
         "tag_name": tag,
         "target_commitish": commit,
         "name": f"PgInline {tag[1:]}",
-        "body": annotation["message"],
+        "body": notes,
         "draft": False,
         "prerelease": "-" in tag,
     })
@@ -341,9 +451,10 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--pr", type=int, required=True)
-    finalize_parser = sub.add_parser("finalize")
-    finalize_parser.add_argument("--tag", required=True)
-    finalize_parser.add_argument("--commit", required=True)
+    for command in ("close", "finalize"):
+        tag_parser = sub.add_parser(command)
+        tag_parser.add_argument("--tag", required=True)
+        tag_parser.add_argument("--commit", required=True)
     args = parser.parse_args()
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     api = Api(os.environ["GH_TOKEN"])
@@ -351,6 +462,8 @@ def main():
         if args.command == "prepare":
             require(args.pr > 0, "Invalid pull request number")
             prepare(api, args.pr)
+        elif args.command == "close":
+            close_milestone(api, args.tag, args.commit)
         else:
             finalize(api, args.tag, args.commit)
     except ReleaseError as error:
