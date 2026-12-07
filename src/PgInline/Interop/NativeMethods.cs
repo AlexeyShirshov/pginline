@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace PgInline.Interop;
 
-internal static partial class NativeMethods
+internal static unsafe partial class NativeMethods
 {
     internal const string LibraryName = "pginline";
 
@@ -23,4 +23,15 @@ internal static partial class NativeMethods
     [LibraryImport(LibraryName, EntryPoint = "pginline_abi_version")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial uint AbiVersion();
+    [LibraryImport(LibraryName, EntryPoint = "pginline_open", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int Open(string dataDirectory, string runtimeDirectory);
+
+    [LibraryImport(LibraryName, EntryPoint = "pginline_exchange")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int Exchange(byte* input, nuint inputLength, out byte* output, out nuint outputLength);
+
+    [LibraryImport(LibraryName, EntryPoint = "pginline_close")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int Close();
 }

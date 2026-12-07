@@ -36,4 +36,4 @@ Native binaries are intended to be distributed through NuGet runtime-specific as
 5. Add the managed API, parameterized queries, transactions, persistence and integration tests.
 6. Validate platform matrix, packaging and extension compatibility (including pgvector).
 
-The initial scaffold implements only the ABI probe. No database or query API is available yet.
+The default scaffold implements the ABI probe. A separate experimental Linux x64 engine-enabled build and minimal managed query API are described in [native-poc.md](native-poc.md). They are not yet validated and do not establish platform support.
