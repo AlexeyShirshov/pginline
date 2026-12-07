@@ -8,7 +8,8 @@ internal sealed partial class HostStateProbe
 {
     private static readonly string[] Variables =
     [
-        "PGDATA", "PGUSER", "PGDATABASE", "TZ", "PGTZ", "PGCLIENTENCODING", "LANG"
+        "PGDATA", "PGUSER", "PGDATABASE", "TZ", "PGTZ", "PGCLIENTENCODING", "LANG",
+        "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"
     ];
 
     private const string Sentinel = "pginline-relative-host-probe.txt";
@@ -23,11 +24,19 @@ internal sealed partial class HostStateProbe
         stream.WriteByte(42);
     }
 
+    public void CheckRelativeFile()
+    {
+        if (Directory.GetCurrentDirectory() != Path.GetDirectoryName(_absoluteSentinel) ||
+            !File.Exists(Sentinel) || File.ReadAllBytes(Sentinel) is not [42])
+            throw new InvalidOperationException("Host cwd or relative file I/O was changed.");
+    }
+
     public void Capture(string phase)
     {
         var state = new SortedDictionary<string, string>(StringComparer.Ordinal)
         {
             ["cwd"] = Directory.GetCurrentDirectory(),
+            ["locale"] = Marshal.PtrToStringUTF8(GetLocale(6, IntPtr.Zero)) ?? "<unavailable>",
             ["relative-file-visible"] = File.Exists(Sentinel).ToString(),
             ["absolute-file-visible"] = File.Exists(_absoluteSentinel).ToString(),
             ["fd-count"] = Directory.EnumerateFileSystemEntries("/proc/self/fd").Count().ToString()
@@ -69,14 +78,21 @@ internal sealed partial class HostStateProbe
                 continue;
             foreach (var pair in baseline)
                 if (state.TryGetValue(pair.Key, out var current) && current != pair.Value)
+                {
                     Console.WriteLine($"AUDIT-CHANGED {phase} {pair.Key}: {pair.Value} -> {current}");
+                    if (pair.Key is "cwd" or "locale" or "relative-file-visible" or "fd.0" or "fd.1" or "fd.2" or "SigIgn" or "SigCgt" ||
+                        pair.Key.StartsWith("env.", StringComparison.Ordinal))
+                        throw new InvalidOperationException($"Host isolation invariant changed: {phase} {pair.Key}");
+                }
         }
-        // Absolute host I/O must remain possible; relative-path and process-state
-        // changes are diagnostic until the remediation milestone.
+        CheckRelativeFile();
+        if (Console.ReadLine() != "PgInline host stdin sentinel")
+            throw new InvalidOperationException("Host stdin was consumed or redirected.");
         if (!File.Exists(_absoluteSentinel) || File.ReadAllBytes(_absoluteSentinel) is not [42])
             throw new InvalidOperationException("Absolute host file I/O was corrupted.");
         File.Delete(_absoluteSentinel);
         Console.WriteLine("PASS: host-state-probes");
+        Console.WriteLine("PASS: host-isolation");
     }
 
     private static string ReadLink(string path)
@@ -97,6 +113,9 @@ internal sealed partial class HostStateProbe
 
     // Environment.GetEnvironmentVariable may observe the managed view rather
     // than libc setenv changes. Inspect the actual process C environment.
+    [LibraryImport("libc", EntryPoint = "setlocale")]
+    private static partial nint GetLocale(int category, nint locale);
+
     [LibraryImport("libc", EntryPoint = "getenv", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint GetEnv(string name);
 

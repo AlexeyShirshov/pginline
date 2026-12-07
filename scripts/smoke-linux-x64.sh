@@ -9,7 +9,7 @@ cd "$root"
 [[ "$(id -u)" != 0 ]] || {
     echo "Run the experiment as an unprivileged user (initdb cannot run as root)." >&2; exit 1;
 }
-for tool in dotnet strace python3; do
+for tool in dotnet strace python3 gcc; do
     command -v "$tool" >/dev/null || {
         echo "Missing smoke dependency: $tool" >&2; exit 1;
     }
@@ -64,3 +64,16 @@ run_host() (
 run_host write
 run_host read
 echo "PASS: persistence-across-processes"
+
+# Independent disposable copies, made only after normal engine shutdown.
+cp -a "$fixture/data" "$fixture/bad-startup"
+cp -a "$fixture/data" "$fixture/fatal-data"
+printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/bad-startup/postgresql.conf"
+"$dotnet_exe" "$fixture/managed/PgInline.Smoke.dll" --bad-startup "$fixture/bad-startup"
+
+gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/include" \
+    "$root/tests/native/abi_smoke.c" -L "$build/bridge" \
+    -Wl,-rpath,"$build/bridge" -lpginline -o "$fixture/abi-smoke"
+"$fixture/abi-smoke" normal "$fixture/data" "$runtime"
+"$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
+

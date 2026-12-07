@@ -9,7 +9,7 @@ internal static class WireResult
     {
         List<string>? columns = null;
         var rows = new List<string?[]>();
-        string? error = null;
+        PgSqlException? error = null;
         bool completed = false, ready = false;
         int offset = 0;
         while (offset < response.Length)
@@ -65,30 +65,34 @@ internal static class WireResult
                     completed = true;
                     break;
                 case 'Z':
+                    if (body.Length != 1 || (body[0] != (byte)'I' && body[0] != (byte)'T' && body[0] != (byte)'E'))
+                        throw new InvalidDataException("Invalid ReadyForQuery message.");
                     ready = true;
                     break;
             }
         }
 
+        if (!ready)
+            throw new InvalidDataException("The PostgreSQL response did not reach ReadyForQuery.");
         if (error is not null)
-            throw new InvalidOperationException(error);
-        if (!completed || !ready)
+            throw error;
+        if (!completed)
             throw new InvalidDataException("The PostgreSQL response is incomplete.");
         return new PgResult(columns is null ? Array.Empty<string>() : columns, rows);
     }
 
-    private static string ReadError(ReadOnlySpan<byte> body)
+    private static PgSqlException ReadError(ReadOnlySpan<byte> body)
     {
-        string? message = null, sqlState = null;
+        var fields = new Dictionary<char, string>();
         int pos = 0;
         while (pos < body.Length && body[pos] != 0)
         {
             char field = (char)body[pos++];
-            string value = ReadCString(body, ref pos);
-            if (field == 'M') message = value;
-            if (field == 'C') sqlState = value;
+            fields[field] = ReadCString(body, ref pos);
         }
-        return $"PostgreSQL [{sqlState ?? "unknown"}]: {message ?? "Query failed"}";
+        if (pos != body.Length - 1 || body[pos] != 0)
+            throw new InvalidDataException("Malformed PostgreSQL error fields.");
+        return new PgSqlException(fields);
     }
 
     private static string ReadCString(ReadOnlySpan<byte> body, ref int pos)

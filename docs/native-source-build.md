@@ -40,3 +40,7 @@ Review the upstream source commit, its native patches and licenses. Update both 
 ## Licenses
 
 PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `native/licenses/pglite-rs-LICENSE`); PostgreSQL source carries the PostgreSQL license (see `native/licenses/postgresql-COPYRIGHT`). Preserve upstream file notices. The build copies the original notices from the exact pinned checkouts. System zlib/libc and other platform libraries are not bundled by this milestone. Audit all redistributed components and matching notices before #21 packaging. These build-tree artifacts are not a distributable NuGet release.
+
+## PgInline-specific patches
+
+The source build applies the checked-in `native/patches/0001-private-embedded-startup.patch` before upstream native patches. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.

@@ -1,0 +1,29 @@
+# Native ABI v2 (0.1.1)
+
+This milestone introduces an incompatible ABI revision. Check `pginline_abi_version() == 2` and `pginline_buffer_size() == sizeof(pginline_buffer)` before opening an engine. The current supported native target is Linux x64/glibc, JIT .NET 10, with a matching preinitialized PostgreSQL 17.5 cluster (C/POSIX libc locale). No ADO.NET, Npgsql, WASM, Rust or external database server is used.
+
+## Boundary and ownership
+
+- The C header is `native/include/pginline.h`. Calling convention is C; status is signed 32-bit, ABI version and layout size unsigned 32-bit. Buffers contain a pointer and a native-width byte count (`size_t` / `nuint`).
+- One engine lifetime per process. Native calls are serialized and dispatched to a dedicated native worker. Managed calls remain restricted to the opening managed thread for now. This does not imply async/cancellation or multiple sessions.
+- Open accepts absolute NUL-terminated UTF-8 data and runtime paths. Requests borrow bytes only until the call returns. Simple query protocol is the supported request; typed/extended protocol and COPY are not supported yet.
+- Every output is initialized to null/zero; non-null data is an independent caller-owned allocation, including failure diagnostics. Release exactly once with `pginline_free`, not a platform/managed allocator. Null is safe. Results survive subsequent requests and close. SQL errors are part of a successful wire exchange, not a transport status.
+- Status codes: 0 success, 1 invalid argument/frame, 2 invalid state, 3 allocation failed, 4 startup failure, 5 engine failure, 6 isolation failure, 7 response limit. The current response/request cap is 16 MiB. On nonzero status the output is a bounded UTF-8 diagnostic or null on allocation failure.
+
+## Errors
+
+The native pglite-rs trampoline is entered before backend startup, request execution, recovery/flush and shutdown. Expected internal exit/longjmp statuses are handled natively; no PostgreSQL jump crosses managed frames. A recoverable query ERROR is returned with ReadyForQuery. The managed `PgSqlException` copies all ErrorResponse fields, with SQLSTATE, severity, detail, hint, position and object names as convenience properties. `PgNativeException` carries a numeric native status and diagnostic (startup and fatal PostgreSQL SQLSTATE/message when the log hook supplies them). A nonrecoverable engine error poisons the lifetime. Close joins the worker; restart the entire host to retry.
+
+FATAL can be contained when it follows the patched exit path. PANIC/abort, _exit, memory corruption, synchronous hardware faults and unreviewed extensions may still terminate or corrupt the host; we do not catch signals or promise safe recovery from these. Fatal protocol and invalid-config startup tests run in disposable independent host processes. This is not a security sandbox for hostile SQL.
+
+## Host isolation
+
+Linux `unshare(CLONE_FS)` on the native worker isolates cwd and umask while retaining the same process ID. If unsupported or sandboxed, open fails with status 6; there is no shared-cwd fallback. The host's managed thread and other tasks retain their own cwd.
+
+GNU linker wrappers on the static engine isolate PostgreSQL's environment, C/POSIX locale settings, getopt state and signal registrations; process-title rewriting is bypassed. The PgInline-specific startup patch prevents reading host stdin; host stdio is never redirected. PostgreSQL's native timer shim and the additional clear-timer wrapper do not alter host interval timers. Only worker-local SIGURG latch wakeups and non-signaling PID liveness probes are supported; query cancellation and statement/lock timeouts remain unimplemented. Program execution via the upstream popen callback is refused. No claim is made about arbitrary SQL extensions, libc internals, all process resource limits, or unsupported OS/platforms.
+
+The host probes check cwd, relative file I/O, locale/environment values, stdin/stdout/stderr, signal masks/dispositions and an independent active host timer. File descriptor counts remain diagnostic (the CLR and PostgreSQL allocate resources independently). Cleanup/reopen, resource reclamation and concurrent callers beyond the single native work slot are future lifecycle work.
+
+## Verification
+
+Run `bash scripts/smoke-linux-x64.sh`. Besides the original PID, UTF-8/NULL, persistence and shutdown checks, the suite exercises SQL syntax and unique-constraint diagnostics, subsequent successful queries, repeated ownership/free calls, a retained result after shutdown, normal host I/O and signal/timer probes, isolated bad-config startup and fatal protocol paths. CI is the acceptance authority; no platform or capability is declared validated before the corresponding tests pass.
