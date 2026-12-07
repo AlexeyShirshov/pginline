@@ -6,6 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 build="$(realpath "$1")"
 source "$root/native/upstream.lock"
+export LC_ALL=C
 install="$build/pglite-rs/native/out/install"
 stage="$build/package"
 [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]]
@@ -23,6 +24,16 @@ cp "$install/lib/postgresql/plpgsql.so" "$stage/runtime/lib/postgresql/"
 cp "$build/notices/"* "$stage/notices/"
 cp "$build/build-info.txt" "$stage/build-info.txt"
 cp "$root/native/upstream.lock" "$stage/notices/upstream.lock"
+pgsource="$build/pglite-rs/postgres-pglite"
+# Additional upstream notices associated with bundled engine components.
+# Retain the original notice-bearing files verbatim, not a rewritten license.
+for file in src/backend/regex/COPYRIGHT src/port/getopt.c src/port/getopt_long.c \
+    src/common/sha1.c src/common/sha2.c src/common/md5.c src/port/pg_crc32c_sb8.c \
+    src/timezone/README src/timezone/localtime.c src/timezone/private.h \
+    src/timezone/strftime.c src/timezone/zic.c src/timezone/data/tzdata.zi; do
+    mkdir -p "$stage/notices/postgresql/$(dirname "$file")"
+    cp "$pgsource/$file" "$stage/notices/postgresql/$file"
+done
 # Preserve the pinned project patches and upstream embedding patches.
 mkdir "$stage/notices/pginline-patches" "$stage/notices/pglite-rs-patches"
 cp "$root/native/patches/"*.patch "$stage/notices/pginline-patches/"
@@ -34,6 +45,9 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
     printf '%s\n\n' 'The following license texts apply to the bundled components.'
     printf '%s\n' '=== PostgreSQL (including default PL/pgSQL and catalog resources) ==='
     cat "$stage/notices/postgresql-COPYRIGHT"
+    printf '\n%s\n' '=== Additional PostgreSQL regular-expression copyright ==='
+    cat "$stage/notices/postgresql/src/backend/regex/COPYRIGHT"
+    printf '\n%s\n' 'Additional original component license notices and source headers are retained under notices/postgresql/ (getopt, cryptographic primitives, CRC and timezone data).'
     printf '\n%s\n' '=== pglite-rs native embedding glue ==='
     cat "$stage/notices/pglite-rs-LICENSE"
     printf '\n%s\n' '=== PgInline ==='
@@ -48,6 +62,9 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
     ldd "$stage/native/libpginline.so"
     ldd "$stage/runtime/lib/postgresql/plpgsql.so"
 } >> "$stage/build-info.txt"
+if grep -q 'not found' "$stage/build-info.txt"; then
+    echo "Missing native dynamic dependency." >&2; exit 1
+fi
 
 seed="$(mktemp -d "$build/seed.XXXXXX")"
 trap 'rm -rf -- "$seed"' EXIT

@@ -6,7 +6,7 @@
     <PackageId>PgInline</PackageId>
     <Authors>Alexey Shirshov</Authors>
     <Description>Native in-process PostgreSQL for .NET.</Description>
-    <PackageTags>postgresql;embedded;database;dotnet;native-aot</PackageTags>
+    <PackageTags>postgresql;embedded;database;dotnet;linux-x64</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/AlexeyShirshov/pginline</PackageProjectUrl>
@@ -17,4 +17,18 @@
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
   </ItemGroup>
+  <!-- Full release packages always use a staged native source build.
+       Do not publish a managed-only shell package. -->
+  <ItemGroup Condition="'$(PgInlinePackageRoot)' != ''">
+    <None Include="$(PgInlinePackageRoot)/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-x64/native/libpginline.so" />
+    <None Include="$(PgInlinePackageRoot)/runtime/**/*" Pack="true" PackagePath="pginline-runtime/%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="$(PgInlinePackageRoot)/notices/**/*" Pack="true" PackagePath="notices/%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />
+    <None Include="$(PgInlinePackageRoot)/build-info.txt" Pack="true" PackagePath="/" />
+    <None Include="../../buildTransitive/PgInline.targets" Pack="true" PackagePath="buildTransitive/PgInline.targets" />
+  </ItemGroup>
+  <Target Name="RequirePgInlineNativePayload" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build the matching Linux x64 native runtime and use scripts/pack-linux-x64.sh. Managed-only packages are not supported." />
+    <Error Condition="!Exists('$(PgInlinePackageRoot)/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt')" Text="The PgInline native package staging directory is incomplete." />
+  </Target>
 </Project>

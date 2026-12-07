@@ -27,7 +27,7 @@ const char *pginline_diagnostic(void) { return diagnostic[0] ? diagnostic : NULL
 int pginline_set_runtime_path(const char *program)
 {
     size_t length = strlen(program);
-    if (length >= sizeof(my_exec_path))
+    if (length >= MAXPGPATH)
         return -1;
     memcpy(my_exec_path, program, length + 1);
     return 0;

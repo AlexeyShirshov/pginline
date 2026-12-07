@@ -28,18 +28,18 @@ elif [[ $# == 1 ]]; then
 else
     echo "Usage: $0 [existing-source-build-directory]" >&2; exit 2
 fi
-runtime="$build/pglite-rs/native/out/install"
+runtime="$build/package/runtime"
 test -f "$build/bridge/libpginline.so"
-test -x "$runtime/bin/initdb"
+test -f "$runtime/pginline-template.zip"
+test -f "$runtime/pginline-manifest.json"
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-write" "$fixture/host-read"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/abi-smoke"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
 
-# Fixture preparation is deliberately outside the traced application processes.
-# In-process first-time bootstrap remains #5.
-"$runtime/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
-    --auth=trust -U postgres -D "$fixture/data"
+## The cluster does NOT exist yet: the traced managed Open must initialize it.
+## Build-time seed creation is separate from application execution.
+test ! -e "$fixture/data"
 
 export PGINLINE_NATIVE_PATH="$build/bridge/libpginline.so"
 export PGINLINE_RUNTIME_PATH="$runtime"
@@ -61,6 +61,7 @@ run_host() (
     python3 "$root/scripts/verify-host-trace.py" "$fixture/$mode.trace"
 )
 
+run_host control
 run_host write
 run_host read
 echo "PASS: persistence-across-processes"
