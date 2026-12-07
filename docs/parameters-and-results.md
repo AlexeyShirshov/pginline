@@ -1,0 +1,52 @@
+# Parameters, prepared statements and typed buffered results — 0.1.3
+
+## Native protocol
+
+One synchronous exchange contains Parse (SQL and positional parameter OIDs), Bind (separate lengths, format codes, NULL or bytes), Describe, Execute and a final Sync. No value is interpolated, no SQL tokens are rewritten, and no separate server or ADO.NET/Npgsql layer exists. The native bridge validates frame boundaries, the supported message sequence, format codes and complete Sync before dispatch; PostgreSQL validates semantics. One-shot parameterized statements use the unnamed statement/portal. Named statements are prepared by PostgreSQL, described to obtain actual inferred OIDs and executed with Bind/Describe/Execute/Sync. Dispose sends Close/Sync for the named statement; disposing after database closure is harmless.
+
+The same worker and session lock serialize operations. PostgreSQL owns cached plans, dependency invalidation, transaction state and error recovery. SQLSTATE errors with a completed Sync do not poison the engine. A native fatal/transport failure poisons the lifetime. Requests and responses are limited to 16 MiB; this is a buffered API, not a cursor or COPY transport.
+
+## API
+
+~~~csharp
+using PgInline;
+using Engine = PgInline.PgInline;
+
+using var db = Engine.Open("./data");
+db.Execute("CREATE TABLE IF NOT EXISTS items(id int PRIMARY KEY, name text)");
+var affected = db.ExecuteNonQuery(
+    "INSERT INTO items VALUES($1,$2) ON CONFLICT DO NOTHING",
+    PgParameter.Int32(42), PgParameter.Text("O'Reilly"));
+
+using var query = db.Prepare("SELECT id, name FROM items WHERE id=$1");
+var result = query.Query(PgParameter.Int32(42));
+if (result.Rows.Count != 0)
+{
+    int id = result.Get<int>(0, 0);
+    string name = result.Get<string>(0, 1);
+    uint oid = result.Fields[0].TypeOid;
+}
+~~~
+
+- Query(sql) and Execute(sql) preserve the simple-query API. Query(sql, parameters) uses the extended protocol and accepts exactly one SQL statement; ExecuteNonQuery returns a nullable DML row count and Scalar<T> reads the first field. Result.CommandTag preserves the PostgreSQL tag. A zero-row command has a zero count, not NULL.
+- Prepare(sql, PgType...) accepts explicit types or inference. PrepareWithOids accepts raw OIDs. ParameterTypeOids are obtained from PostgreSQL, and a prepared bind must match the count and resolved OIDs (inferred text or NULL may specify OID zero). The named statement is session-owned; disposing releases it. Do not manually DEALLOCATE or replace provider-owned statement names. If a schema change makes the result shape incompatible, PostgreSQL may return SQLSTATE 0A000; dispose and prepare again. Compatible dependency invalidation/replanning is native.
+- PgResult retains Columns and Rows (raw text, NULL as null) for compatibility. Fields contains name, origin table OID/attribute, type OID/size/modifier and wire format. Get<T> requires the mapped CLR type, rejects NULL, and fails explicitly for unsupported OIDs. Use IsNull, GetNullable<T> for structs, or GetText for raw unknown types and nullable text. Managed results and copied parameter payloads survive native exchanges and disposal.
+
+## Scalar codecs
+
+| PostgreSQL | CLR / parameter factory |
+|---|---|
+| bool, int2, int4, int8 | bool, short, int, long / Boolean, Int16, Int32, Int64 |
+| float4, float8, numeric | float, double, decimal / Float32, Float64, Numeric |
+| text, varchar, bpchar | string / Text or FromText with explicit OID |
+| bytea, uuid | byte[], Guid / Bytea, Uuid |
+| date, time | DateOnly, TimeOnly / Date, Time |
+| timestamp, timestamptz | unspecified DateTime, DateTimeOffset / Timestamp, TimestampTz |
+| timetz, interval | PgTimeTz, PgInterval / TimeTz, Interval |
+| oid, xid, xid8, tid | uint, uint, ulong, PgTid / Oid, Xid, Xid8, Tid |
+
+Fixed-width scalar values, bytea, UUID and temporal values bind in PostgreSQL's binary format; numeric/text use invariant UTF-8. PgParameter.FromText(oid, value) supports text fallback, Inferred(value) passes OID zero, FromBinary(oid, bytes) requires an explicit OID, and Null(oid) supplies a SQL NULL. Parameter buffers are copied at construction. Text NUL and malformed UTF-16 are rejected. The engine is started with ISO/YMD date output, ISO-8601 intervals, hexadecimal bytea, UTC timezone and round-trip float precision. Results are text mode; the scalar decoders rely on those output settings. If the caller changes formatting GUCs, restore the documented settings before typed reads or use raw text. PostgreSQL timestamps are microsecond-resolution; sub-microsecond CLR values and mismatched DateTime.Kind are rejected rather than silently converted. Timestamptz retains the instant, not the original offset. DateTimeOffset rejects nonrepresentable offsets. BC dates, infinities for CLR temporal/numeric types, 24:00 TimeOnly and out-of-range values are not mapped; raw text remains available. Decimal conversion rejects any precision loss. PgInterval retains months, days and microseconds independently, including mixed signs; do not silently flatten calendar months into TimeSpan.
+
+## Validation and remaining work
+
+The native ABI is v4; the managed assembly, native engine and manifest must match. The integration smoke covers direct C frames, invalid frame/Sync rejection, text and binary parameters, injection-like strings, repeated placeholders, NULL/empty values, Parse/Bind/Execute errors and recovery, prepared plan reuse and schema changes, DML counts, typed metadata, finite scalar round trips under a non-English CLR culture, precision rejection, transaction rollback and concurrent callers. The installed-package consumer independently prepares/binds/reads using the actual NuGet candidate. The existing initialization, host isolation, PL/pgSQL and persistence tests remain mandatory. No production, Native AOT, cross-platform, streaming, binary result format, arbitrary extension, arrays/ranges/composites/JSON codec, async/cancellation or full Nextorm parity claim is made by this increment.
