@@ -1,0 +1,269 @@
+"""Offline release automation tests. No network or real credentials."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import release_milestone as release
+
+COMMIT = "a" * 40
+TAG_OBJECT = "b" * 40
+TAG = "v0.1.1"
+
+
+class FakeApi:
+    def __init__(self):
+        self.pr = {
+            "number": 40,
+            "title": "0.1.1 - native ABI",
+            "body": "Implement the native ABI.",
+            "merged": True,
+            "merge_commit_sha": COMMIT,
+            "head": {"ref": "release/0.1.1", "repo": {"full_name": release.REPOSITORY}},
+            "base": {"ref": "main", "repo": {"full_name": release.REPOSITORY}},
+            "milestone": None,
+        }
+        self.milestones = [{"title": "0.1.1", "number": 2, "description": "Native ABI.", "state": "open"}]
+        self.issues = [
+            {"number": 6, "title": "Define ABI", "state": "closed", "state_reason": "completed"},
+            {"number": 4, "title": "Contain host state", "state": "open"},
+            {"number": 40, "title": "PR", "state": "closed", "pull_request": {}},
+        ]
+        for issue in self.issues:
+            issue["milestone"] = {"number": 2, "title": "0.1.1"}
+        self.comparison = {"status": "ahead", "merge_base_commit": {"sha": COMMIT}}
+        self.files = [{
+            "filename": "native/bridge.c", "status": "modified",
+            "additions": 1, "deletions": 0, "patch": "+" * 8000,
+        }]
+        self.commits = [{"sha": COMMIT, "commit": {"message": "Native ABI"}}]
+        self.ref = None
+        self.annotation = None
+        self.release = None
+        self.writes = []
+
+    def get(self, path, *, missing_ok=False):
+        result = {
+            **{f"issues/{i['number']}": i for i in self.issues},
+            **{f"milestones/{m['number']}": m for m in self.milestones},
+            "pulls/40": self.pr,
+            f"compare/{COMMIT}...main": self.comparison,
+            f"git/ref/tags/{TAG}": self.ref,
+            f"git/tags/{TAG_OBJECT}": self.annotation,
+            f"releases/tags/{TAG}": self.release,
+        }[path]
+        if result is None and not missing_ok:
+            raise AssertionError(f"Unexpected missing path: {path}")
+        return deepcopy(result)
+
+    def pages(self, path):
+        return deepcopy({
+            "milestones?state=all": self.milestones,
+            "issues?state=all&milestone=2": self.issues,
+            "pulls/40/files": self.files,
+            "pulls/40/commits": self.commits,
+        }[path])
+
+    def patch(self, path, body):
+        self.writes.append((path, deepcopy(body)))
+        if path == "milestones/2":
+            self.milestones[0].update(body)
+            return deepcopy(self.milestones[0])
+        for issue in self.issues:
+            if path == f"issues/{issue['number']}":
+                issue.update(body)
+                return deepcopy(issue)
+        raise AssertionError(f"Unexpected patch: {path}")
+
+    def post(self, path, body):
+        self.writes.append((path, deepcopy(body)))
+        if path == "git/tags":
+            self.annotation = {
+                "tag": body["tag"], "message": body["message"],
+                "object": {"type": body["type"], "sha": body["object"]},
+            }
+            return {"sha": TAG_OBJECT}
+        if path == "git/refs":
+            self.ref = {"object": {"type": "tag", "sha": body["sha"]}}
+        elif path == "releases":
+            self.release = {"tag_name": body["tag_name"]}
+        elif path != "actions/workflows/publish-nuget.yml/dispatches":
+            raise AssertionError(f"Unexpected write: {path}")
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi()
+        self.env = patch.dict("os.environ", {"OPENROUTER_API_KEY": ""})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_exact_and_legacy_branch(self):
+        self.assertEqual(release.branch_version("release/0.1.1"), "0.1.1")
+        self.assertEqual(release.branch_version("release/0.1.0-foundation"), "0.1.0")
+        for branch in ["main", "release/0.01.1", "release/0.1", "release/0.1.1/extra"]:
+            with self.assertRaises(release.ReleaseError):
+                release.branch_version(branch)
+
+    def test_annotated_tag_and_dispatch(self):
+        release.prepare(self.api, 40)
+        self.assertEqual([path for path, _ in self.api.writes],
+                         ["git/tags", "git/refs", "actions/workflows/publish-nuget.yml/dispatches"])
+        notes = self.api.annotation["message"]
+        self.assertIn("PgInline 0.1.1", notes)
+        self.assertIn("#6", notes)
+        self.assertIn("(closed: completed)", notes)
+        self.assertIn("(open)", notes)
+        self.assertIn("Implement the native ABI.", notes)
+        self.assertNotIn("#40 — PR (closed)", notes)
+        self.assertEqual(self.api.writes[-1][1], {"ref": TAG})
+
+    def test_retry_does_not_replace_tag(self):
+        release.prepare(self.api, 40)
+        original = deepcopy(self.api.annotation)
+        self.api.writes.clear()
+        release.prepare(self.api, 40)
+        self.assertEqual(self.api.annotation, original)
+        self.assertEqual([p for p, _ in self.api.writes],
+                         ["actions/workflows/publish-nuget.yml/dispatches"])
+
+    def test_conflicting_tag_rejected(self):
+        self.api.ref = {"object": {"type": "commit", "sha": "c" * 40}}
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40)
+        self.assertEqual(self.api.writes, [])
+
+    def test_unmerged_and_fork_rejected(self):
+        self.api.pr["merged"] = False
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40)
+        self.api.pr["merged"] = True
+        self.api.pr["head"]["repo"]["full_name"] = "someone/pginline"
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40)
+        self.assertEqual(self.api.writes, [])
+
+    def test_missing_milestone_and_unreachable_commit(self):
+        self.api.milestones = []
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40)
+        self.api.comparison["status"] = "diverged"
+        with self.assertRaises(release.ReleaseError):
+            release.prepare(self.api, 40)
+        self.assertEqual(self.api.writes, [])
+
+    def test_bounded_context(self):
+        evidence = release.diff_context(self.api, self.api.pr, self.api.milestones[0],
+                                        self.api.issues)
+        self.assertEqual(len(evidence["files"][0]["patch"]), 6000)
+        self.assertTrue(evidence["files"][0]["patch_incomplete"])
+
+    def test_summary_validation(self):
+        summary = release.validate_summary(
+            '{"summary":["Added ABI checks"],"limitations":["Linux only"]}'
+        )
+        self.assertEqual(summary["summary"], ["Added ABI checks"])
+        for bad in [
+            '{"summary":[],"limitations":[]}',
+            '{"summary":["https://example.com"],"limitations":[]}',
+            '{"summary":["@someone"],"limitations":[]}',
+            '{"summary":["<img>"],"limitations":[]}',
+            '{"summary":["ok"],"limitations":[],"version":"9.0.0"}',
+        ]:
+            with self.assertRaises(release.ReleaseError):
+                release.validate_summary(bad)
+
+    def test_ai_summary_cannot_change_release_metadata(self):
+        with patch.object(release, "model_summary", return_value={
+            "summary": ["Added ABI checks"], "limitations": ["Linux only"],
+        }):
+            release.prepare(self.api, 40)
+        self.assertIn("## Changes (AI-generated summary)", self.api.annotation["message"])
+        self.assertIn("Added ABI checks", self.api.annotation["message"])
+        self.assertEqual(self.api.annotation["object"]["sha"], COMMIT)
+        self.assertEqual(self.api.writes[-1][1], {"ref": TAG})
+
+    def test_model_failure_falls_back(self):
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
+                patch.object(release.urllib.request, "build_opener", side_effect=TimeoutError):
+            release.prepare(self.api, 40)
+        self.assertIn("## Pull request description", self.api.annotation["message"])
+
+    def test_close_only_snapshot_then_milestone(self):
+        release.prepare(self.api, 40)
+        metadata, _ = release.decode_metadata(self.api.annotation["message"])
+        self.assertEqual(metadata["issues"], [4, 6])
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [
+            ("issues/4", {"state": "closed", "state_reason": "completed"}),
+            ("milestones/2", {"state": "closed"}),
+        ])
+        self.assertEqual(self.api.issues[1]["state"], "closed")
+        self.assertEqual(self.api.milestones[0]["state"], "closed")
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_changed_membership_rejected_before_writes(self):
+        release.prepare(self.api, 40)
+        self.api.issues.append({"number": 99, "title": "Later work", "state": "open"})
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_open_pull_request_prevents_closure(self):
+        release.prepare(self.api, 40)
+        self.api.issues[2]["state"] = "open"
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_manual_tags_never_close_issues(self):
+        self.api.ref = {"object": {"type": "commit", "sha": COMMIT}}
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+        self.api.ref = {"object": {"type": "tag", "sha": TAG_OBJECT}}
+        self.api.annotation = {
+            "tag": TAG, "message": "Manual notes",
+            "object": {"type": "commit", "sha": COMMIT},
+        }
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_mismatched_metadata_rejected(self):
+        release.prepare(self.api, 40)
+        metadata, notes = release.decode_metadata(self.api.annotation["message"])
+        metadata["milestone"] = 99
+        self.api.annotation["message"] = notes + release.METADATA_PREFIX + release.json.dumps(metadata)
+        self.api.writes.clear()
+        with self.assertRaises(release.ReleaseError):
+            release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+    def test_closed_issue_reason_is_preserved(self):
+        self.api.issues[0]["state_reason"] = "not_planned"
+        release.prepare(self.api, 40)
+        self.api.writes.clear()
+        release.close_milestone(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.issues[0]["state_reason"], "not_planned")
+        self.assertNotIn("issues/6", [path for path, _ in self.api.writes])
+
+    def test_finalize_is_idempotent(self):
+        release.prepare(self.api, 40)
+        release.finalize(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes[-1][0], "releases")
+        _, notes = release.decode_metadata(self.api.annotation["message"])
+        self.assertEqual(self.api.writes[-1][1]["body"], notes)
+        self.assertNotIn(release.METADATA_PREFIX, notes)
+        self.api.writes.clear()
+        release.finalize(self.api, TAG, COMMIT)
+        self.assertEqual(self.api.writes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
