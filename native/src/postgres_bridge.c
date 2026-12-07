@@ -124,8 +124,12 @@ static int pump(int closing)
         if (rc == 100)
             PostgresMainLongJmp();
         else if (rc != -1) {
-            if (closing && rc == 0)
+            /* postgres-pglite returns PGLITE_EXIT_ALIVE (99) on
+             * Terminate while embedding is active; the native trampoline
+             * catches that exit without terminating the host process. */
+            if (closing && rc == 99 && input_offset == input_size && !response_failed)
                 return 0;
+            fprintf(stderr, "PgInline: unexpected backend pump status %d (closing=%d)\n", rc, closing);
             return -5;
         }
         if (response_failed)
