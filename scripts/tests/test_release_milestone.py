@@ -47,14 +47,15 @@ class FakeApi:
         self.writes = []
 
     def get(self, path, *, missing_ok=False):
+        current_tag = "v" + self.milestones[0]["title"] if self.milestones else TAG
         result = {
             **{f"issues/{i['number']}": i for i in self.issues},
             **{f"milestones/{m['number']}": m for m in self.milestones},
             "pulls/40": self.pr,
             f"compare/{COMMIT}...main": self.comparison,
-            f"git/ref/tags/{TAG}": self.ref,
+            f"git/ref/tags/{current_tag}": self.ref,
             f"git/tags/{TAG_OBJECT}": self.annotation,
-            f"releases/tags/{TAG}": self.release,
+            f"releases/tags/{current_tag}": self.release,
         }[path]
         if result is None and not missing_ok:
             raise AssertionError(f"Unexpected missing path: {path}")
@@ -349,6 +350,20 @@ class ReleaseTests(unittest.TestCase):
         self.api.writes.clear()
         release.close_milestone(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes, [])
+
+    def test_package_milestone_defers_until_publication(self):
+        self.api.pr["head"]["ref"] = "release/0.1.2"
+        self.api.milestones[0]["title"] = "0.1.2"
+        release.prepare(self.api, 40)
+        self.api.writes.clear()
+        release.close_milestone(self.api, "v0.1.2", COMMIT)
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(self.api.milestones[0]["state"], "open")
+        release.finalize(self.api, "v0.1.2", COMMIT)
+        self.assertEqual(self.api.release["tag_name"], "v0.1.2")
+        release.close_milestone(self.api, "v0.1.2", COMMIT, package_verified=True)
+        self.assertEqual(self.api.milestones[0]["state"], "closed")
+        self.assertEqual(self.api.issues[1]["state"], "closed")
 
     def test_changed_membership_rejected_before_writes(self):
         release.prepare(self.api, 40)

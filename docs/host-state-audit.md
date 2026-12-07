@@ -39,3 +39,7 @@ python3 scripts/verify-parity.py --log smoke.log
 5. #13: implement cancellation and timeouts with an engine-owned mechanism; no process-global timer/signal assumptions.
 
 Until these changes are validated, do not embed the PoC in a production application or claim isolation.
+
+## 0.1.2 descriptor ownership
+
+See [bootstrap and lifecycle](bootstrap-lifecycle.md#resource-ownership) for private worker fd tables, the warmed CLR control and the native descriptor identity assertions. The 0.1.1 numeric +5 was not enough to prove ownership; actual descriptor targets are now captured.

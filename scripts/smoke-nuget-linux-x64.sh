@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Install the EXACT .nupkg from a local-only feed into a fresh consumer.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+[[ $# == 2 ]] || { echo "Usage: $0 package-directory version" >&2; exit 2; }
+packages="$(realpath "$1")"
+version="$2"
+python3 "$root/scripts/verify-nuget-package.py" "$packages" "$version" --release
+fixture="$(mktemp -d)"
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture"; else echo "Package consumer failure evidence: $fixture" >&2; fi' EXIT
+unset PGINLINE_NATIVE_PATH PGINLINE_RUNTIME_PATH
+export NUGET_PACKAGES="$fixture/nuget-cache"
+export DOTNET_CLI_HOME="$fixture/dotnet-home"
+export DOTNET_NOLOGO=true
+mkdir -p "$fixture/consumer" "$fixture/unrelated working dir"
+# Python writes XML escaping safely, including a package source with spaces.
+python3 - "$packages" "$version" "$fixture" <<'PY'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+source, version, root = sys.argv[1:]
+root = Path(root)
+config = ET.Element("configuration")
+sources = ET.SubElement(config, "packageSources")
+ET.SubElement(sources, "clear")
+ET.SubElement(sources, "add", key="local-only", value=source)
+ET.ElementTree(config).write(root / "NuGet.Config", encoding="utf-8", xml_declaration=True)
+project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+props = ET.SubElement(project, "PropertyGroup")
+for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0", "Nullable": "enable",
+                   "ImplicitUsings": "enable", "UseAppHost": "false", "NuGetAudit": "false"}.items():
+    ET.SubElement(props, key).text = value
+ET.SubElement(ET.SubElement(project, "ItemGroup"), "PackageReference",
+              Include="PgInline", Version=f"[{version}]")
+ET.ElementTree(project).write(root / "consumer/Consumer.csproj", encoding="utf-8")
+PY
+cp "$root/tests/PgInline.PackageConsumer/Program.cs" "$fixture/consumer/Program.cs"
+cd "$fixture/consumer"
+dotnet restore --configfile "$fixture/NuGet.Config" --packages "$NUGET_PACKAGES"
+dotnet build --no-restore -c Release -o "$fixture/built app"
+dotnet publish --no-restore -c Release -o "$fixture/published app"
+for dir in "$fixture/built app" "$fixture/published app"; do
+    test -f "$dir/pginline-runtime/pginline-manifest.json"
+    test -f "$dir/pginline-runtime/pginline-template.zip"
+    test -f "$dir/pginline-runtime/share/postgresql/postgres.bki"
+    # Prove the installed output has no bundled external initdb/postgres.
+    test -z "$(find "$dir" -type f \( -name initdb -o -name postgres -o -name pg_ctl \) -print -quit)"
+done
+
+run_host() (
+    local label="$1" app="$2" mode="$3" data="$4"
+    cd "$fixture/unrelated working dir"
+    strace -f -qq -e trace=process -o "$fixture/$label.trace" \
+        "$(command -v dotnet)" "$app/Consumer.dll" "$mode" "$data" | tee "$fixture/$label.log"
+    python3 "$root/scripts/verify-host-trace.py" "$fixture/$label.trace"
+)
+# Nonexistent and empty target directories, ordinary build AND publish output.
+run_host first "$fixture/built app" write "$fixture/first data"
+run_host reopen "$fixture/published app" read "$fixture/first data"
+mkdir "$fixture/second data"
+run_host second "$fixture/published app" write "$fixture/second data"
+id_first="$(sed -n 's/^SYSTEM_ID=//p' "$fixture/first.log")"
+id_reopen="$(sed -n 's/^SYSTEM_ID=//p' "$fixture/reopen.log")"
+id_second="$(sed -n 's/^SYSTEM_ID=//p' "$fixture/second.log")"
+[[ -n "$id_first" && "$id_first" == "$id_reopen" && -n "$id_second" && "$id_first" != "$id_second" ]]
+echo "PASS: independent-cluster-identities"
+echo "PASS: clean-nuget-consumer"

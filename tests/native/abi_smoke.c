@@ -2,6 +2,11 @@
 #include "pginline.h"
 
 #include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,9 +49,110 @@ static void check_host(void)
           timer.it_interval.tv_sec == 120, "Host interval timer was changed");
 }
 
+/* A pure C host separates native descriptor ownership from lazy CLR files,
+ * pipes and threadpool allocations. No probe-created fd is counted. */
+struct fd_item {
+    int fd, flags;
+    dev_t dev;
+    ino_t ino;
+};
+struct fd_inventory {
+    struct fd_item item[256];
+    size_t count;
+};
+
+static struct fd_inventory snapshot(const char *phase)
+{
+    struct fd_inventory result = {0};
+    DIR *dir = opendir("/proc/self/fd");
+    check(dir != NULL, "Cannot enumerate host descriptors");
+    int own = dirfd(dir);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        char *end;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (!*entry->d_name || *end || fd < 0 || fd > 2147483647L || fd == own)
+            continue;
+        struct stat st;
+        if (fstat((int)fd, &st) != 0) continue;
+        check(result.count < sizeof(result.item) / sizeof(result.item[0]), "Unexpected host fd inventory size");
+        int flags = fcntl((int)fd, F_GETFD);
+        char name[64], target[512];
+        snprintf(name, sizeof(name), "/proc/self/fd/%ld", fd);
+        ssize_t n = readlink(name, target, sizeof(target) - 1);
+        if (n < 0) continue;
+        target[n] = '\0';
+        result.item[result.count++] = (struct fd_item){(int)fd, flags, st.st_dev, st.st_ino};
+        printf("NATIVE-FD %s %ld dev=%llu ino=%llu flags=%d %s\n", phase, fd,
+               (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, flags, target);
+    }
+    closedir(dir);
+    return result;
+}
+
+static void same_descriptors(const struct fd_inventory *before, const char *phase)
+{
+    struct fd_inventory actual = snapshot(phase);
+    check(actual.count == before->count, "Native engine leaked a descriptor into the host table");
+    for (size_t i = 0; i < before->count; i++) {
+        const struct fd_item *expected = &before->item[i];
+        int found = 0;
+        for (size_t j = 0; j < actual.count; j++) {
+            const struct fd_item *item = &actual.item[j];
+            if (item->fd == expected->fd && item->dev == expected->dev &&
+                item->ino == expected->ino && item->flags == expected->flags)
+                found = 1;
+        }
+        check(found, "Native engine closed or replaced a host-owned descriptor");
+    }
+}
+
+static void verify_private_worker(int sentinel)
+{
+    struct stat expected;
+    check(fstat(sentinel, &expected) == 0, "Host pipe unavailable");
+    DIR *tasks = opendir("/proc/self/task");
+    check(tasks != NULL, "Cannot enumerate worker thread");
+    int workers = 0;
+    struct dirent *task;
+    while ((task = readdir(tasks)) != NULL) {
+        char *end;
+        long tid = strtol(task->d_name, &end, 10);
+        if (!*task->d_name || *end || tid <= 0 || tid == getpid()) continue;
+        char path[96];
+        snprintf(path, sizeof(path), "/proc/self/task/%ld/fd", tid);
+        DIR *fds = opendir(path);
+        check(fds != NULL, "Cannot inspect worker fd table");
+        struct dirent *fd;
+        int seen = 0;
+        while ((fd = readdir(fds)) != NULL) {
+            char *fd_end;
+            long number = strtol(fd->d_name, &fd_end, 10);
+            if (!*fd->d_name || *fd_end || number < 0) continue;
+            char link[128], target[512];
+            snprintf(link, sizeof(link), "%s/%ld", path, number);
+            struct stat st;
+            if (stat(link, &st) != 0) continue;
+            check(st.st_dev != expected.st_dev || st.st_ino != expected.st_ino,
+                  "Worker retained an unrelated host pipe");
+            ssize_t n = readlink(link, target, sizeof(target) - 1);
+            if (n >= 0) {
+                target[n] = '\0';
+                printf("WORKER-FD active tid=%ld fd=%ld %s\n", tid, number, target);
+            }
+            if (number >= 3) seen++;
+        }
+        closedir(fds);
+        check(seen > 0, "Worker did not expose its private native descriptors");
+        workers++;
+    }
+    closedir(tasks);
+    check(workers == 1, "Expected exactly one native worker thread");
+}
+
 int main(int argc, char **argv)
 {
-    check(argc == 4, "usage: abi_smoke normal|fatal data-dir runtime-dir");
+    check(argc == 4, "usage: abi_smoke normal|fatal|startup data-dir runtime-dir");
     check(pginline_abi_version() == PGINLINE_ABI_VERSION &&
           pginline_buffer_size() == sizeof(pginline_buffer), "ABI layout mismatch");
     pginline_free(NULL);
@@ -57,10 +163,24 @@ int main(int argc, char **argv)
     struct itimerval timer = {{120, 0}, {120, 0}};
     check(setitimer(ITIMER_REAL, &timer, NULL) == 0, "Host timer setup failed");
 
+    int sentinel[2];
+    check(pipe(sentinel) == 0, "Cannot create host-owned sentinel pipe");
+    struct fd_inventory before = snapshot("before");
     pginline_buffer out;
     int32_t rc = pginline_open(argv[2], argv[3], &out);
+    if (strcmp(argv[1], "startup") == 0) {
+        check(rc == PGINLINE_STARTUP_FAILED && out.data && out.length, "Expected contained startup failure");
+        pginline_free(out.data);
+        same_descriptors(&before, "startup-failed");
+        check_host();
+        close(sentinel[0]); close(sentinel[1]);
+        puts("PASS: native-startup-fd-isolation");
+        return 0;
+    }
     ok(rc, out); pginline_free(out.data);
     check_host();
+    same_descriptors(&before, "active");
+    verify_private_worker(sentinel[0]);
 
     if (strcmp(argv[1], "fatal") == 0) {
         /* Invalid but complete protocol frame: PostgreSQL FATAL 08P01.
@@ -77,6 +197,9 @@ int main(int argc, char **argv)
         rc = pginline_close(&out);
         ok(rc, out); pginline_free(out.data);
         check_host();
+        same_descriptors(&before, "fatal-closed");
+        close(sentinel[0]); close(sentinel[1]);
+        puts("PASS: native-fatal-fd-isolation");
         puts("PASS: fatal-protocol-contained");
         return 0;
     }
@@ -98,9 +221,13 @@ int main(int argc, char **argv)
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();
+    same_descriptors(&before, "after-query");
     rc = pginline_close(&out);
     ok(rc, out); pginline_free(out.data);
     check_host();
+    same_descriptors(&before, "closed");
+    close(sentinel[0]); close(sentinel[1]);
+    puts("PASS: native-fd-isolation");
     check(memcmp(snapshot, first.data, first.length) == 0, "Owned result changed after close");
     pginline_free(first.data); free(snapshot);
     puts("PASS: native-owned-buffers");

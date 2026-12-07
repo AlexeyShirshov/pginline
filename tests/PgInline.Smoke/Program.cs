@@ -7,7 +7,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 2, $"Unexpected native ABI version: {version}");
+        Require(version == 3, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)
@@ -15,8 +15,8 @@ internal static class Program
 
         // Preserve the original single-directory smoke invocation.
         var mode = args.Length == 1 ? "--write" : args[0];
-        Require(args.Length is 1 or 2 && mode is "--write" or "--read" or "--bad-startup",
-            "Usage: PgInline.Smoke [--write|--read] initialized-data-directory");
+        Require(args.Length is 1 or 2 && mode is "--write" or "--read" or "--bad-startup" or "--control",
+            "Usage: PgInline.Smoke [--write|--read|--bad-startup|--control] data-directory");
 
         var dataPath = Path.GetFullPath(args[^1]);
         if (mode == "--bad-startup")
@@ -36,9 +36,57 @@ internal static class Program
             return;
         }
         var probe = new HostStateProbe();
+        probe.Capture("warmup");
+        Task.Run(probe.CheckRelativeFile).GetAwaiter().GetResult();
         probe.Capture("before");
+        if (mode == "--control")
+        {
+            probe.Capture("active");
+            for (int i = 0; i < 20; i++)
+                Task.Run(probe.CheckRelativeFile).GetAwaiter().GetResult();
+            probe.Capture("after-query");
+            probe.Capture("closed");
+            probe.Report();
+            Console.WriteLine("PASS: warmed-host-control");
+            return;
+        }
 
-        using var db = PgInline.Open(dataPath);
+        if (mode == "--write")
+        {
+            // Invalid paths must not consume the native engine lifetime or
+            // overwrite unrelated content.
+            var invalid = dataPath + "-nonempty";
+            Directory.CreateDirectory(invalid);
+            File.WriteAllText(Path.Combine(invalid, "keep.txt"), "preserve");
+            ExpectFailure<IOException>(() => PgInline.Open(invalid));
+            Require(File.ReadAllText(Path.Combine(invalid, "keep.txt")) == "preserve", "Unrelated content was modified.");
+            Directory.Delete(invalid, true);
+            var incompatible = dataPath + "-incompatible";
+            Directory.CreateDirectory(incompatible);
+            File.WriteAllText(Path.Combine(incompatible, "PG_VERSION"), "16\n");
+            ExpectFailure<InvalidDataException>(() => PgInline.Open(incompatible));
+            Require(File.ReadAllText(Path.Combine(incompatible, "PG_VERSION")) == "16\n", "Incompatible cluster was modified.");
+            Directory.Delete(incompatible, true);
+            var linked = dataPath + "-symlink";
+            Directory.CreateSymbolicLink(linked, dataPath + "-absent");
+            ExpectFailure<IOException>(() => PgInline.Open(linked));
+            File.Delete(linked);
+            Require(!Directory.Exists(dataPath), "New-cluster smoke must start with an absent destination.");
+            Console.WriteLine("PASS: bootstrap-rejections");
+        }
+
+        // Open on a different managed thread than the caller doing queries.
+        using var db = Task.Factory.StartNew(() => PgInline.Open(dataPath),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+        if (mode == "--write")
+        {
+            Require(File.Exists(Path.Combine(dataPath, "PG_VERSION")), "Missing initialized cluster.");
+            Require(!File.Exists(Path.Combine(dataPath, ".pginline-seed-copy")), "Incomplete template was published.");
+            Console.WriteLine("PASS: bootstrap-in-process");
+        }
+        string blockedPath = dataPath + "-second-engine";
+        ExpectFailure<InvalidOperationException>(() => PgInline.Open(blockedPath));
+        Require(!Directory.Exists(blockedPath), "Rejected second engine changed the filesystem.");
         probe.Capture("active");
 
         var engine = db.Query("SELECT version(), pg_backend_pid(), current_setting('server_version_num')");
@@ -98,11 +146,54 @@ internal static class Program
         });
         db.Query("SELECT 1");
         hostIo.GetAwaiter().GetResult();
+        using (var barrier = new Barrier(4))
+        {
+            var threads = Enumerable.Range(0, 4).Select(worker => Task.Factory.StartNew(() =>
+            {
+                barrier.SignalAndWait(TimeSpan.FromSeconds(15));
+                for (int i = 0; i < 20; i++)
+                {
+                    int value = worker * 100 + i;
+                    Require(db.Query($"SELECT {value}").Rows[0][0] == value.ToString(CultureInfo.InvariantCulture),
+                        "Cross-thread query result was corrupted.");
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+            Task.WhenAll(threads).GetAwaiter().GetResult();
+        }
+        Console.WriteLine("PASS: cross-thread-serialization");
+
+        if (mode == "--write")
+        {
+            db.Execute("BEGIN");
+            db.Execute("INSERT INTO test VALUES (99)");
+        }
+        else
+        {
+            Require(db.Query("SELECT count(*) FROM test WHERE id=99").Rows[0][0] == "0",
+                "Uncommitted transaction survived independent process reopen.");
+            Console.WriteLine("PASS: transaction-rollback");
+        }
+
         probe.Capture("after-query");
+        // Dispose from another caller thread; buffered results remain valid.
+        Task.Factory.StartNew(db.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning,
+            TaskScheduler.Default).GetAwaiter().GetResult();
+        Require(result.Rows[0][0] == "42", "Buffered result lifetime was lost during disposal.");
         db.Dispose();
+        ExpectFailure<ObjectDisposedException>(() => db.Query("SELECT 1"));
+        ExpectFailure<InvalidOperationException>(() => PgInline.Open(blockedPath));
+        Require(!Directory.Exists(blockedPath), "Rejected reopen changed the filesystem.");
+        Console.WriteLine("PASS: single-lifetime");
         probe.Capture("closed");
         probe.Report();
         Console.WriteLine("PASS: shutdown");
+    }
+
+    private static void ExpectFailure<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
     }
 
     private static PgSqlException ExpectSqlError(PgInline db, string sql, string sqlState)

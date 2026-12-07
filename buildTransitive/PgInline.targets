@@ -1,0 +1,14 @@
+<Project>
+  <!-- Keep PostgreSQL's resource directory hierarchy intact. NuGet flattens
+       subdirectories below runtimes/{rid}/native; these files must not be put there. -->
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'linux-x64'">
+    <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/**/*">
+      <Link>pginline-runtime/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <TargetPath>pginline-runtime/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+      <Pack>false</Pack>
+    </Content>
+  </ItemGroup>
+</Project>

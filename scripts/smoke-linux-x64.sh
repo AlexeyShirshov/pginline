@@ -28,18 +28,20 @@ elif [[ $# == 1 ]]; then
 else
     echo "Usage: $0 [existing-source-build-directory]" >&2; exit 2
 fi
-runtime="$build/pglite-rs/native/out/install"
+runtime="$build/package/runtime"
 test -f "$build/bridge/libpginline.so"
-test -x "$runtime/bin/initdb"
+test -f "$runtime/pginline-template.zip"
+test -f "$runtime/pginline-manifest.json"
+echo "PASS: build-time-template"
+python3 "$root/scripts/audit-bootstrap-source.py" "$build/pglite-rs/postgres-pglite"
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-write" "$fixture/host-read"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/native-bad-startup" "$fixture/abi-smoke"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
 
-# Fixture preparation is deliberately outside the traced application processes.
-# In-process first-time bootstrap remains #5.
-"$runtime/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
-    --auth=trust -U postgres -D "$fixture/data"
+## The cluster does NOT exist yet: the traced managed Open must initialize it.
+## Build-time seed creation is separate from application execution.
+test ! -e "$fixture/data"
 
 export PGINLINE_NATIVE_PATH="$build/bridge/libpginline.so"
 export PGINLINE_RUNTIME_PATH="$runtime"
@@ -61,14 +63,18 @@ run_host() (
     python3 "$root/scripts/verify-host-trace.py" "$fixture/$mode.trace"
 )
 
-run_host write
-run_host read
+run_host control | tee "$fixture/control.log"
+run_host write | tee "$fixture/write.log"
+run_host read | tee "$fixture/read.log"
+python3 "$root/scripts/compare-host-fds.py" "$fixture/control.log" "$fixture/write.log" "$fixture/read.log"
 echo "PASS: persistence-across-processes"
 
 # Independent disposable copies, made only after normal engine shutdown.
 cp -a "$fixture/data" "$fixture/bad-startup"
 cp -a "$fixture/data" "$fixture/fatal-data"
+cp -a "$fixture/data" "$fixture/native-bad-startup"
 printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/bad-startup/postgresql.conf"
+printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/native-bad-startup/postgresql.conf"
 "$dotnet_exe" "$fixture/managed/PgInline.Smoke.dll" --bad-startup "$fixture/bad-startup"
 
 gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/include" \
@@ -76,4 +82,5 @@ gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/include" \
     -Wl,-rpath,"$build/bridge" -lpginline -o "$fixture/abi-smoke"
 "$fixture/abi-smoke" normal "$fixture/data" "$runtime"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
+"$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
 

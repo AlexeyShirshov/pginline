@@ -30,8 +30,9 @@ The native build directory must be empty and its path must not contain whitespac
 - `pglite-rs/native/out/install/`: matching runtime resources, including `share/postgresql`, native modules and temporary test bootstrap executables.
 - `upstream-build.log`, `build-info.txt`: build log, exact revisions, tool versions, upstream patch hashes, engine version and final library hash.
 - `notices/`: copied MIT and PostgreSQL copyright notices.
+- `package/`: staged Linux x64 native library, relocatable runtime resources, build-time clean template archive, hashes, source/patch provenance and third-party notices. The package staging directory includes no postgres or initdb executable.
 
-The baseline prepares a cluster with initdb outside the traced .NET host (#5 is still open), builds the .NET executable, executes SQL in the host, closes it, and opens the same data in a second independent process. No external server or child process during SQL execution: PID is checked and Linux process syscalls are traced. See [host-state audit](host-state-audit.md). Results and provenance are uploaded by CI. This is a reproducible procedure with pinned source and recorded tools, not a guarantee of byte-identical builds across different compiler versions or OS images.
+The build-time staging step creates a pristine template using the matching initdb and pg_controldata. The smoke host initializes a new cluster from that template entirely in-process, executes SQL, closes it, and opens the same data in a second independent process. PID and Linux process tracing cover both initialization and SQL execution. The raw bootstrap entry point is not ported; see [bootstrap and lifecycle](bootstrap-lifecycle.md). See [host-state audit](host-state-audit.md). Results and provenance are uploaded by CI. This is a reproducible procedure with pinned source and recorded tools, not a guarantee of byte-identical builds across different compiler versions or OS images.
 
 ## Updating the engine
 
@@ -39,8 +40,17 @@ Review the upstream source commit, its native patches and licenses. Update both 
 
 ## Licenses
 
-PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `native/licenses/pglite-rs-LICENSE`); PostgreSQL source carries the PostgreSQL license (see `native/licenses/postgresql-COPYRIGHT`). Preserve upstream file notices. The build copies the original notices from the exact pinned checkouts. System zlib/libc and other platform libraries are not bundled by this milestone. Audit all redistributed components and matching notices before #21 packaging. These build-tree artifacts are not a distributable NuGet release.
+PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `native/licenses/pglite-rs-LICENSE`); PostgreSQL source carries the PostgreSQL license (see `native/licenses/postgresql-COPYRIGHT`). Preserve upstream file notices. The build copies the original notices from the exact pinned checkouts. System zlib/libc and other platform libraries are not bundled by this milestone. The 0.1.2 package stage includes the original PostgreSQL and pglite-rs copyright texts, regex copyright, notice-bearing getopt/crypto/CRC/timezone sources, upstream revision and patch provenance, and records actual OS-provided dynamic dependencies. Further platform/extension redistribution audits remain #21.
 
 ## PgInline-specific patches
 
-The source build applies the checked-in `native/patches/0001-private-embedded-startup.patch` before upstream native patches. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
+The source build applies all checked-in `native/patches/*.patch` before upstream native patches, including the private embedded startup and synthetic relocatable runtime-path anchor. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
+
+## Pack and test the actual NuGet artifact
+
+```bash
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.2 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.2
+```
+
+The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.

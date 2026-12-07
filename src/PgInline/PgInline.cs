@@ -5,13 +5,16 @@ using PgInline.Interop;
 
 namespace PgInline;
 
-/// <summary>Experimental single-engine, thread-affine embedded PostgreSQL session.</summary>
-/// <remarks>Only a preinitialized Linux x64 database is supported by this proof of concept.
-/// The engine runs on a private Linux native worker. Native faults and unreviewed extensions remain unsafe. Do not use in production.</remarks>
+/// <summary>Experimental embedded PostgreSQL session. All synchronous operations
+/// are serialized onto one private native worker, regardless of calling thread.</summary>
+/// <remarks>Linux x64/glibc, one engine lifetime and one session per process.
+/// A transaction belongs to this shared session, not a calling thread. Native
+/// faults and unreviewed extensions remain unsafe. Do not use in production.</remarks>
 public sealed class PgInline : IDisposable
 {
-    private static int s_started;
-    private readonly int _ownerThread = Environment.CurrentManagedThreadId;
+    private static readonly object s_openGate = new();
+    private static bool s_started;
+    private readonly object _gate = new();
     private bool _disposed;
     private bool _failed;
 
@@ -20,69 +23,92 @@ public sealed class PgInline : IDisposable
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            throw new PlatformNotSupportedException("The initial engine experiment targets Linux x64.");
+            throw new PlatformNotSupportedException("PgInline currently targets Linux x64/glibc.");
 
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         if (dataDirectory.Contains('\0'))
             throw new ArgumentException("Data directory contains a NUL character.", nameof(dataDirectory));
         var dataPath = Path.GetFullPath(dataDirectory);
-        var runtime = runtimeDirectory ?? Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")
-            ?? throw new InvalidOperationException("Set PGINLINE_RUNTIME_PATH to the extracted PostgreSQL runtime.");
-        if (runtime.Contains('\0'))
-            throw new ArgumentException("Runtime directory contains a NUL character.", nameof(runtimeDirectory));
-        var runtimePath = Path.GetFullPath(runtime);
 
-        if (NativeMethods.AbiVersion() != 2 || NativeMethods.BufferSize() != sizeof(NativeBuffer))
-            throw new InvalidOperationException("Incompatible PgInline native ABI; version 2 is required.");
-
-        if (!File.Exists(Path.Combine(dataPath, "PG_VERSION")))
-            throw new InvalidOperationException("The proof of concept requires a database initialized with the matching initdb.");
-        if (!File.Exists(Path.Combine(runtimePath, "bin", "postgres")))
-            throw new InvalidOperationException("The PostgreSQL runtime is incomplete.");
-
-        if (Interlocked.Exchange(ref s_started, 1) != 0)
-            throw new InvalidOperationException("Only one engine lifetime per process is supported.");
-
-        var db = new PgInline();
-        int rc = NativeMethods.Open(dataPath, runtimePath, out var output);
-        try
+        lock (s_openGate)
         {
-            CheckStatus(rc, output, "Native PostgreSQL startup failed");
+            if (s_started)
+                throw new InvalidOperationException("Only one engine lifetime per process is supported. Restart the host to reopen.");
+
+            if (NativeMethods.AbiVersion() != RuntimePackage.Abi || NativeMethods.BufferSize() != sizeof(NativeBuffer))
+                throw new InvalidOperationException($"Incompatible PgInline native ABI; version {RuntimePackage.Abi} is required.");
+
+            var runtimePath = RuntimePackage.Resolve(runtimeDirectory);
+            ClusterBootstrap.EnsureInitialized(dataPath, runtimePath);
+            // Argument/preparation failures do not consume the native lifetime.
+            // Once native startup is attempted, stale backend globals cannot be reused.
+            s_started = true;
+            var db = new PgInline();
+            int rc = NativeMethods.Open(dataPath, runtimePath, out var output);
+            try
+            {
+                CheckStatus(rc, output, "Native PostgreSQL startup failed");
+            }
+            finally
+            {
+                NativeMethods.Free(output.Data);
+            }
+            return db;
         }
-        finally
-        {
-            NativeMethods.Free(output.Data);
-        }
-        return db;
     }
 
     public void Execute(string sql) => _ = Query(sql);
 
     public unsafe PgResult Query(string sql)
     {
-        CheckThread();
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_failed)
-            throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
-        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        if (sql.Contains('\0'))
-            throw new ArgumentException("SQL must not contain NUL characters.", nameof(sql));
-
-        int byteCount = Encoding.UTF8.GetByteCount(sql);
-        var packet = new byte[checked(byteCount + 6)];
-        packet[0] = (byte)'Q';
-        BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(1), packet.Length - 1);
-        Encoding.UTF8.GetBytes(sql.AsSpan(), packet.AsSpan(5));
-
-        fixed (byte* input = packet)
+        lock (_gate)
         {
-            int rc = NativeMethods.Exchange(input, (nuint)packet.Length, out var output);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_failed)
+                throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
+            ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+            if (sql.Contains('\0'))
+                throw new ArgumentException("SQL must not contain NUL characters.", nameof(sql));
+
+            int byteCount = Encoding.UTF8.GetByteCount(sql);
+            if (byteCount > 16 * 1024 * 1024 - 6)
+                throw new ArgumentException("SQL request exceeds the native 16 MiB limit.", nameof(sql));
+            var packet = new byte[checked(byteCount + 6)];
+            packet[0] = (byte)'Q';
+            BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(1), packet.Length - 1);
+            Encoding.UTF8.GetBytes(sql.AsSpan(), packet.AsSpan(5));
+
+            fixed (byte* input = packet)
+            {
+                int rc = NativeMethods.Exchange(input, (nuint)packet.Length, out var output);
+                try
+                {
+                    if (rc != 0 && rc != 1)
+                        _failed = true;
+                    CheckStatus(rc, output, "Native PostgreSQL request failed");
+                    return WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)));
+                }
+                finally
+                {
+                    NativeMethods.Free(output.Data);
+                }
+            }
+        }
+    }
+
+    /// <summary>Wait for an executing request and close the one native lifetime.
+    /// Queued callers that arrive after disposal receive ObjectDisposedException.</summary>
+    public unsafe void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            int rc = NativeMethods.Close(out var output);
             try
             {
-                if (rc != 0)
-                    _failed = true;
-                CheckStatus(rc, output, "Native PostgreSQL request failed");
-                return WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)));
+                CheckStatus(rc, output, "Native PostgreSQL shutdown failed");
             }
             finally
             {
@@ -91,24 +117,7 @@ public sealed class PgInline : IDisposable
         }
     }
 
-    public unsafe void Dispose()
-    {
-        if (_disposed)
-            return;
-        CheckThread();
-        _disposed = true;
-        int rc = NativeMethods.Close(out var output);
-        try
-        {
-            CheckStatus(rc, output, "Native PostgreSQL shutdown failed");
-        }
-        finally
-        {
-            NativeMethods.Free(output.Data);
-        }
-    }
-
-    private static unsafe void CheckStatus(int status, NativeBuffer output, string fallback)
+    internal static unsafe void CheckStatus(int status, NativeBuffer output, string fallback)
     {
         if (status == 0)
             return;
@@ -116,11 +125,5 @@ public sealed class PgInline : IDisposable
             ? fallback
             : Encoding.UTF8.GetString(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)));
         throw new PgNativeException(status, $"{diagnostic} (native status {status}).");
-    }
-
-    private void CheckThread()
-    {
-        if (Environment.CurrentManagedThreadId != _ownerThread)
-            throw new InvalidOperationException("The experimental engine must be used on its opening thread.");
     }
 }

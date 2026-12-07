@@ -1,0 +1,73 @@
+"""Fast real dotnet-pack regression for nested and extensionless payload paths.
+
+The synthetic payload is disposable and never published. The full native build,
+release package verification and clean consumer smoke remain mandatory.
+"""
+from pathlib import Path
+import subprocess
+import tempfile
+import zipfile
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    fixtures = {
+        "native/libpginline.so": b"native placeholder",
+        "runtime/pginline-manifest.json": b"{}",
+        "runtime/pginline-template.zip": b"seed placeholder",
+        "runtime/lib/postgresql/plpgsql.so": b"module placeholder",
+        "runtime/share/postgresql/postgres.bki": b"catalog",
+        "runtime/share/postgresql/timezone/Etc/UTC": b"timezone",
+        "notices/PgInline-LICENSE": b"project license",
+        "notices/postgresql/src/backend/regex/COPYRIGHT": b"regex license",
+        "notices/postgresql/src/timezone/README": b"timezone notice",
+        "notices/postgresql/src/timezone/localtime.c": b"source notice",
+        "THIRD-PARTY-NOTICES.txt": b"notices",
+        "build-info.txt": b"provenance",
+    }
+    with tempfile.TemporaryDirectory(prefix="pginline-pack-layout-") as directory:
+        temp = Path(directory)
+        stage = temp / "stage"
+        out = temp / "packages"
+        for relative, content in fixtures.items():
+            path = stage / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        subprocess.run([
+            "dotnet", "pack", str(root / "src/PgInline/PgInline.csproj"),
+            "-c", "Release", "-p:ContinuousIntegrationBuild=true",
+            f"-p:PgInlinePackageRoot={stage}",
+            "-p:PackageVersion=0.0.0-layout-test", "-p:Version=0.0.0-layout-test",
+            "-o", str(out),
+        ], cwd=root, check=True)
+        packages = list(out.glob("*.nupkg"))
+        if len(packages) != 1:
+            raise SystemExit("Expected exactly one disposable layout-test package.")
+        expected = {}
+        for relative, content in fixtures.items():
+            if relative.startswith("runtime/"):
+                target = "pginline-runtime/" + relative.removeprefix("runtime/")
+            elif relative.startswith("native/"):
+                target = "runtimes/linux-x64/" + relative
+            else:
+                target = relative
+            expected[target] = content
+        with zipfile.ZipFile(packages[0]) as package:
+            names = package.namelist()
+            if len(names) != len(set(names)):
+                raise SystemExit("Duplicate ZIP entries in layout-test package.")
+            for target, content in expected.items():
+                if target not in names or package.read(target) != content:
+                    raise SystemExit(f"Incorrect package path or contents: {target}; entries: {names}")
+            actual = {name for name in names
+                      if name.startswith(("pginline-runtime/", "notices/", "runtimes/"))
+                      and not name.endswith("/")}
+            expected_payload = {name for name in expected
+                                if name.startswith(("pginline-runtime/", "notices/", "runtimes/"))}
+            if actual != expected_payload:
+                raise SystemExit(f"Unexpected package layout: {sorted(actual ^ expected_payload)}")
+        print("PASS: recursive NuGet package layout")
+
+
+if __name__ == "__main__":
+    main()

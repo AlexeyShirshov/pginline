@@ -132,28 +132,37 @@
     },
     {
       "id": "bootstrap",
-      "capability": "Create an empty cluster within the host, open existing cluster",
+      "capability": "Create fresh cluster in host from matching build-time template; open existing cluster",
       "owner": "native",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/24",
         "https://github.com/AlexeyShirshov/pginline/issues/5"
       ],
-      "markers": [],
+      "markers": [
+        "build-time-template",
+        "bootstrap-in-process",
+        "bootstrap-rejections",
+        "bootstrap-source-audit"
+      ],
       "sources": [
         "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"
       ]
     },
     {
       "id": "lifecycle",
-      "capability": "Ownership, execution thread, reopen and supported session isolation",
+      "capability": "Single native lifetime, serialized callers, deterministic disposal and independent process reopen",
       "owner": "native",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/26",
         "https://github.com/AlexeyShirshov/pginline/issues/8"
       ],
-      "markers": [],
+      "markers": [
+        "cross-thread-serialization",
+        "single-lifetime",
+        "transaction-rollback"
+      ],
       "sources": [
         "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"
       ]
@@ -183,11 +192,17 @@
       "owner": "native",
       "status": "baseline",
       "issues": [
-        "https://github.com/AlexeyShirshov/pginline/issues/4"
+        "https://github.com/AlexeyShirshov/pginline/issues/4",
+        "https://github.com/AlexeyShirshov/pginline/issues/42"
       ],
       "markers": [
         "host-isolation",
-        "host-signal-timer-isolation"
+        "host-signal-timer-isolation",
+        "native-fd-isolation",
+        "native-fatal-fd-isolation",
+        "native-startup-fd-isolation",
+        "managed-fd-inventory",
+        "warmed-host-control"
       ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs"

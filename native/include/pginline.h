@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 2u
+#define PGINLINE_ABI_VERSION 3u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -31,12 +31,20 @@ enum pginline_status {
     PGINLINE_STARTUP_FAILED = 4,
     PGINLINE_ENGINE_FAILED = 5,
     PGINLINE_ISOLATION_FAILED = 6,
-    PGINLINE_RESPONSE_LIMIT = 7
+    PGINLINE_RESPONSE_LIMIT = 7,
+    PGINLINE_SEED_FAILED = 8
 };
 
 PGINLINE_API uint32_t PGINLINE_CALL pginline_abi_version(void);
 PGINLINE_API uint32_t PGINLINE_CALL pginline_buffer_size(void);
 PGINLINE_API void PGINLINE_CALL pginline_free(void *data);
+
+/* Re-identify a PRIVATE, unpublished copy of the exact bundled clean
+ * template, before pginline_open. Never call on an existing user cluster.
+ * Updates pg_control CRC, nonce and WAL long page headers; on failure the
+ * caller must discard the entire staging copy. Same owned diagnostic ABI. */
+PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *staging_dir,
+                                                       pginline_buffer *output);
 
 /* Single engine lifetime per process. Engine-enabled builds only.
  * Synchronous serialized operations; engine-owned native worker.

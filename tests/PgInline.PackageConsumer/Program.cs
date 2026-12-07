@@ -1,0 +1,72 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using PgInline;
+using Engine = PgInline.PgInline;
+
+// This source is copied into a fresh consumer project. No ProjectReference,
+// repository runtime, PGINLINE_* override, external initdb, or postgres server.
+if (args.Length != 2)
+    throw new ArgumentException("Expected write|read and data path.");
+var mode = args[0];
+var path = Path.GetFullPath(args[1]);
+Require(mode is "write" or "read", "Invalid mode.");
+Require(Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is null &&
+        Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is null,
+    "The consumer must use only package runtime resolution.");
+
+var host = NativeLibrary.GetMainProgramHandle();
+Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
+    "Unexpected PostgreSQL symbol in the host before opening the engine.");
+
+using var db = Engine.Open(path);
+Require(PgInlineRuntime.AbiVersion == 3, "Unexpected ABI.");
+Require(db.Query("SELECT pg_backend_pid()").Rows[0][0] == Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
+    "PostgreSQL did not execute in the consumer process.");
+Require(db.Query("SELECT current_setting('server_version_num')").Rows[0][0] == "170005", "Wrong PostgreSQL version.");
+var systemId = db.Query("SELECT system_identifier::text FROM pg_control_system()").Rows[0][0];
+Require(!string.IsNullOrWhiteSpace(systemId), "Missing independent cluster identifier.");
+Console.WriteLine("SYSTEM_ID=" + systemId);
+
+if (mode == "write")
+{
+    db.Execute("CREATE TABLE package_probe(id int PRIMARY KEY)");
+    db.Execute("INSERT INTO package_probe VALUES (42)");
+}
+Require(db.Query("SELECT id FROM package_probe").Rows[0][0] == "42", "Persistent data is missing.");
+try
+{
+    db.Execute("INSERT INTO package_probe VALUES (42)");
+    throw new InvalidOperationException("Expected unique violation.");
+}
+catch (PgSqlException ex)
+{
+    Require(ex.SqlState == "23505", "Incorrect SQLSTATE.");
+}
+Require(db.Query("SELECT count(*) FROM package_probe").Rows[0][0] == "1", "Recovery failed.");
+
+if (mode == "write")
+{
+    // Prove the packaged PL/pgSQL module can actually load from its relocated path.
+    db.Execute("CREATE FUNCTION pkg_answer() RETURNS integer LANGUAGE plpgsql AS 'BEGIN RETURN 42; END;'");
+    Require(db.Query("SELECT pkg_answer()").Rows[0][0] == "42", "PL/pgSQL module failed.");
+    db.Execute("BEGIN");
+    db.Execute("INSERT INTO package_probe VALUES (99)");
+    // Closing an uncommitted transaction must roll it back.
+}
+else
+{
+    Require(db.Query("SELECT pkg_answer()").Rows[0][0] == "42", "Relocated PL/pgSQL module failed after reopen.");
+    Require(db.Query("SELECT count(*) FROM package_probe WHERE id = 99").Rows[0][0] == "0",
+        "Uncommitted transaction survived shutdown.");
+}
+Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _) &&
+        !NativeLibrary.TryGetExport(host, "plpgsql_call_handler", out _),
+    "PostgreSQL or PL/pgSQL symbols escaped into the host global scope.");
+Console.WriteLine("PASS: package-loader-scope");
+db.Dispose();
+Console.WriteLine("PASS: clean-package-consumer-" + mode);
+
+static void Require(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}

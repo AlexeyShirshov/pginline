@@ -38,6 +38,10 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial void Free(byte* data);
 
+    [LibraryImport(LibraryName, EntryPoint = "pginline_prepare_seed", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int PrepareSeed(string stagingDirectory, out NativeBuffer output);
+
     [LibraryImport(LibraryName, EntryPoint = "pginline_open", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial int Open(string dataDirectory, string runtimeDirectory, out NativeBuffer output);
