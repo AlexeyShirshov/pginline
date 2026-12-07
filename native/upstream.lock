@@ -1,0 +1,7 @@
+# Reviewed native source inputs. Update both revisions and run the entire
+# source-build smoke suite before changing this file.
+PGLITE_RS_REPOSITORY=https://github.com/Midwess/pglite-rs.git
+PGLITE_RS_REVISION=0062c8c2fec03e389f8c2e8cad18391ecf0d53bd
+POSTGRES_REPOSITORY=https://github.com/electric-sql/postgres-pglite.git
+POSTGRES_REVISION=06c837c6a30335169df786c610ed224bc51d81c0
+POSTGRES_VERSION=17.5
