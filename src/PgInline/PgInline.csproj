@@ -21,9 +21,10 @@
        Do not publish a managed-only shell package. -->
   <ItemGroup Condition="'$(PgInlinePackageRoot)' != ''">
     <None Include="$(PgInlinePackageRoot)/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-x64/native/libpginline.so" />
-    <!-- Directory targets preserve extensionless files such as COPYRIGHT and LICENSE. -->
-    <None Include="$(PgInlinePackageRoot)/runtime/**/*" Pack="true" PackagePath="pginline-runtime/%(RecursiveDir)" />
-    <None Include="$(PgInlinePackageRoot)/notices/**/*" Pack="true" PackagePath="notices/%(RecursiveDir)" />
+    <!-- NuGet appends RecursiveDir itself for directory targets. Keep only the
+         destination root, preserving nested paths and extensionless files. -->
+    <None Include="$(PgInlinePackageRoot)/runtime/**/*" Pack="true" PackagePath="pginline-runtime/" />
+    <None Include="$(PgInlinePackageRoot)/notices/**/*" Pack="true" PackagePath="notices/" />
     <None Include="$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />
     <None Include="$(PgInlinePackageRoot)/build-info.txt" Pack="true" PackagePath="/" />
     <None Include="../../buildTransitive/PgInline.targets" Pack="true" PackagePath="buildTransitive/PgInline.targets" />

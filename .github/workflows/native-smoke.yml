@@ -51,6 +51,9 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         with:
           dotnet-version: '10.0.x'
+      - name: Check NuGet recursive package layout
+        if: steps.scope.outputs.run == 'true'
+        run: python3 scripts/smoke-package-layout.py
       - name: Install native build dependencies
         if: steps.scope.outputs.run == 'true'
         run: |
