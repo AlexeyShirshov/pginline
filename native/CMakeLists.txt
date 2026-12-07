@@ -25,7 +25,7 @@ if(PGINLINE_ENGINE_ARCHIVE)
        NOT EXISTS "${PGINLINE_ENGINE_SOURCE}/src/port/getopt.c")
         message(FATAL_ERROR "The engine-enabled ABI requires matching PostgreSQL build/source headers")
     endif()
-    target_sources(pginline PRIVATE src/postgres_bridge.c src/host_isolation.c src/pg_diagnostics.c
+    target_sources(pginline PRIVATE src/postgres_bridge.c src/host_isolation.c src/pg_diagnostics.c src/seed.c
         "${PGINLINE_ENGINE_SOURCE}/src/port/getopt.c"
         "${PGINLINE_ENGINE_SOURCE}/src/port/getopt_long.c")
     target_include_directories(pginline PRIVATE "${PGINLINE_ENGINE_BUILD}/src/include"

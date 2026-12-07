@@ -1,0 +1,24 @@
+diff --git a/src/backend/main/main.c b/src/backend/main/main.c
+--- a/src/backend/main/main.c
++++ b/src/backend/main/main.c
+@@ -102,9 +102,19 @@
+ 
+ 	/*
+ 	 * Set up locale information
+ 	 */
+-	set_pglocale_pgservice(argv[0], PG_TEXTDOMAIN("postgres"));
++#ifdef __PGLITE__
++	/* The embedding library supplies my_exec_path explicitly. It has no
++	 * executable to validate or use as a locale/resource path anchor. */
++	{
++		extern int is_pglite_active;
++		if (!is_pglite_active)
++			set_pglocale_pgservice(argv[0], PG_TEXTDOMAIN("postgres"));
++	}
++#else
++	set_pglocale_pgservice(argv[0], PG_TEXTDOMAIN("postgres"));
++#endif
+ 
+ 	/*
+ 	 * In the postmaster, absorb the environment values for LC_COLLATE and
+ 	 * LC_CTYPE.  Individual backends will change these later to settings

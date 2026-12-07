@@ -229,6 +229,10 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     char *program = malloc(path_len);
     if (!program) return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot allocate program path");
     snprintf(program, path_len, "%s/bin/postgres", runtime_dir);
+    if (pginline_set_runtime_path(program) != 0) {
+        free(program);
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "PostgreSQL runtime path exceeds MAXPGPATH");
+    }
     const char *args[] = {
         program, "--single", "-O", "-j",
         "-c", "search_path=public", "-c", "exit_on_error=false",
@@ -308,6 +312,22 @@ static struct request slot;
 static bool pending, finished, worker_created;
 /* state: 0 unused, 1 active, 2 consumed/poisoned; protected by api_lock. */
 
+static void release_bridge_resources(void)
+{
+    end_exchange();
+    free(response);
+    response = NULL;
+    response_size = response_capacity = 0;
+    for (size_t i = 0; i < sizeof(backend_argv) / sizeof(backend_argv[0]); ++i) {
+        free(backend_argv[i]);
+        backend_argv[i] = NULL;
+    }
+    pginline_worker_release();
+}
+
+/* Do not attempt to reinitialize stale PostgreSQL globals. This cleanup
+ * releases bridge-owned resources and the private kernel descriptor table;
+ * unrecoverable PG state is deliberately never reentered. */
 static void *worker_main(void *unused)
 {
     (void)unused;
@@ -327,7 +347,9 @@ static void *worker_main(void *unused)
         pthread_mutex_lock(&work_lock);
         slot.result = rc; finished = true; pthread_cond_broadcast(&work_changed);
         if (req.op == OP_CLOSE || req.op == OP_STOP || (req.op == OP_OPEN && rc != PGINLINE_OK)) {
-            pthread_mutex_unlock(&work_lock); return NULL;
+            pthread_mutex_unlock(&work_lock);
+            release_bridge_resources();
+            return NULL;
         }
     }
 }
@@ -401,6 +423,6 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
         else (void)submit((struct request){.op = OP_STOP, .out = out});
         join_worker();
     }
-    state = 2;
+    if (state != 0) state = 2;
     pthread_mutex_unlock(&api_lock); return rc;
 }

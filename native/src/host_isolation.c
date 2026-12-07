@@ -2,6 +2,7 @@
 #include "host_isolation.h"
 #include <errno.h>
 #include <locale.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -17,6 +18,7 @@
 struct entry { char *name, *value; struct entry *next; };
 static struct entry *environment;
 static struct sigaction actions[NSIG];
+static locale_t worker_locale;
 
 /* Private getopt state; PostgreSQL portability sources are renamed at build. */
 int __wrap_optind = 1, __wrap_opterr = 1, __wrap_optopt;
@@ -153,9 +155,30 @@ int pginline_worker_isolate(void)
 {
     /* Never use a chdir/restore fallback: host threads must keep their cwd.
      * Fail before PG startup if the sandbox does not permit CLONE_FS. */
-    if (unshare(CLONE_FS) != 0) return errno;
-    locale_t locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
-    if (!locale) return errno;
-    if (!uselocale(locale)) return errno;
-    return 0; /* retain locale for this one engine lifetime */
+    if (unshare(CLONE_FS | CLONE_FILES) != 0) return errno;
+    /* The worker owns a COPY of the fd table. Do not retain duplicate
+     * references to unrelated host sockets, files, pipes, or CLR handles.
+     * Keep only its private stdio descriptors. The kernel closes the
+     * worker's remaining private descriptors when the thread exits. */
+    if (close_range(3u, UINT_MAX, 0) != 0) return errno;
+    worker_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    if (!worker_locale) return errno;
+    if (!uselocale(worker_locale)) return errno;
+    return 0;
+}
+
+void pginline_worker_release(void)
+{
+    while (environment) {
+        struct entry *e = environment;
+        environment = e->next;
+        free(e->name);
+        free(e->value);
+        free(e);
+    }
+    if (worker_locale) {
+        (void)uselocale(LC_GLOBAL_LOCALE);
+        freelocale(worker_locale);
+        worker_locale = (locale_t)0;
+    }
 }

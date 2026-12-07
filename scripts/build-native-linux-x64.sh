@@ -48,9 +48,11 @@ gitlink="$(git -C "$upstream" ls-tree HEAD -- postgres-pglite | awk '$1=="160000
 }
 checkout_pinned "$POSTGRES_REPOSITORY" "$POSTGRES_REVISION" "$upstream/postgres-pglite"
 
-# PgInline-specific patch: embedded startup must not read host stdin.
-git -C "$upstream/postgres-pglite" apply --check "$root/native/patches/0001-private-embedded-startup.patch"
-git -C "$upstream/postgres-pglite" apply "$root/native/patches/0001-private-embedded-startup.patch"
+# PgInline-specific patches apply to the pinned source before upstream patches.
+for patch in "$root"/native/patches/*.patch; do
+    git -C "$upstream/postgres-pglite" apply --check "$patch"
+    git -C "$upstream/postgres-pglite" apply "$patch"
+done
 
 # Reuse the pinned, reviewed MIT-licensed C build recipe. It applies the
 # native patches, compiles position-independent PostgreSQL objects and
