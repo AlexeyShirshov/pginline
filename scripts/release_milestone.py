@@ -616,8 +616,8 @@ def dispatch(api, tag, commit):
     print(f"Dispatched publish-nuget.yml for {tag}; publication is not yet confirmed")
 
 
-def close_milestone(api, tag, commit):
-    """Called only by the release closure job after successful build and tests."""
+def close_milestone(api, tag, commit, *, package_verified=False):
+    """Close legacy source-only releases or releases with verified package publication."""
     require(TAG.fullmatch(tag) is not None, "Invalid release tag")
     require(SHA.fullmatch(commit) is not None, "Invalid release commit")
     annotation = read_tag(api, tag, commit)
@@ -633,6 +633,13 @@ def close_milestone(api, tag, commit):
     require(expected_tag == tag and expected_commit == commit,
             "Release PR does not match the tagged commit and version")
     require(milestone["number"] == metadata["milestone"], "Release milestone mismatch")
+    # v0.1.0 and v0.1.1 were explicitly source-only milestones. From the
+    # first package milestone onward, closing work requires confirmation
+    # of the published artifact, not just a successful build or push.
+    version_tuple = tuple(map(int, tag[1:].split("-", 1)[0].split(".")))
+    if version_tuple >= (0, 1, 2) and not package_verified:
+        print(f"Deferring milestone {tag[1:]} closure until verified NuGet publication")
+        return
     expected = set(metadata["issues"])
 
     def verify_members(items):
@@ -673,7 +680,7 @@ def close_milestone(api, tag, commit):
     if current["state"] == "open":
         saved = api.patch(f"milestones/{milestone['number']}", {"state": "closed"})
         require(saved["state"] == "closed", "Could not verify milestone closure")
-        print(f"Closed milestone {current['title']} after successful build and tests")
+        print(f"Closed milestone {current['title']} after successful build and tests" + (" and verified NuGet publication" if package_verified else ""))
     else:
         print(f"Milestone {current['title']} already closed")
 
@@ -738,6 +745,8 @@ def main():
         tag_parser = sub.add_parser(command)
         tag_parser.add_argument("--tag", required=True)
         tag_parser.add_argument("--commit", required=True)
+        if command == "close":
+            tag_parser.add_argument("--package-verified", action="store_true")
     args = parser.parse_args()
     require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY, "Unexpected repository")
     api = Api(os.environ["GH_TOKEN"])
@@ -761,7 +770,7 @@ def main():
             require(SHA.fullmatch(args.commit) is not None, "Invalid verified merge commit")
             prepare(api, args.pr, args.commit, decode_summary(os.environ.get("RELEASE_NOTES_B64", "")))
         elif args.command == "close":
-            close_milestone(api, args.tag, args.commit)
+            close_milestone(api, args.tag, args.commit, package_verified=args.package_verified)
         elif args.command == "finalize":
             finalize(api, args.tag, args.commit)
         else:

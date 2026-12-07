@@ -350,6 +350,20 @@ class ReleaseTests(unittest.TestCase):
         release.close_milestone(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes, [])
 
+    def test_package_milestone_defers_until_publication(self):
+        self.api.pr["head"]["ref"] = "release/0.1.2"
+        self.api.milestones[0]["title"] = "0.1.2"
+        release.prepare(self.api, 40)
+        self.api.writes.clear()
+        release.close_milestone(self.api, "v0.1.2", COMMIT)
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(self.api.milestones[0]["state"], "open")
+        release.finalize(self.api, "v0.1.2", COMMIT)
+        self.assertEqual(self.api.release["tag_name"], "v0.1.2")
+        release.close_milestone(self.api, "v0.1.2", COMMIT, package_verified=True)
+        self.assertEqual(self.api.milestones[0]["state"], "closed")
+        self.assertEqual(self.api.issues[1]["state"], "closed")
+
     def test_changed_membership_rejected_before_writes(self):
         release.prepare(self.api, 40)
         self.api.issues.append({"number": 99, "title": "Later work", "state": "open"})

@@ -1,11 +1,13 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using PgInline.Interop;
 
 namespace PgInline;
 
 /// <summary>Initialize a new standalone cluster from the matching pristine build-time seed.
 /// No executable is launched by this path. Never modify an existing nonempty directory.</summary>
+[SupportedOSPlatform("linux")]
 internal static partial class ClusterBootstrap
 {
     private const UnixFileMode DirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;

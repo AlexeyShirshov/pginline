@@ -54,49 +54,60 @@ jobs:
       - name: Test release automation
         run: python3 -m unittest discover -s scripts/tests -p 'test_release_milestone.py'
 
-      # PR native source builds are covered by native-smoke.yml. Release tags
-      # must independently pass the same checks before packaging.
+      # PRs run the full package/clean-consumer test in native-smoke.yml
+      # when its inputs change. Do not duplicate the expensive native build
+      # or create unusable managed-only .nupkg artifacts on ordinary PRs.
+      - name: Build managed provider
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: dotnet build PgInline.slnx -c Release
+
       - name: Install native build dependencies
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace
 
-      - name: Native PostgreSQL smoke test
-        if: github.event_name != 'pull_request'
+      - name: Build, test and pack the tagged native provider
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          set -o pipefail
-          bash scripts/smoke-linux-x64.sh 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
+          set -euo pipefail
+          build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          {
+            bash scripts/build-native-linux-x64.sh "$build"
+            bash scripts/smoke-linux-x64.sh "$build"
+            bash scripts/pack-linux-x64.sh "$build" "$PACKAGE_VERSION" artifacts/nupkgs
+          } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
           python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
 
-      - name: Pack PgInline
-        env:
-          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          dotnet pack src/PgInline/PgInline.csproj -c Release \
-            -p:ContinuousIntegrationBuild=true \
-            -p:PackageVersion="$PACKAGE_VERSION" \
-            -p:Version="$PACKAGE_VERSION" \
-            -o artifacts/nupkgs
-
-      - name: Verify package metadata
-        env:
-          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
-        run: python3 scripts/verify-nuget-package.py artifacts/nupkgs "$PACKAGE_VERSION"
-
       - name: Upload package
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pginline-nupkg
           path: artifacts/nupkgs/*.nupkg
           if-no-files-found: error
 
+      - name: Upload native package build evidence
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pginline-package-build-evidence
+          path: |
+            ${{ runner.temp }}/pginline-smoke.log
+            artifacts/native-source.*/build-info.txt
+            artifacts/native-source.*/upstream-build.log
+            artifacts/pginline-smoke.*/*.log
+            artifacts/pginline-smoke.*/*.trace
+          if-no-files-found: warn
+
   release-readiness:
     if: github.repository == 'AlexeyShirshov/pginline' && startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -112,10 +123,20 @@ jobs:
           name: pginline-nupkg
           path: artifacts/nupkgs
 
-      - name: Check release readiness
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install runtime and tracing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y strace zlib1g
+
+      - name: Check release readiness with an isolated package consumer
         run: |
           set -euo pipefail
-          python3 scripts/verify-nuget-package.py artifacts/nupkgs "${GITHUB_REF_NAME#v}" --release
+          bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs "${GITHUB_REF_NAME#v}"
 
   publish:
     # Do not enter the protected environment or create a deployment until
@@ -158,3 +179,47 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
+
+  confirm-publication:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout verification scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download the published candidate
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pginline-nupkg
+          path: artifacts/nupkgs
+
+      - name: Verify the exact version and package payload on nuget.org
+        run: python3 scripts/verify-published-package.py artifacts/nupkgs "${GITHUB_REF_NAME#v}"
+
+  complete-milestone:
+    needs: confirm-publication
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+
+    steps:
+      - name: Checkout tagged release automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Close recorded release work after verified NuGet publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_milestone.py close --tag "$GITHUB_REF_NAME" --commit "$(git rev-parse HEAD)" --package-verified

@@ -37,7 +37,7 @@ jobs:
           run=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/smoke-*|scripts/verify-host-trace.py|scripts/verify-parity.py|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
+              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
                 run=true
                 break
                 ;;
@@ -59,12 +59,20 @@ jobs:
       - name: Validate parity inventory
         if: steps.scope.outputs.run == 'true'
         run: python3 scripts/verify-parity.py
-      - name: Build PostgreSQL from pinned sources and test (JIT)
+      - name: Build PostgreSQL from pinned sources and test (JIT + NuGet consumer)
         if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
-          set -o pipefail
-          bash scripts/smoke-linux-x64.sh 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
+          set -euo pipefail
+          build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          version="0.0.0-ci.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          packages="$RUNNER_TEMP/pginline-candidate"
+          {
+            bash scripts/build-native-linux-x64.sh "$build"
+            bash scripts/smoke-linux-x64.sh "$build"
+            bash scripts/pack-linux-x64.sh "$build" "$version" "$packages"
+            bash scripts/smoke-nuget-linux-x64.sh "$packages" "$version"
+          } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
           python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
       - name: Upload source build and smoke diagnostics
         if: always() && steps.scope.outputs.run == 'true'
@@ -77,4 +85,6 @@ jobs:
             artifacts/native-source.*/upstream-build.log
             artifacts/native-source.*/notices/*
             artifacts/pginline-smoke.*/*.trace
+            artifacts/pginline-smoke.*/*.log
+            ${{ runner.temp }}/pginline-candidate/*.nupkg
           if-no-files-found: warn
