@@ -42,7 +42,7 @@ Require(db.Query("SELECT count(*) FROM package_probe").Rows[0][0] == "1", "Recov
 if (mode == "write")
 {
     // Prove the packaged PL/pgSQL module can actually load from its relocated path.
-    db.Execute("CREATE FUNCTION pkg_answer() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 42; END $$");
+    db.Execute("CREATE FUNCTION pkg_answer() RETURNS integer LANGUAGE plpgsql AS $$ BEGIN RETURN 42; END; $");
     Require(db.Query("SELECT pkg_answer()").Rows[0][0] == "42", "PL/pgSQL module failed.");
     db.Execute("BEGIN");
     db.Execute("INSERT INTO package_probe VALUES (99)");

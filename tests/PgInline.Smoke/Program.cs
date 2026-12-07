@@ -70,7 +70,7 @@ internal static class Program
             var linked = dataPath + "-symlink";
             Directory.CreateSymbolicLink(linked, dataPath + "-absent");
             ExpectFailure<IOException>(() => PgInline.Open(linked));
-            Directory.Delete(linked);
+            File.Delete(linked);
             Require(!Directory.Exists(dataPath), "New-cluster smoke must start with an absent destination.");
             Console.WriteLine("PASS: bootstrap-rejections");
         }

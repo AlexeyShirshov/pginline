@@ -32,7 +32,7 @@ var result = db.Query("SELECT id FROM example");
 Console.WriteLine(result.Rows[0][0]); // 42
 ```
 
-A missing or empty data directory is initialized inside the application by copying the packaged, matching clean catalog template and assigning an independent cluster identity. No runtime initdb or postgres executable is launched. Existing compatible clusters are not reinitialized. Package runtime resources resolve automatically from the application output; no environment variables are required.
+`PgInline.Open` initializes a missing or empty data directory inside the application by copying the packaged, matching clean catalog template and assigning an independent cluster identity. No runtime initdb or postgres executable is launched. Existing compatible clusters are not reinitialized. Package runtime resources resolve automatically from the application output; no environment variables are required.
 
 Recoverable PostgreSQL errors expose SQLSTATE and diagnostic fields:
 
