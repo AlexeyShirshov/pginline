@@ -47,7 +47,7 @@ class FakeApi:
     def get(self, path, *, missing_ok=False):
         result = {
             **{f"issues/{i['number']}": i for i in self.issues},
-            "milestones/2": self.milestones[0],
+            **{f"milestones/{m['number']}": m for m in self.milestones},
             "pulls/40": self.pr,
             f"compare/{COMMIT}...main": self.comparison,
             f"git/ref/tags/{TAG}": self.ref,
