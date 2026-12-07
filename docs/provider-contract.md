@@ -12,7 +12,7 @@ Status: proposed 0.1.0 architecture, not a description of a finished provider. T
 | Shared Nextorm PostgreSQL dialect and planner | Render SQL and parameter occurrences, cache query plans, translate LINQ and PostgreSQL-specific operations |
 | nextorm.pginline | Adapt execution and materialization to the native provider, map shared Nextorm values/metadata, wire DI and supported session/routing semantics |
 
-No SQL parser, query planner or storage engine is rewritten in C#. No implementation of DbConnection, DbCommand, DbDataReader, DbParameter or DbTransaction, even internally. No Npgsql, sockets, child postgres server, WASM or Rust runtime. System.IO and ordinary .NET primitives are allowed. The pinned source build currently uses external initdb for test fixture creation only; fully embedded first-time bootstrap is #5.
+No SQL parser, query planner or storage engine is rewritten in C#. No implementation of DbConnection, DbCommand, DbDataReader, DbParameter or DbTransaction, even internally. No Npgsql, sockets, child postgres server, WASM or Rust runtime. System.IO and ordinary .NET primitives are allowed. The 0.1.2 design uses external initdb only at package/source-build time to prepare a pristine catalog template. Runtime Open initializes from that template in-process and assigns a new identity. See [bootstrap and lifecycle](bootstrap-lifecycle.md); this is not a port of upstream initdb main.
 
 ## Provider API shape
 

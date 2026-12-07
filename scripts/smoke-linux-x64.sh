@@ -33,6 +33,7 @@ test -f "$build/bridge/libpginline.so"
 test -f "$runtime/pginline-template.zip"
 test -f "$runtime/pginline-manifest.json"
 echo "PASS: build-time-template"
+python3 "$root/scripts/audit-bootstrap-source.py" "$build/pglite-rs/postgres-pglite"
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.

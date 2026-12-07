@@ -1,72 +1,72 @@
 # PgInline
 
-Native in-process PostgreSQL for .NET.
+Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-PgInline aims to embed the original PostgreSQL engine directly into a .NET process through a native C ABI, without a separate database server, Docker, or WebAssembly.
+**Status:** Experimental Linux x64 preview (0.1.2). Not production-ready.
 
-Regular .NET JIT execution is the default; Native AOT is an additional target. PgInline exposes its own API, not an ADO.NET provider.
+## Requirements
 
-**Status:** Experimental native PostgreSQL proof of concept. The default native build remains an ABI probe. The original Linux x64 JIT PoC passed in CI; the default baseline now builds the pinned native source. It requires a preinitialized database and supports only one engine lifetime per process.
+- Linux x64 with glibc 2.39 (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
+- .NET 10, regular JIT execution. Install the system zlib shared library (`zlib1g` on Ubuntu).
+- Run as an unprivileged user with a writable data directory. Windows, macOS, Linux ARM64, musl, Native AOT, arbitrary extensions and single-file packaging are not validated.
 
-## Layout
+## Install
 
-- `src/PgInline` — managed API and internal native interop.
-- `native` — C ABI, build configuration, and future PostgreSQL integration.
-- `tests/PgInline.Smoke` — executable interop smoke test.
-- `docs/architecture.md` — architecture, platform targets and implementation milestones.
+Once the package is published on [NuGet](https://www.nuget.org/packages/PgInline), install it in a .NET 10 project:
 
-## Scaffold build
-
-Requires .NET 10 SDK, CMake 3.20+, and a native C compiler.
-
-```sh
-cmake -S native -B artifacts/native
-cmake --build artifacts/native --config Release
-dotnet build PgInline.slnx
+```bash
+dotnet add package PgInline
 ```
 
-Set PGINLINE_NATIVE_PATH to the absolute path of the built shared library and run:
+See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes the native Linux x64 engine, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
 
-```sh
-dotnet run --project tests/PgInline.Smoke
-```
-
-See [architecture](docs/architecture.md) for limitations and the next implementation steps.
-
-## Native PostgreSQL experiment (Linux x64)
+## Quick start
 
 ```csharp
-namespace Example;
+using Engine = PgInline.PgInline;
 
-using PgInline = global::PgInline.PgInline;
+using var db = Engine.Open("./data");
+db.Execute("CREATE TABLE IF NOT EXISTS example (id int PRIMARY KEY)");
+db.Execute("INSERT INTO example VALUES (42) ON CONFLICT DO NOTHING");
+var result = db.Query("SELECT id FROM example");
+Console.WriteLine(result.Rows[0][0]); // 42
+```
 
-internal static class Program
+A missing or empty data directory is initialized inside the application by copying the packaged, matching clean catalog template and assigning an independent cluster identity. No runtime initdb or postgres executable is launched. Existing compatible clusters are not reinitialized. Package runtime resources resolve automatically from the application output; no environment variables are required.
+
+Recoverable PostgreSQL errors expose SQLSTATE and diagnostic fields:
+
+```csharp
+using PgInline;
+
+try
 {
-    private static void Main()
-    {
-        using var db = PgInline.Open("./data");
-        db.Execute("CREATE TABLE test (id int)");
-        db.Execute("INSERT INTO test VALUES (42)");
-        var result = db.Query("SELECT * FROM test");
-        Console.WriteLine(result.Rows[0][0]); // Expected: 42
-    }
+    db.Execute("SELEC 1");
+}
+catch (PgSqlException ex)
+{
+    Console.WriteLine(ex.SqlState);
+    Console.WriteLine(ex.Message);
 }
 ```
 
-For top-level statements in the global namespace, use `PgInline.PgInline.Open("./data")` or a distinct type alias such as `using Engine = PgInline.PgInline;`.
+## Current limitations
 
-Run the integration smoke test on an unprivileged Linux x64 system with .NET 10 SDK and the build/test dependencies in [native source build](docs/native-source-build.md):
+One native engine lifetime and one shared session per process. Synchronous calls from different managed threads are serialized on a dedicated native worker; transactions belong to the shared session, not a caller thread. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, async/cancellation, parameter binding, streaming and arbitrary extensions are future work. Results are buffered strings; requests/responses are bounded. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
-```sh
-bash scripts/smoke-linux-x64.sh
+See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
+
+## Build from source
+
+See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-source-build.md). The CI path builds pinned PostgreSQL and native C embedding patches, prepares the template at build time, verifies SQL and host isolation, packs the native assets and tests installation in a separate clean .NET consumer.
+
+```bash
+bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
+bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.2 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.2
 ```
 
-The script compiles pinned PostgreSQL and embedding patches from source, links `libpginline.so`, prepares a fresh database with upstream initdb, and runs two .NET JIT hosts to check SQL, PID, persistence and host-state diagnostics. Linux process tracing checks that no child process is created during SQL execution. In-process creation of a fresh DB, other platforms, Native AOT, extensions and lifecycle safety remain future work. See [native source build](docs/native-source-build.md), [provider contract](docs/provider-contract.md), [parity matrix](docs/parity-matrix.json) and [host-state audit](docs/host-state-audit.md).
+## License
 
-## License and releases
-
-PgInline's own code is licensed under the [MIT License](LICENSE). PostgreSQL and other third-party components remain subject to their own licenses. Native redistribution requires the corresponding license notices.
-
-See [NuGet release workflow](docs/nuget-publishing.md) for Trusted Publishing setup. The current proof of concept is not a distributable native NuGet package yet.
-
-For the 0.1.1 native boundary and Linux host-isolation contract, see [Native ABI v2](docs/native-abi.md).
+PgInline's own source is licensed under the [MIT License](https://github.com/AlexeyShirshov/pginline/blob/main/LICENSE). Bundled PostgreSQL and pglite-rs components retain their own licenses. The package includes original license notices and source/build provenance. See the [NuGet release workflow](https://github.com/AlexeyShirshov/pginline/blob/main/docs/nuget-publishing.md).

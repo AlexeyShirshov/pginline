@@ -17,7 +17,7 @@ test -f "$install/lib/postgresql/plpgsql.so"
 test ! -e "$stage"
 mkdir -p "$stage/native" "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/notices"
 cp "$build/bridge/libpginline.so" "$stage/native/"
-cp -a "$install/share/postgresql" "$stage/runtime/share/"
+cp -aL "$install/share/postgresql" "$stage/runtime/share/"
 # Only the default PL/pgSQL module is shipped; arbitrary contrib extensions
 # and other loadable libraries are not part of this milestone.
 cp "$install/lib/postgresql/plpgsql.so" "$stage/runtime/lib/postgresql/"
@@ -65,6 +65,8 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
 if grep -q 'not found' "$stage/build-info.txt"; then
     echo "Missing native dynamic dependency." >&2; exit 1
 fi
+
+python3 "$root/scripts/audit-bootstrap-source.py" "$pgsource"
 
 seed="$(mktemp -d "$build/seed.XXXXXX")"
 trap 'rm -rf -- "$seed"' EXIT

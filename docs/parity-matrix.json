@@ -142,7 +142,8 @@
       "markers": [
         "build-time-template",
         "bootstrap-in-process",
-        "bootstrap-rejections"
+        "bootstrap-rejections",
+        "bootstrap-source-audit"
       ],
       "sources": [
         "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"

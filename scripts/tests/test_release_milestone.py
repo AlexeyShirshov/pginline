@@ -47,14 +47,15 @@ class FakeApi:
         self.writes = []
 
     def get(self, path, *, missing_ok=False):
+        current_tag = "v" + self.milestones[0]["title"] if self.milestones else TAG
         result = {
             **{f"issues/{i['number']}": i for i in self.issues},
             **{f"milestones/{m['number']}": m for m in self.milestones},
             "pulls/40": self.pr,
             f"compare/{COMMIT}...main": self.comparison,
-            f"git/ref/tags/{TAG}": self.ref,
+            f"git/ref/tags/{current_tag}": self.ref,
             f"git/tags/{TAG_OBJECT}": self.annotation,
-            f"releases/tags/{TAG}": self.release,
+            f"releases/tags/{current_tag}": self.release,
         }[path]
         if result is None and not missing_ok:
             raise AssertionError(f"Unexpected missing path: {path}")
