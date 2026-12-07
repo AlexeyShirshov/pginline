@@ -351,7 +351,7 @@ class ReleaseTests(unittest.TestCase):
         release.close_milestone(self.api, TAG, COMMIT)
         self.assertEqual(self.api.writes, [])
 
-    def test_package_milestone_defers_until_publication(self):
+    def test_package_milestone_defers_until_successful_push(self):
         self.api.pr["head"]["ref"] = "release/0.1.2"
         self.api.milestones[0]["title"] = "0.1.2"
         release.prepare(self.api, 40)
@@ -361,7 +361,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.api.milestones[0]["state"], "open")
         release.finalize(self.api, "v0.1.2", COMMIT)
         self.assertEqual(self.api.release["tag_name"], "v0.1.2")
-        release.close_milestone(self.api, "v0.1.2", COMMIT, package_verified=True)
+        release.close_milestone(self.api, "v0.1.2", COMMIT, package_pushed=True)
         self.assertEqual(self.api.milestones[0]["state"], "closed")
         self.assertEqual(self.api.issues[1]["state"], "closed")
 

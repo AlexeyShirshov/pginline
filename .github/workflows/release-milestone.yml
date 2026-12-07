@@ -171,7 +171,7 @@ jobs:
           RELEASE_NOTES_B64: ${{ needs.generate-notes.outputs.summary }}
         run: python3 scripts/release_milestone.py prepare --pr "$RELEASE_PR" --commit "$VERIFIED_COMMIT"
 
-      - name: Close legacy source-only milestones or defer to verified NuGet publication
+      - name: Close legacy source-only milestones or defer to successful NuGet push
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}

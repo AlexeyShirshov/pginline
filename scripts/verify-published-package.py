@@ -1,4 +1,4 @@
-"""Verify the actual NuGet.org package content before closing a release milestone.
+"""Optionally verify actual NuGet.org package content after a successful push.
 
 NuGet adds a repository signature to the archive. Compare every original file
 by its decompressed content hash, excluding only the repository signature.
@@ -61,7 +61,7 @@ def main():
             except (urllib.error.URLError, TimeoutError):
                 print("NuGet package verification temporarily unavailable", flush=True)
             if time.monotonic() >= deadline:
-                raise SystemExit("NuGet publication not verified; milestone remains open. Retry this verification job with the original artifact.")
+                raise SystemExit("NuGet publication not verified. Retry this optional verification with the original artifact.")
             time.sleep(20)
         actual = inventory(target)
         if actual != expected:
