@@ -17,24 +17,57 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Determine whether native smoke is needed
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the existing check name (including on unrelated PRs), so
+          # required status checks cannot become permanently pending.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || -z "$BASE_SHA" ]] ||
+             ! git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/native-changes"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Manual run or unavailable comparison: run the full smoke suite."
+            exit 0
+          fi
+          run=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/smoke-*|scripts/verify-host-trace.py|scripts/verify-parity.py|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/native-changes"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [[ "$run" == false ]]; then
+            echo "No native, managed, test, or native-smoke input changed; skipping compilation and smoke."
+          fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        if: steps.scope.outputs.run == 'true'
         with:
           dotnet-version: '10.0.x'
       - name: Install native build dependencies
+        if: steps.scope.outputs.run == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace
       - name: Validate parity inventory
+        if: steps.scope.outputs.run == 'true'
         run: python3 scripts/verify-parity.py
       - name: Build PostgreSQL from pinned sources and test (JIT)
+        if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
           set -o pipefail
           bash scripts/smoke-linux-x64.sh 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
           python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
       - name: Upload source build and smoke diagnostics
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pginline-linux-x64-evidence

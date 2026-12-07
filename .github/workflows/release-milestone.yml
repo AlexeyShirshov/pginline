@@ -121,6 +121,8 @@ jobs:
           VERIFIED_COMMIT: ${{ needs.resolve.outputs.commit }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'openrouter/free' }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_RELEASE_NOTES_MODEL: ${{ vars.HF_RELEASE_NOTES_MODEL || 'Qwen/Qwen3-Coder-Next:cheapest' }}
         run: python3 scripts/release_milestone.py prepare --pr "$RELEASE_PR" --commit "$VERIFIED_COMMIT"
 
       - name: Close milestone and issues
