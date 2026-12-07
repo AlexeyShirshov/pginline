@@ -1,0 +1,1771 @@
+{
+  "schema": 1,
+  "nextorm": {
+    "repository": "https://github.com/AlexeyShirshov/nextorm",
+    "revision": "c724f1fb1b53d83399d8d395c77078bf7aa7c4d1"
+  },
+  "engine": {
+    "version": "17.5",
+    "sourceRevision": "06c837c6a30335169df786c610ed224bc51d81c0"
+  },
+  "statusDefinitions": {
+    "baseline": "A baseline check is implemented and must pass in the Linux x64 JIT run; not a claim about other environments.",
+    "planned": "Capability is a parity target; not implemented or validated by this milestone.",
+    "version-gated": "Requires later PostgreSQL engine features; actual capability gate and integration test must be verified before advertising.",
+    "native-constraint": "Requires an explicit native equivalent or an agreed scope decision; no ADO.NET/network compatibility layer."
+  },
+  "features": [
+    {
+      "id": "engine-build",
+      "capability": "Pinned native PostgreSQL source build",
+      "owner": "native",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/3"
+      ],
+      "markers": [
+        "source-build"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "abi-load",
+      "capability": "Managed-to-native ABI load",
+      "owner": "driver",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/6",
+        "https://github.com/AlexeyShirshov/pginline/issues/34"
+      ],
+      "markers": [
+        "abi-probe"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "in-process",
+      "capability": "Real PostgreSQL version, identical host/backend PID, no child process during SQL",
+      "owner": "native",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/3",
+        "https://github.com/AlexeyShirshov/pginline/issues/34"
+      ],
+      "markers": [
+        "engine-identity",
+        "no-child-process"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "simple-sql",
+      "capability": "Simple DDL/DML and buffered SELECT",
+      "owner": "driver",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/34"
+      ],
+      "markers": [
+        "create-insert-select"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "persistence",
+      "capability": "Persistence across independent host processes and normal shutdown",
+      "owner": "native",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/8",
+        "https://github.com/AlexeyShirshov/pginline/issues/34"
+      ],
+      "markers": [
+        "persisted-row",
+        "persistence-across-processes",
+        "shutdown"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "text-rows",
+      "capability": "UTF-8, SQL NULL, empty text-mode result set",
+      "owner": "driver",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/10",
+        "https://github.com/AlexeyShirshov/pginline/issues/11",
+        "https://github.com/AlexeyShirshov/pginline/issues/34"
+      ],
+      "markers": [
+        "text-null-empty-results"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "host-probes",
+      "capability": "Host-process state diagnostics (not isolation)",
+      "owner": "native",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/23",
+        "https://github.com/AlexeyShirshov/pginline/issues/4"
+      ],
+      "markers": [
+        "host-state-probes"
+      ],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "bootstrap",
+      "capability": "Create an empty cluster within the host, open existing cluster",
+      "owner": "native",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/24",
+        "https://github.com/AlexeyShirshov/pginline/issues/5"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"
+      ]
+    },
+    {
+      "id": "lifecycle",
+      "capability": "Ownership, execution thread, reopen and supported session isolation",
+      "owner": "native",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/26",
+        "https://github.com/AlexeyShirshov/pginline/issues/8"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"
+      ]
+    },
+    {
+      "id": "error-boundary",
+      "capability": "Recoverable SQLSTATE/errors, native buffer ownership and fatal-path contract",
+      "owner": "native",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/25",
+        "https://github.com/AlexeyShirshov/pginline/issues/6"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "host-isolation",
+      "capability": "Unchanged cwd, environment, streams, signal/timer state",
+      "owner": "native",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/4"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "parameters",
+      "capability": "Typed bind, positional placeholders, null/type inference, preparation/rebind/cache invalidation",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/27",
+        "https://github.com/AlexeyShirshov/pginline/issues/9"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.postgres/PostgresDialect.cs"
+      ]
+    },
+    {
+      "id": "typed-results",
+      "capability": "Column metadata, typed access, counts, scalar/nonquery/RETURNING",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/28",
+        "https://github.com/AlexeyShirshov/pginline/issues/10"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "scalar-types",
+      "capability": "Numeric, text, bytea, UUID, date/time, interval, tid/xid, enum mapping",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/29",
+        "https://github.com/AlexeyShirshov/pginline/issues/11"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.postgres/PostgresIntervalReader.cs"
+      ]
+    },
+    {
+      "id": "complex-types",
+      "capability": "Arrays, range/multirange, composite rows, JSON/JSONB, conversions, custom codecs",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/11"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.postgres/PostgresRange.cs",
+        "src/nextorm.postgres/PostgresDialect.cs"
+      ]
+    },
+    {
+      "id": "transactions",
+      "capability": "Transaction state, isolation, commit/rollback, savepoints, lock behavior",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/12"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDialect.cs",
+        "src/nextorm.core/DataContext/Roles/ITransactionManager.cs"
+      ]
+    },
+    {
+      "id": "async",
+      "capability": "Async scheduling, active cancellation, timeout, disposal",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/30",
+        "https://github.com/AlexeyShirshov/pginline/issues/13"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.core/DataContext/Roles/Queries/IQueryExecutor.cs"
+      ]
+    },
+    {
+      "id": "streaming",
+      "capability": "Sequential reader, multiple results, LOB and JSON/CSV streaming",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/10",
+        "https://github.com/AlexeyShirshov/pginline/issues/15"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.postgres/PostgresCopyExtensions.cs"
+      ]
+    },
+    {
+      "id": "batch-procedure",
+      "capability": "Ordered batches, DML capture, temp tables, raw SQL, CALL/OUT, TVP array/JSON lowering",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/31",
+        "https://github.com/AlexeyShirshov/pginline/issues/14"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.core/DataContext/Roles/IBatchExecutor.cs",
+        "src/nextorm.core/DataContext/Procedures/ProcedureResult.cs"
+      ]
+    },
+    {
+      "id": "copy",
+      "capability": "Binary COPY import, text/CSV COPY FROM/TO, progress, options and cleanup",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/32",
+        "https://github.com/AlexeyShirshov/pginline/issues/15"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.postgres/PostgresCopyExtensions.cs"
+      ]
+    },
+    {
+      "id": "vector",
+      "capability": "pgvector/halfvec/sparsevec/bit codecs, vector arrays, HNSW/IVFFlat, distance/search",
+      "owner": "native+driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/33",
+        "https://github.com/AlexeyShirshov/pginline/issues/16"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/Vector/PostgresVectorTypes.cs",
+        "src/nextorm.postgres/Vector/PostgresVectorArrays.cs"
+      ]
+    },
+    {
+      "id": "extensions",
+      "capability": "pgcrypto and other supported extensions, loading policy and capability discovery",
+      "owner": "native+driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/16"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDialect.cs"
+      ]
+    },
+    {
+      "id": "sql-planning",
+      "capability": "PostgreSQL SQL dialect, query translation and capability gating (LINQ, joins, navigation, set operations, windows, aggregates, CTE, DML, locking, functions, JSON, TVF, aliases, metadata)",
+      "owner": "nextorm",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/7",
+        "https://github.com/AlexeyShirshov/pginline/issues/22",
+        "https://github.com/AlexeyShirshov/nextorm/issues/461",
+        "https://github.com/AlexeyShirshov/nextorm/issues/462"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDialect.cs",
+        "src/nextorm.postgres/Extensions/PostgresEntityBuilderExtensions.cs"
+      ]
+    },
+    {
+      "id": "mapping",
+      "capability": "Nextorm typed materialization, prepared-query cache, eager loading, converters, raw/composite rows",
+      "owner": "nextorm",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/10",
+        "https://github.com/AlexeyShirshov/pginline/issues/11",
+        "https://github.com/AlexeyShirshov/pginline/issues/22",
+        "https://github.com/AlexeyShirshov/nextorm/issues/461",
+        "https://github.com/AlexeyShirshov/nextorm/issues/462"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDataContext.cs",
+        "src/nextorm.core/DataContext/Roles/Queries/IRowReaderFactory.cs"
+      ]
+    },
+    {
+      "id": "routing",
+      "capability": "Nextorm registration, topology/routing, sharding, context ownership and ordered variant batches",
+      "owner": "nextorm",
+      "status": "native-constraint",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/8",
+        "https://github.com/AlexeyShirshov/pginline/issues/14",
+        "https://github.com/AlexeyShirshov/pginline/issues/22",
+        "https://github.com/AlexeyShirshov/nextorm/issues/461",
+        "https://github.com/AlexeyShirshov/nextorm/issues/462"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs",
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "remote-ado",
+      "capability": "External DbConnection/DbTransaction/Npgsql overloads, network/server transport and remote connection pooling",
+      "owner": "nextorm",
+      "status": "native-constraint",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/7",
+        "https://github.com/AlexeyShirshov/pginline/issues/8",
+        "https://github.com/AlexeyShirshov/nextorm/issues/461",
+        "https://github.com/AlexeyShirshov/nextorm/issues/462"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs",
+        "src/nextorm.postgres/PostgresDataContext.cs"
+      ]
+    },
+    {
+      "id": "pg18",
+      "capability": "PostgreSQL 18-specific capabilities (array_sort, UUIDv7, versioned scalar functions, other versioned syntax)",
+      "owner": "engine+nextorm",
+      "status": "version-gated",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/3",
+        "https://github.com/AlexeyShirshov/pginline/issues/7",
+        "https://github.com/AlexeyShirshov/pginline/issues/22"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDialect.cs"
+      ]
+    },
+    {
+      "id": "pg19",
+      "capability": "PostgreSQL 19-specific capabilities (window null treatment, temporal random, TID accessors, error_on_null, range subtraction TVFs, ON CONFLICT DO SELECT, JSON COPY and other versioned features)",
+      "owner": "engine+nextorm",
+      "status": "version-gated",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/3",
+        "https://github.com/AlexeyShirshov/pginline/issues/7",
+        "https://github.com/AlexeyShirshov/pginline/issues/15",
+        "https://github.com/AlexeyShirshov/pginline/issues/22"
+      ],
+      "markers": [],
+      "sources": [
+        "src/nextorm.postgres/PostgresDialect.cs",
+        "src/nextorm.postgres/PostgresCopyExtensions.cs"
+      ]
+    },
+    {
+      "id": "platforms",
+      "capability": "Windows/macOS/Linux ARM64 and defined Linux libc baseline",
+      "owner": "native",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/17",
+        "https://github.com/AlexeyShirshov/pginline/issues/18",
+        "https://github.com/AlexeyShirshov/pginline/issues/19"
+      ],
+      "markers": [],
+      "sources": []
+    },
+    {
+      "id": "aot",
+      "capability": "Native AOT and trim-safe managed execution",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/20"
+      ],
+      "markers": [],
+      "sources": []
+    },
+    {
+      "id": "distribution",
+      "capability": "Self-contained NuGet package, matching native/runtime assets and notices",
+      "owner": "driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/21"
+      ],
+      "markers": [],
+      "sources": []
+    },
+    {
+      "id": "parity",
+      "capability": "Cross-provider version-matched integration and performance regression matrix",
+      "owner": "nextorm+driver",
+      "status": "planned",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/22",
+        "https://github.com/AlexeyShirshov/nextorm/issues/462"
+      ],
+      "markers": [],
+      "sources": []
+    }
+  ],
+  "sourceInventory": [
+    {
+      "path": "src/nextorm.postgres/DI/PostgresDataContextOptionsBuilderExtensions.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Extensions/PostgresEntityBuilderExtensions.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PostgresCopyExtensions.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PostgresDataContext.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PostgresDialect.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PostgresIntervalReader.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PostgresRange.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/PublicAPI.Shipped.txt"
+    },
+    {
+      "path": "src/nextorm.postgres/PublicAPI.Unshipped.txt"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PgBit.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PgHalfVector.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PgSparseVector.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PgVector.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PostgresVectorArrays.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/Vector/PostgresVectorTypes.cs"
+    },
+    {
+      "path": "src/nextorm.postgres/nextorm.postgres.csproj"
+    }
+  ],
+  "testInventory": [
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Caching/CommonTestSuite.Cache.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Caching/CommonTestSuite.CachedPreparation.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CollectionProjection/CommonTestSuite.CollectionProjectionLive.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CommonTestSuite.CorrelatedApplyAfterJoin.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CommonTestSuite.PreparedCommandCache.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CommonTestSuite.T288NullSafeComparison.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CommonTestSuite.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/CompositeRelationships/CommonTestSuite.CompositeRelationships.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Csv/CommonTestSuite.Csv.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Cte/CommonTestSuite.Cte.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Cte/CommonTestSuite.Iteration14.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.BatchMultipleResults.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.BoundedDelete.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.BulkInsert.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.CreateTableAs.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.Delete.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.Insert.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.Merge.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.MergeAssignments.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.MergeTargetFilters.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Dml/CommonTestSuite.Update.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/EagerLoading/CommonTestSuite.EagerLoadPerParentPaging.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/EagerLoading/CommonTestSuite.EagerLoading.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/EagerLoading/CommonTestSuite.MetadataLoadWith.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Filters/CommonTestSuite.QueryFilters.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/CommonTestSuite.Aggregates.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/CommonTestSuite.CrossProviderScalarFunctions.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/CommonTestSuite.Functions.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/CommonTestSuite.Tvf.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/CommonTestSuite.Udf.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Functions/T291AverageLiveTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Infrastructure/CommonTestSuite.InterceptorDiTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Infrastructure/CommonTestSuite.Locking.cs",
+      "primaryArea": "transactions",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Infrastructure/CommonTestSuite.Transactions.cs",
+      "primaryArea": "transactions",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.Join.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.JoinAlias.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.JoinByType.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.JoinInto.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.JoinIntoSourceLess.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.JoinWholeEntity.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.SourceLessJoin.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.T331JoinInto.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Joins/CommonTestSuite.TableAliasBuilder.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Json/CommonTestSuite.JsonColumn.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Json/CommonTestSuite.JsonStream.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Json/CommonTestSuite.JsonStreamNested.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Lob/CommonTestSuite.Lob.cs",
+      "primaryArea": "streaming",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Metadata/CommonTestSuite.Duration.cs",
+      "primaryArea": "scalar-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Metadata/CommonTestSuite.DynamicColumns.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Metadata/CommonTestSuite.RangeColumns.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Metadata/CommonTestSuite.ValueConverters.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Navigation/CommonTestSuite.ImplicitNavigation.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.Binary.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.Conditional.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.In.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.NullableNullComparisons.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.StringSemantics.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Predicates/CommonTestSuite.Unary.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.Distinct.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.GroupBy.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.SetOperations.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.SortingGroupingCancellation.cs",
+      "primaryArea": "async",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.T360CompositeOrderBy.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Rows/CommonTestSuite.Window.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.CorrelatedQuery.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.DictionaryLookup.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.IdentifierSafety.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.LinqExtensions.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.QueryComponents.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.T232Pivot.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Queries/Structure/CommonTestSuite.T332StringFormatInvariantProvider.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.DerivedScalar.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.NullOrdering.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.Raw.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.RawSourceBinding.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.SqlCommand.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/CommonTestSuite/Raw/CommonTestSuite.StoredProcedures.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Aggregates/T285bPercentileIntegrationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/BranchCoverage/PlanKeyBranchCoverage5Tests.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/BranchCoverage/PostgresDialectBranchCoverage3Tests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/BranchCoverage/PostgresPreparationDifferentialBranchCoverage4Tests.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/BranchCoverage/PostgresSourceRenderingBranchCoverage4Tests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/BranchCoverage/RenderingBranchCoverage5Tests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Copy/PostgresCopyRejectLimitLiveTests.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresArrayElementIntegrationTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresArraySortLiveTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresCasefoldLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresCrcBigintLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresErrorOnNullLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresExtendedFunctionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresFunctionExecutionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresFunctionsTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresNamedCrcLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresRangeSetSubtractionLiveTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresUpdateRowImagesLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Functions/PostgresUuidV7LiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Joins/PostgresJoinAritiesTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Json/JsonNumericReaderBindingTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Json/PostgresJsonAccessExecutionTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Json/PostgresJsonColumnTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Json/PostgresJsonPathParameterLiveTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Json/PostgresRowToJsonTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/C01ConflictSelectLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresBinaryEncodingLiveTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresCapturedPercentileTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresComputedColumnTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresCopyJsonLiveTests.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresCopyTextLiveTests.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresExplainIoLiveTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresPlanAdviceLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresStashAdviceLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Live/PostgresTidAccessorsLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Nulls/PostgresWindowPlanReuseLiveTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Nulls/T292VariabilityNullTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PgVectorIntegrationTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PgVectorTypeIntegrationTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresBuilderTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresIntegrationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresRawRowTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresSpecificTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresSqlFeaturesTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresTemporalRandomLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/PostgresWindowNullTreatmentLiveTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Returning/PostgresDeleteRowImagesLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Returning/PostgresInsertConflictDoNothingTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Returning/PostgresInsertRowImagesLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Returning/PostgresMergeRowImagesLiveTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresDeferredVariantBatchTests.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresManagedCteVariantBatchTests.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresNestedDeferredVariantBatchTests.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresOrderedUpdateCteFollowUpTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresOrderedUpdateCteTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresShardingLiveTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Sharding/PostgresVariantTempViewTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Steps/PostgresStep2UnitA2Tests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Steps/PostgresStep2UnitATests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Steps/PostgresStep5ProbeTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/T264IntervalMaterializationTests.cs",
+      "primaryArea": "scalar-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.integration.tests/Postgres/Vector/UnifiedVectorSearchIntegrationTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Csv/CsvBinaryGuardTests.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/DataModifyingCtePlanCacheTests.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/DirectCteJoinTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/MutationTextLoweringPreparedCteTests.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/T265RecursiveUnionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/T275MaxRecursionHoistTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/T363NamedDtoCteAliasTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Cte/TypedCteSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dialect/PostgresDialectTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dialect/ProviderExtensionCloneTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dialect/T260PostgresFunctionCapabilityTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dialect/VersionGateTests.cs",
+      "primaryArea": "pg18",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/BatchSqlGenerationTests.cs",
+      "primaryArea": "batch-procedure",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/BulkInsertSqlGenerationTests.cs",
+      "primaryArea": "copy",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/CreateTableAsSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/DeleteSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/InsertConflictSelectTests.cs",
+      "primaryArea": "pg19",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/InsertSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/MergeSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/UpdateJoinSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Dml/UpdateSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/EagerLoading/CollectionProjectionSqlGenerationTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/EagerLoading/EagerLoadPerParentPagingTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/EagerLoading/EagerLoadingStrategyTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/EagerLoading/EagerTerminalGuardTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/ClickHouseFunctionGapRejectionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/MySqlFunctionsRejectionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/PostgresArrayElementTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/QuotenameRejectionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/SqlServerFunctionsRejectionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/SqliteFunctionsRejectionTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Functions/T282BuiltinsSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Guards/PostgresNulParameterGuardTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/CorrelatedApplyAfterJoinMatrixTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/DerivedColumnIdentitySqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinAliasSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/JoinIntoChildWhereSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/JoinIntoCompositeSqlGenerationTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/JoinIntoManyToManySqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/JoinIntoOneToOneSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/JoinIntoSourceLessSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinInto/T331JoinIntoNavigationSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinReturningIdentitySqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/JoinWholeEntitySqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/T251CompositeProviderSqlTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Joins/TypeOnlyJoinSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Json/JsonAccessSqlGenerationTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Json/JsonColumnSqlGenerationTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Json/JsonStreamingSqlLoweringTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/MappingVariant/MappingVariantDialectTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Metadata/ColumnCollationSqlGenerationTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Metadata/ValueConverterSqlGenerationTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Navigation/CorrelatedReferenceHopSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Navigation/ImplicitNavigationR3CountSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Navigation/ImplicitNavigationV32TempTableTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/PgVector/PgVectorCapabilityTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/PgVector/PgVectorExtendedSqlTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/PgVector/PgVectorTypeTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/PgVector/UnifiedVectorSearchTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/PgVectorTests.cs",
+      "primaryArea": "vector",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/QueryComponents/ExternalSelectWhereSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/QueryComponents/ExtremeRowExSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/QueryComponents/SelectGroupSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Sharding/ShardingDialectTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Aggregates/T279LongCountSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Aggregates/T285bResidualAggregateTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Aggregates/T291AverageSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Aggregates/T303AggregatePredicateTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Filters/QueryFilterDmlSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Filters/QueryFilterSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Filters/SessionIdentitySqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Guards/T260ProviderIsolationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Nulls/T287NullOrderingTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Nulls/T288NullSafeComparisonSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Nulls/T296NullableNullSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Nulls/T296bNullableComparisonSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Plan/CorrelatedConditionalProjectionTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Plan/CorrelatedParameterSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Plan/RuntimeSqlShapeTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Plan/T323LegacySqlBaselineTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Projection/T313ScalarProjectionPreparationTests.cs",
+      "primaryArea": "parameters",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Projection/T323SelectGroupSqlTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Projection/T332StringFormatInvariantProviderTests.cs",
+      "primaryArea": "routing",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Projection/T360CompositeOrderByTests.cs",
+      "primaryArea": "complex-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Sources/RawSourceBindingSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Sources/SourceOverrideSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Sources/T300ScalarDerivedSourceTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Sources/T312DerivedScalarAliasTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/SqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/CrossProviderScalarSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/DictionaryLookupSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/IdentifierSafetyTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/InlineStringLiteralSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/StringSemanticsSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Translation/T217DateTimeOffsetSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqlGeneration/Tuples/D193TupleInSqlGenerationTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/SqliteTotalFunctionGuardTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Support/Entities.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Support/PostgresTestContext.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/T264IntervalMaterializationTests.cs",
+      "primaryArea": "scalar-types",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/T306IdentityProjectionTests.cs",
+      "primaryArea": "mapping",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/T320/PostgresOrdinalitySqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/T320/PostgresTvfShortcutSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/T320/T320RuntimeTvfSqlTests.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    },
+    {
+      "path": "tests/nextorm.postgres.tests/Usings.cs",
+      "primaryArea": "sql-planning",
+      "status": "unreviewed"
+    }
+  ],
+  "inventoryNotes": "Exact path inventory from the pinned Nextorm tree. Area assignment is a preliminary routing hint, not a semantic review or a tested capability. CommonTestSuite contains provider-independent cases whose applicability must be checked by nextorm#462; source and test paths are not copied implementations."
+}

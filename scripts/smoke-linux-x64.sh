@@ -23,7 +23,8 @@ elif [[ $# == 1 ]]; then
     # Explicitly reuse a local source build for development. CI always builds fresh.
     build="$(realpath "$1")"
     test -f "$build/build-info.txt"
-    grep -Fx 'POSTGRES_REVISION=06c837c6a30335169df786c610ed224bc51d81c0' "$build/build-info.txt" >/dev/null
+    while IFS= read -r pin; do grep -Fx "$pin" "$build/build-info.txt" >/dev/null; done < <(grep -E '^(PGLITE_RS_REVISION|POSTGRES_REVISION|POSTGRES_VERSION)=' "$root/native/upstream.lock")
+    echo "PASS: source-build"
 else
     echo "Usage: $0 [existing-source-build-directory]" >&2; exit 2
 fi
@@ -33,7 +34,7 @@ test -x "$runtime/bin/initdb"
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-write" "$fixture/host-read"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
 
 # Fixture preparation is deliberately outside the traced application processes.
 # In-process first-time bootstrap remains #5.
