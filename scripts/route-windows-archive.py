@@ -35,6 +35,10 @@ def main():
     env_names = {"pgwin32_putenv", "pgwin32_setenv", "pgwin32_unsetenv"}
     if env_names & defined or not env_names <= adapter:
         raise SystemExit("Unsafe Windows environment object or missing private replacements")
+    forbidden = {"pgwin32_signal_initialize", "pg_queue_signal",
+                 "pgwin32_create_signal_listener", "pgkill", "pgl_native_setitimer"}
+    if forbidden & defined:
+        raise SystemExit(f"Unsafe original Windows signal/timer functions: {sorted(forbidden & defined)}")
     # The C adapter's explicitly exported replacements are the allowlist.
     prefix = "pginline_redirect_"
     replacements = {name.removeprefix(prefix): name for name in adapter if name.startswith(prefix)}
