@@ -44,13 +44,13 @@ PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `
 
 ## PgInline-specific patches
 
-The source build applies all checked-in `native/patches/*.patch` before upstream native patches, including the private embedded startup and synthetic relocatable runtime-path anchor. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
+The source build applies all checked-in `native/patches/*.patch` before upstream native patches, including the private embedded startup, synthetic relocatable runtime-path anchor and ABI v5 cooperative interrupt/latch polling hook. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
 
 ## Pack and test the actual NuGet artifact
 
 ```bash
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.3 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.3
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.4 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.4
 ```
 
 The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.

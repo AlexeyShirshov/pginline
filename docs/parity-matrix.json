@@ -307,7 +307,8 @@
       "markers": [
         "async-fifo-queued-cancel",
         "active-cancel-timeout",
-        "pending-disposal"
+        "pending-disposal",
+        "native-request-cancellation"
       ],
       "sources": [
         "src/nextorm.core/DataContext/Roles/Queries/IQueryExecutor.cs"

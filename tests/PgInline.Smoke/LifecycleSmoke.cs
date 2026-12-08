@@ -92,6 +92,10 @@ internal static class LifecycleSmoke
             Require(tx.State == PgTransactionState.Failed, "Cancelled transaction did not become aborted.");
             await tx.RollbackAsync();
         }
+        await ExpectAsync<TimeoutException>(() => db.QueryAsync(
+            "DO 'BEGIN FOR i IN 1..10000000 LOOP PERFORM i; END LOOP; END;'",
+            new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(150))).WaitAsync(TimeSpan.FromSeconds(10)));
+        Require(await db.ScalarAsync<int>("SELECT 42") == 42, "CPU-bound cancellation did not recover.");
         using (var late = new CancellationTokenSource())
         {
             Require((await db.QueryAsync("SELECT 43", late.Token)).Get<int>(0, 0) == 43, "Async result failed.");

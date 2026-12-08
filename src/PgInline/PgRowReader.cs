@@ -119,16 +119,19 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
 
     internal async Task<PgRowReader> InitializeAsync()
     {
+        await _readGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             _ = await FindResultAsync().ConfigureAwait(false);
             return this;
         }
         catch (Exception ex)
         {
-            await FailReadAsync(ex).ConfigureAwait(false);
+            if (!_finished && !_disposed) await FailReadAsync(ex).ConfigureAwait(false);
             throw;
         }
+        finally { _readGate.Release(); }
     }
 
     public bool Read() => ReadAsync().GetAwaiter().GetResult();

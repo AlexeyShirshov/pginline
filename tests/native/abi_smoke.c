@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 static void check(int ok, const char *message)
 {
@@ -78,6 +79,15 @@ static int32_t count_stream(void *context, const uint8_t *bytes, size_t count)
     check(bytes != NULL && count > 0 && count <= 64u * 1024u, "Invalid native streaming chunk");
     probe->bytes += count;
     return 0;
+}
+
+static void *cancel_after_delay(void *context)
+{
+    uint64_t id = *(const uint64_t *)context;
+    struct timespec delay = {0, 150000000};
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+    pginline_cancel(id);
+    return NULL;
 }
 
 static void host_handler(int signo) { (void)signo; }
@@ -304,6 +314,28 @@ int main(int argc, char **argv)
     check(stream.bytes > 16u * 1024u * 1024u && ready == 'I' && !out.data && !out.length,
           "Native stream was truncated or buffered");
     puts("PASS: native-stream-transport");
+    const char slow_sql[] = "SELECT pg_sleep(10)";
+    uint8_t slow_input[sizeof(slow_sql) + 5];
+    uint32_t slow_len = sizeof(slow_sql) + 4;
+    slow_input[0] = 'Q'; slow_input[1] = slow_len >> 24; slow_input[2] = slow_len >> 16;
+    slow_input[3] = slow_len >> 8; slow_input[4] = slow_len;
+    memcpy(slow_input + 5, slow_sql, sizeof(slow_sql));
+    uint64_t request_id = 42;
+    pthread_t canceller;
+    check(pthread_create(&canceller, NULL, cancel_after_delay, &request_id) == 0, "Cannot create cancellation caller");
+    rc = pginline_exchange_controlled(slow_input, sizeof(slow_input), request_id, &out);
+    check(pthread_join(canceller, NULL) == 0, "Cannot join cancellation caller");
+    ok(rc, out);
+    check(out.data && memmem(out.data, out.length, "C57014", 7), "Native cancellation did not return SQLSTATE 57014");
+    pginline_free(out.data);
+    /* A late cancel of request 42 must not affect 43. */
+    pginline_cancel(request_id);
+    rc = pginline_exchange_controlled(extended, sizeof(extended), request_id + 1, &out);
+    ok(rc, out);
+    check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Late cancellation affected the next request");
+    pginline_free(out.data);
+    check_host();
+    puts("PASS: native-request-cancellation");
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();

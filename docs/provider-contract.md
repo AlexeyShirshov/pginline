@@ -34,7 +34,7 @@ while (rows.Read())
 tx.Commit();
 ```
 
-The example is a target API: the database/session split, transaction object and sequential reader are not implemented. 0.1.3 provides `PgInline.Open`, simple and positional-parameter `Query`/`Execute`, `Prepare` with native statement ownership, buffered metadata/typed getters and `Dispose`. See [parameters and typed results](parameters-and-results.md) for the concrete API.
+The example is a target API: the database/session split remains unimplemented. 0.1.3 introduced positional parameters, native prepared statements and buffered typed getters. 0.1.4 provides transaction handles, async execution and `PgRowReader` with sequential typed rows and multiple simple-query result sets. See [parameters and typed results](parameters-and-results.md) and [transactions, async and streaming](transactions-async-streaming.md) for the concrete API.
 
 | Capability | Proposed provider-native contract |
 |---|---|

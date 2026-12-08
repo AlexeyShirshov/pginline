@@ -77,7 +77,7 @@ printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/bad-startup/postgr
 printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/native-bad-startup/postgresql.conf"
 "$dotnet_exe" "$fixture/managed/PgInline.Smoke.dll" --bad-startup "$fixture/bad-startup"
 
-gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/include" \
+gcc -std=c11 -Wall -Wextra -Werror -pthread -I "$root/native/include" \
     "$root/tests/native/abi_smoke.c" -L "$build/bridge" \
     -Wl,-rpath,"$build/bridge" -lpginline -o "$fixture/abi-smoke"
 "$fixture/abi-smoke" normal "$fixture/data" "$runtime"
