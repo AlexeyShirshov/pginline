@@ -104,7 +104,7 @@ static void file_probe(const wchar_t *engine, const wchar_t *other_host)
     check(pginline_win_files_init(&foreign, host_dir), "initialize host-side test context");
     free(host_dir);
     HANDLE host_handle = CreateFileW(L"host-handle.bin", GENERIC_READ | GENERIC_WRITE,
-        0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     check(host_handle != INVALID_HANDLE_VALUE, "create host handle");
     int host_fd = _wopen(L"host-fd.bin", _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
                          _S_IREAD | _S_IWRITE);
