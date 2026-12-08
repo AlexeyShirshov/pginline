@@ -2,7 +2,7 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 preview (0.1.4). Not production-ready.
+**Status:** Experimental Linux x64 preview (0.1.5). Not production-ready.
 
 ## Requirements
 
@@ -75,9 +75,27 @@ var count = await db.ScalarAsync<long>("SELECT count(*) FROM example", options);
 
 See [transactions, async and streaming](docs/transactions-async-streaming.md) for session ownership, cooperative cancellation, timeouts, multiple results and disposal.
 
+## Complex types and ordered batches
+
+~~~csharp
+var intArray = PgCodecs.Array(db.GetTypeInfo("integer[]"), PgCodecs.Int32);
+var ids = intArray.Bind(PgArray<int>.Vector(42, 43, PgValue<int>.Null));
+
+var batch = await db.ExecuteBatchAsync(new PgBatchCommand[]
+{
+    new("INSERT INTO example VALUES ($1) ON CONFLICT DO NOTHING", PgParameter.Int32(44)),
+    new("SELECT id FROM example WHERE id = ANY($1) ORDER BY id", ids)
+});
+
+Console.WriteLine(batch.Results[0].AffectedRows);
+Console.WriteLine(batch.Results[1].Rows.Count);
+~~~
+
+Complex codecs compose with native positional bindings and typed readers: JSON/JSONB, enum/domain, rectangular arrays with lower bounds and SQL NULL elements, ranges/multiranges, composites and explicitly mapped records. Type identity is discovered from the current database catalog. Batch execution is atomic by default (transaction or savepoint); sequential mode retains completed command outcomes on failure. Native CALL output rows use ordinary typed results. See [complex types, batches and procedures](docs/complex-types-batches.md).
+
 ## Current limitations
 
-One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level streaming, binary result sets, COPY, ordered parameterized batches and arbitrary extensions are future work. Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
+One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level streaming, binary result sets, COPY and arbitrary extensions are future work. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
 See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
 
@@ -88,8 +106,8 @@ See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/ma
 ```bash
 bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
 bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.4 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.4
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.5 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.5
 ```
 
 ## License

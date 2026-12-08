@@ -34,7 +34,7 @@ while (rows.Read())
 tx.Commit();
 ```
 
-The example is a target API: the database/session split remains unimplemented. 0.1.3 introduced positional parameters, native prepared statements and buffered typed getters. 0.1.4 provides transaction handles, async execution and `PgRowReader` with sequential typed rows and multiple simple-query result sets. See [parameters and typed results](parameters-and-results.md) and [transactions, async and streaming](transactions-async-streaming.md) for the concrete API.
+The example is a target API: the database/session split remains unimplemented. 0.1.3 introduced positional parameters, native prepared statements and buffered typed getters. 0.1.4 provides transaction handles, async execution and `PgRowReader` with sequential typed rows and multiple simple-query result sets. 0.1.5 adds explicit composable complex-type codecs, catalog discovery and ordered batches with native transaction/savepoint boundaries. See [parameters and typed results](parameters-and-results.md), [transactions, async and streaming](transactions-async-streaming.md) and [complex types, batches and procedures](complex-types-batches.md) for the concrete API.
 
 | Capability | Proposed provider-native contract |
 |---|---|
