@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Experimental Windows port: build exact PostgreSQL source and the actual
+# Windows filesystem/seed component. DO NOT produce a provider DLL or nupkg
+# until the complete host isolation contract is implemented.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+source "$root/native/upstream.lock"
+[[ "${MSYSTEM:-}" == UCRT64 && "$(gcc -dumpmachine)" == x86_64-w64-mingw32 ]] || {
+    echo "Use a native Windows x64 MSYS2 UCRT64 toolchain." >&2; exit 1;
+}
+[[ $# == 1 ]] || { echo "Usage: $0 fresh-output-directory" >&2; exit 2; }
+output="$(realpath -m "$1")"
+[[ ! "$output" =~ [[:space:]] ]] || { echo "Upstream build needs a path without spaces." >&2; exit 1; }
+mkdir -p "$output"
+[[ -z "$(find "$output" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+checkout_pinned() {
+    local url="$1" revision="$2" destination="$3"
+    git -c core.autocrlf=false init -q "$destination"
+    git -C "$destination" config core.autocrlf false
+    git -C "$destination" remote add origin "$url"
+    git -C "$destination" fetch --no-tags --depth=1 origin "$revision"
+    git -C "$destination" checkout -q --detach "$revision"
+    [[ "$(git -C "$destination" rev-parse HEAD)" == "$revision" ]]
+}
+upstream="$output/pglite-rs"
+checkout_pinned "$PGLITE_RS_REPOSITORY" "$PGLITE_RS_REVISION" "$upstream"
+gitlink="$(git -C "$upstream" ls-tree HEAD -- postgres-pglite | awk '$1=="160000" {print $3}')"
+[[ "$gitlink" == "$POSTGRES_REVISION" ]]
+checkout_pinned "$POSTGRES_REPOSITORY" "$POSTGRES_REVISION" "$upstream/postgres-pglite"
+for patch in "$root"/native/patches/*.patch; do
+    git -C "$upstream/postgres-pglite" apply --check "$patch"
+    git -C "$upstream/postgres-pglite" apply "$patch"
+done
+if ! CC=gcc WITH_ICU=0 GITHUB_ACTIONS=true bash "$upstream/native/build-libpglite.sh" > "$output/upstream-build.log" 2>&1; then
+    tail -n 150 "$output/upstream-build.log" >&2
+    exit 1
+fi
+engine="$upstream/native/out"
+test -f "$engine/libpglite.a"
+test -f "$engine/install/share/postgresql/postgres.bki"
+test -x "$engine/install/bin/postgres.exe"
+test -x "$engine/install/bin/initdb.exe"
+test -x "$engine/install/bin/pg_controldata.exe"
+[[ "$("$engine/install/bin/postgres.exe" --version | tr -d '\r')" == "postgres (PostgreSQL) $POSTGRES_VERSION" ]]
+[[ "$("$engine/install/bin/initdb.exe" --version | tr -d '\r')" == "initdb (PostgreSQL) $POSTGRES_VERSION" ]]
+echo "PASS: windows-pinned-postgresql-source"
+pg="$upstream/postgres-pglite"
+configured="$engine/build"
+platform="$root/native/platform/windows"
+# Compile the OS boundary independently from PostgreSQL's header remappings.
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$platform" \
+    -c "$platform/win_files.c" -o "$output/win_files.o"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$platform" \
+    -c "$root/tests/native/windows/port_smoke.c" -o "$output/port_smoke.o"
+# Use the exact same configured control/WAL layouts and PostgreSQL CRC
+# implementation as the matching initdb, without linking the backend itself.
+gcc -O2 -DFRONTEND -I"$configured/src/include" -I"$pg/src/include" \
+    -I"$platform" -c "$platform/seed_windows.c" -o "$output/seed_windows.o"
+gcc -municode -o "$output/windows_port_smoke.exe" "$output/port_smoke.o" \
+    "$output/win_files.o" "$output/seed_windows.o" \
+    -Wl,--start-group "$configured/src/common/libpgcommon.a" "$configured/src/port/libpgport.a" -Wl,--end-group \
+    -lbcrypt -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lz
+objdump -f "$output/windows_port_smoke.exe" | tee "$output/pe-architecture.log"
+grep -q 'file format pei-x86-64' "$output/pe-architecture.log"
+{
+    cat "$root/native/upstream.lock"
+    printf '\nPORT=win-x64-foundation\n'
+    gcc --version | sed -n '1p'
+    (cd "$root/native/patches" && sha256sum ./*.patch)
+    sha256sum "$engine/libpglite.a" "$output/windows_port_smoke.exe"
+} > "$output/build-info.txt"
+echo "PASS: windows-port-component-build"

@@ -1,11 +1,12 @@
 /* Windows implementation of the same seed format checks as seed.c.
  * Compile against the exact configured PostgreSQL headers and common/port
  * libraries. No PostgreSQL global cwd, CRT state, or host handles are used. */
-#include "postgres.h"
+#include "postgres_fe.h"
 #include "../../src/seed_format.h"
 #include "win_files.h"
 #include "seed_windows.h"
 #include <bcrypt.h>
+#include <limits.h>
 
 static bool random_bytes(void *data, size_t size)
 {

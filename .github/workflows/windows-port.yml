@@ -1,0 +1,61 @@
+name: Windows native port foundation
+
+on:
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'tests/native/windows/**'
+      - 'scripts/build-native-windows-port.sh'
+      - 'scripts/smoke-windows-port.sh'
+      - '.github/workflows/windows-port.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'tests/native/windows/**'
+      - 'scripts/build-native-windows-port.sh'
+      - 'scripts/smoke-windows-port.sh'
+      - '.github/workflows/windows-port.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64-foundation:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - name: Preserve source patch line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          pacboy: toolchain:p zlib:p
+          install: bison flex make perl git diffutils
+      - name: Build exact native PostgreSQL and Windows port components
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          bash scripts/build-native-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-build.log
+      - name: Test private Windows paths, handle ownership and native seed format
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-smoke.log
+      - name: Upload Windows port evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-port-evidence
+          path: |
+            artifacts/windows-build.log
+            artifacts/windows-smoke.log
+            artifacts/windows-port/*.log
+            artifacts/windows-port/build-info.txt
+          if-no-files-found: warn
