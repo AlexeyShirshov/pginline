@@ -161,5 +161,9 @@ done
 if grep -Eiq 'DLL Name: (msys-2\.0|libwinpthread-1|libgcc_s_seh-1|zlib1)\.dll' "$output/provider-pe.log"; then
     echo "Unexpected development toolchain runtime dependency in pginline.dll" >&2; exit 1
 fi
+# Vector's SQL entry points are a private registry, not a public PE ABI.
+if grep -Eq '[[:space:]](pginline_vector_magic|pginline_vector_init|pg_finfo_vector_in|vector_in)$' "$output/provider-pe.log"; then
+    echo "Private pgvector entry points escaped into the provider export table" >&2; exit 1
+fi
 sha256sum "$output/bridge/pginline.dll" >> "$output/build-info.txt"
 echo "PASS: windows-provider-dll-abi"

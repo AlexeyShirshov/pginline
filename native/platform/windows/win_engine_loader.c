@@ -2,7 +2,7 @@
  * reviewed PL/pgSQL and pgvector extensions. Never fall back to LoadLibrary for a SQL
  * LOAD request or an arbitrary C function. The registry uses the same
  * embedded backend globals, not an external PostgreSQL executable. */
-#include "c.h"
+#include "postgres.h"
 #include "miscadmin.h"
 
 extern void *pgl_ext_dlopen(const char *file);

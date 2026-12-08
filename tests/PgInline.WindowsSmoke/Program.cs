@@ -84,6 +84,22 @@ internal static partial class Program
             await BatchAndTypeSmoke.RunAsync(db);
             await LifecycleSmoke.RunAsync(db, writing);
             await CopyVectorSmoke.RunAsync(db, writing);
+            // LOAD cannot use a real, unrelated system DLL as a PostgreSQL
+            // extension. The restricted static loader must reject it before
+            // attempting OS module loading, and leave the session usable.
+            string systemModule = Path.Combine(Environment.SystemDirectory, "kernel32.dll").Replace('\\', '/');
+            Require(File.Exists(systemModule), "Expected system DLL for restricted-loader test.");
+            try
+            {
+                db.Execute("LOAD '" + systemModule.Replace("'", "''") + "'");
+                throw new InvalidOperationException("Unreviewed extension unexpectedly loaded.");
+            }
+            catch (PgSqlException error)
+            {
+                Require(error.Message.Contains("reviewed static registry", StringComparison.Ordinal),
+                    "Unreviewed library did not reach the restricted static loader: " + error.Message);
+            }
+            Require(db.Scalar<int>("SELECT 42") == 42, "Extension-load error poisoned the session.");
             Console.WriteLine("PASS: windows-dll-static-pgvector");
             Expect<InvalidOperationException>(() => PgInline.Open(data + "-second"));
             Require(!Directory.Exists(data + "-second"), "Second engine attempt changed filesystem.");
