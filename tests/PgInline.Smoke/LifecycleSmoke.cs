@@ -81,18 +81,18 @@ internal static class LifecycleSmoke
         Console.WriteLine("PASS: async-fifo-queued-cancel");
 
         var timer = Stopwatch.StartNew();
-        await ExpectAsync<TimeoutException>(() => db.QueryAsync("SELECT pg_sleep(12)",
+        await SqlTimeoutAsync(() => db.QueryAsync("SELECT pg_sleep(12)",
             new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(150))).WaitAsync(TimeSpan.FromSeconds(8)));
         Require(timer.Elapsed < TimeSpan.FromSeconds(8) && db.TransactionState == PgTransactionState.Idle,
             "Timeout did not interrupt a native latch wait.");
         await using (var tx = await db.BeginTransactionAsync())
         {
-            await ExpectAsync<TimeoutException>(() => tx.QueryAsync("SELECT pg_sleep(12)",
+            await SqlTimeoutAsync(() => tx.QueryAsync("SELECT pg_sleep(12)",
                 new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(150))).WaitAsync(TimeSpan.FromSeconds(8)));
             Require(tx.State == PgTransactionState.Failed, "Cancelled transaction did not become aborted.");
             await tx.RollbackAsync();
         }
-        await ExpectAsync<TimeoutException>(() => db.QueryAsync(
+        await SqlTimeoutAsync(() => db.QueryAsync(
             "DO 'BEGIN FOR i IN 1..10000000 LOOP PERFORM i; END LOOP; END;'",
             new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(150))).WaitAsync(TimeSpan.FromSeconds(10)));
         Require(await db.ScalarAsync<int>("SELECT 42") == 42, "CPU-bound cancellation did not recover.");
@@ -186,6 +186,16 @@ internal static class LifecycleSmoke
         try { await action(); }
         catch (T) { return; }
         throw new InvalidOperationException($"Expected {typeof(T).Name}.");
+    }
+
+    private static async Task SqlTimeoutAsync(Func<Task> action)
+    {
+        try { await action(); }
+        catch (TimeoutException ex) when (ex.InnerException is PgSqlException { SqlState: "57014" })
+        {
+            return;
+        }
+        throw new InvalidOperationException("Expected a PostgreSQL 57014 translated into a command timeout.");
     }
 
     private static async Task SqlErrorAsync(string state, Func<Task> action)
