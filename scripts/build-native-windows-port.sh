@@ -77,7 +77,13 @@ echo "PASS: windows-port-component-build"
 # standalone postgres and original libpglite.a remain unchanged.
 gcc -std=c11 -O2 -Wall -Wextra -I"$platform" \
     -c "$platform/win_engine_paths.c" -o "$output/win_engine_paths.o"
-python3 "$root/scripts/route-windows-archive.py" "$engine/libpglite.a" \
+# Remove only the known backend portability object from a private copy.
+# The original archive and installed frontend/backend executables are not
+# changed. The original object would mutate OS and multiple CRT env caches.
+cp "$engine/libpglite.a" "$output/libpglite-private-input.a"
+[[ "$(ar t "$output/libpglite-private-input.a" | grep -cx 'win32env_srv.o')" == 1 ]]
+ar d "$output/libpglite-private-input.a" win32env_srv.o
+python3 "$root/scripts/route-windows-archive.py" "$output/libpglite-private-input.a" \
     "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
 cat "$output/redirected-symbols.log"
 # The upstream static archive has a native Windows compatibility path. Link

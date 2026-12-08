@@ -4,8 +4,9 @@
  *
  * We intercept pathname-taking OS/CRT calls below PG's own port layer, so
  * pgwin32_open_handle's share flags, retry logic and open mode remain intact.
- * This increment does not establish ownership for every backend descriptor,
- * stream, shared memory object or event; no consumer DLL is produced.
+ * File handles, CRT descriptors, FILE streams and directory iterators are
+ * tracked with explicit ownership transfers. Other kernel handles remain
+ * under review; no consumer DLL is produced.
  */
 #include "win_files.h"
 #include "win_engine_paths.h"
@@ -15,6 +16,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <limits.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +31,218 @@ static _Thread_local pginline_win_files scope;
 static _Thread_local bool active;
 static _Thread_local pginline_win_path_counts counts;
 
+/* The CRT descriptor table is shared with the host. A file HANDLE handed
+ * to _open_osfhandle is no longer separately owned by the native layer;
+ * _fdopen in turn transfers the descriptor to a FILE stream. Keep exactly
+ * one cleanup record throughout both transitions. */
+typedef enum {
+    OWN_FILE, OWN_FD, OWN_STREAM, OWN_DIR, OWN_FIND
+} owned_kind;
+typedef struct {
+    owned_kind kind;
+    uintptr_t value;
+    int stream_fd;
+} owned_file;
+static _Thread_local owned_file *resources;
+static _Thread_local size_t resource_count, resource_capacity;
+
+static size_t resource_index(owned_kind kind, uintptr_t value)
+{
+    for (size_t i = 0; i < resource_count; ++i)
+        if (resources[i].kind == kind && resources[i].value == value) return i;
+    return SIZE_MAX;
+}
+
+static bool reserve_resource(void)
+{
+    if (resource_count < resource_capacity) return true;
+    size_t capacity = resource_capacity ? resource_capacity * 2 : 64;
+    if (capacity < resource_capacity || capacity > SIZE_MAX / sizeof(*resources)) {
+        errno = ENOMEM; SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false;
+    }
+    owned_file *next = realloc(resources, capacity * sizeof(*resources));
+    if (!next) { errno = ENOMEM; SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    resources = next; resource_capacity = capacity;
+    return true;
+}
+static void add_resource(owned_kind kind, uintptr_t value, int fd)
+{
+    resources[resource_count++] = (owned_file){kind, value, fd};
+    ++counts.resources_opened;
+}
+static void retire_resource(size_t index)
+{
+    resources[index] = resources[--resource_count];
+    ++counts.resources_closed;
+}
+static bool reject_resource(void)
+{
+    ++counts.foreign_rejected;
+    errno = EBADF;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return false;
+}
+static bool readable_fd(int fd)
+{
+    if (resource_index(OWN_FD, (uintptr_t)fd) != SIZE_MAX) return true;
+    for (size_t i = 0; i < resource_count; ++i)
+        if (resources[i].kind == OWN_STREAM && resources[i].stream_fd == fd) return true;
+    return false;
+}
+static bool cleanup_resources(void)
+{
+    bool ok = true;
+    while (resource_count) {
+        owned_file r = resources[resource_count - 1];
+        bool closed = false;
+        switch (r.kind) {
+            case OWN_FILE: closed = !!CloseHandle((HANDLE)r.value); break;
+            case OWN_FD: closed = _close((int)r.value) == 0; break;
+            case OWN_STREAM: closed = fclose((FILE *)r.value) == 0; break;
+            case OWN_DIR: closed = closedir((DIR *)r.value) == 0; break;
+            case OWN_FIND: closed = !!FindClose((HANDLE)r.value); break;
+        }
+        if (!closed) ok = false;
+        ++counts.cleanup_closed;
+        retire_resource(resource_count - 1);
+    }
+    free(resources); resources = NULL; resource_capacity = 0;
+    if (!ok) SetLastError(ERROR_INVALID_HANDLE);
+    return ok;
+}
+
+
+/* The normal PG win32env object calls SetEnvironmentVariable and loads
+ * multiple CRTs to update their environment caches. It is excluded only
+ * from the private archive; these three PG entry points replace it. */
+typedef struct env_entry {
+    char *name, *value;
+    struct env_entry *next;
+} env_entry;
+static _Thread_local env_entry *environment;
+static _Thread_local char *saved_locale;
+static _Thread_local int saved_locale_mode;
+
+static bool valid_name(const char *name)
+{
+    return name && *name && !strchr(name, '=');
+}
+static char *private_getenv(const char *name)
+{
+    if (!active || !valid_name(name)) return NULL;
+    ++counts.environment_reads;
+    for (env_entry *p = environment; p; p = p->next)
+        if (!_stricmp(p->name, name)) return p->value;
+    return NULL;
+}
+int pgwin32_setenv(const char *name, const char *value, int overwrite)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!valid_name(name) || !value) { errno = EINVAL; return -1; }
+    for (env_entry *p = environment; p; p = p->next) {
+        if (_stricmp(p->name, name)) continue;
+        if (!overwrite) return 0;
+        char *copy = _strdup(value);
+        if (!copy) { errno = ENOMEM; return -1; }
+        free(p->value); p->value = copy; ++counts.environment_writes;
+        return 0;
+    }
+    env_entry *p = calloc(1, sizeof(*p));
+    if (!p) { errno = ENOMEM; return -1; }
+    p->name = _strdup(name); p->value = _strdup(value);
+    if (!p->name || !p->value) {
+        free(p->name); free(p->value); free(p); errno = ENOMEM; return -1;
+    }
+    p->next = environment; environment = p; ++counts.environment_writes;
+    return 0;
+}
+int pgwin32_unsetenv(const char *name)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!valid_name(name)) { errno = EINVAL; return -1; }
+    env_entry **link = &environment;
+    while (*link) {
+        env_entry *p = *link;
+        if (!_stricmp(p->name, name)) {
+            *link = p->next;
+            free(p->name); free(p->value); free(p);
+            ++counts.environment_writes;
+            break;
+        }
+        link = &p->next;
+    }
+    return 0;
+}
+int pgwin32_putenv(const char *assignment)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!assignment) { errno = EINVAL; return -1; }
+    const char *equals = strchr(assignment, '=');
+    if (!equals || equals == assignment) { errno = EINVAL; return -1; }
+    size_t n = (size_t)(equals - assignment);
+    char *name = malloc(n + 1);
+    if (!name) { errno = ENOMEM; return -1; }
+    memcpy(name, assignment, n); name[n] = 0;
+    int result = equals[1] ? pgwin32_setenv(name, equals + 1, 1) : pgwin32_unsetenv(name);
+    free(name);
+    return result;
+}
+bool pginline_win_engine_env_set(const char *name, const char *value)
+{
+    return pgwin32_setenv(name, value, 1) == 0;
+}
+static int private_putenv_s(const char *name, const char *value)
+{
+    if (!value) return EINVAL;
+    if (!*value) return pgwin32_unsetenv(name) == 0 ? 0 : errno;
+    return pgwin32_setenv(name, value, 1) == 0 ? 0 : errno;
+}
+static void release_environment(void)
+{
+    while (environment) {
+        env_entry *p = environment; environment = p->next;
+        free(p->name); free(p->value); free(p);
+    }
+}
+
+/* UCRT locale changes are per-thread after enabling this mode. Do not
+ * change global locale or restore it with a process-wide setlocale call.
+ * PostgreSQL's win32setlocale compatibility routine still performs its
+ * normal name validation and mapping on the isolated engine thread. */
+static bool begin_locale(void)
+{
+    const char *current = setlocale(LC_ALL, NULL);
+    saved_locale = current ? _strdup(current) : NULL;
+    if (!saved_locale) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    saved_locale_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    if (saved_locale_mode == -1) {
+        free(saved_locale); saved_locale = NULL;
+        SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+    if (!setlocale(LC_ALL, "C")) {
+        _configthreadlocale(saved_locale_mode);
+        free(saved_locale); saved_locale = NULL;
+        SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+    return true;
+}
+static bool end_locale(void)
+{
+    bool ok = setlocale(LC_ALL, saved_locale) != NULL;
+    if (_configthreadlocale(saved_locale_mode) == -1) ok = false;
+    free(saved_locale); saved_locale = NULL;
+    return ok;
+}
+
 bool pginline_win_engine_paths_begin(const char *absolute)
 {
     if (active) { SetLastError(ERROR_ALREADY_INITIALIZED); return false; }
     if (!pginline_win_files_init(&scope, absolute)) return false;
+    if (!begin_locale()) {
+        DWORD error = GetLastError();
+        pginline_win_files_release(&scope);
+        SetLastError(error); return false;
+    }
     memset(&counts, 0, sizeof(counts));
     active = true;
     return true;
@@ -40,9 +250,13 @@ bool pginline_win_engine_paths_begin(const char *absolute)
 bool pginline_win_engine_paths_end(pginline_win_path_counts *result)
 {
     if (!active || !result) { SetLastError(ERROR_INVALID_PARAMETER); return false; }
+    bool resources_ok = cleanup_resources();
     *result = counts;
     active = false;
-    return pginline_win_files_release(&scope);
+    bool scope_ok = pginline_win_files_release(&scope);
+    release_environment();
+    bool locale_ok = end_locale();
+    return resources_ok && scope_ok && locale_ok;
 }
 
 static bool relative_path(const char *path)
@@ -115,6 +329,7 @@ static HANDLE WINAPI scoped_CreateFileA(LPCSTR name, DWORD access, DWORD share,
 {
     wchar_t *path = wide_path(name);
     if (!path) return INVALID_HANDLE_VALUE;
+    if (!reserve_resource()) { release(path); return INVALID_HANDLE_VALUE; }
     /* Preserve PostgreSQL's sharing/deletion/durability flags. The embedded
      * path must not create an inheritable database file handle. */
     SECURITY_ATTRIBUTES private_attrs;
@@ -125,7 +340,10 @@ static HANDLE WINAPI scoped_CreateFileA(LPCSTR name, DWORD access, DWORD share,
     }
     HANDLE result = CreateFileW(path, access, share, attrs, disposition, flags, template_file);
     release(path);
-    if (result != INVALID_HANDLE_VALUE) ++counts.file_opens;
+    if (result != INVALID_HANDLE_VALUE) {
+        add_resource(OWN_FILE, (uintptr_t)result, -1);
+        ++counts.file_opens;
+    }
     return result;
 }
 
@@ -288,6 +506,7 @@ static HANDLE WINAPI scoped_FindFirstFileA(LPCSTR name, LPWIN32_FIND_DATAA data)
 {
     wchar_t *path = search_pattern(name);
     if (!path) return INVALID_HANDLE_VALUE;
+    if (!reserve_resource()) { release(path); return INVALID_HANDLE_VALUE; }
     WIN32_FIND_DATAW wide;
     HANDLE result = FindFirstFileW(path, &wide);
     release(path);
@@ -295,11 +514,16 @@ static HANDLE WINAPI scoped_FindFirstFileA(LPCSTR name, LPWIN32_FIND_DATAA data)
         DWORD error = GetLastError();
         FindClose(result); SetLastError(error); return INVALID_HANDLE_VALUE;
     }
-    if (result != INVALID_HANDLE_VALUE) ++counts.directory_opens;
+    if (result != INVALID_HANDLE_VALUE) {
+        add_resource(OWN_FIND, (uintptr_t)result, -1);
+        ++counts.directory_opens;
+    }
     return result;
 }
 static BOOL WINAPI scoped_FindNextFileA(HANDLE handle, LPWIN32_FIND_DATAA data)
 {
+    if (!active || resource_index(OWN_FIND, (uintptr_t)handle) == SIZE_MAX)
+        return reject_resource();
     WIN32_FIND_DATAW wide;
     return FindNextFileW(handle, &wide) && find_result(data, &wide);
 }
@@ -354,18 +578,26 @@ static FILE *scoped_fopen(const char *name, const char *mode)
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mode, -1, wide_mode, 32)) {
         release(path); dos_error(); return NULL;
     }
+    if (!reserve_resource()) { release(path); return NULL; }
     FILE *result = _wfopen(path, wide_mode);
     release(path);
-    if (result) ++counts.file_opens;
+    if (result) {
+        add_resource(OWN_STREAM, (uintptr_t)result, _fileno(result));
+        ++counts.file_opens;
+    }
     return result;
 }
 static int scoped_open(const char *name, int flags, int mode)
 {
     wchar_t *path = wide_path(name);
     if (!path) { dos_error(); return -1; }
+    if (!reserve_resource()) { release(path); return -1; }
     int result = _wopen(path, flags | _O_NOINHERIT, mode);
     release(path);
-    if (result >= 0) ++counts.file_opens;
+    if (result >= 0) {
+        add_resource(OWN_FD, (uintptr_t)result, -1);
+        ++counts.file_opens;
+    }
     return result;
 }
 
@@ -391,9 +623,118 @@ static DIR *scoped_opendir(const char *name)
         free(native); free(path); errno = EILSEQ; return NULL;
     }
     free(path);
+    if (!reserve_resource()) { release(native); return NULL; }
     DIR *result = opendir(native);
     release(native);
-    if (result) ++counts.directory_opens;
+    if (result) {
+        add_resource(OWN_DIR, (uintptr_t)result, -1);
+        ++counts.directory_opens;
+    }
+    return result;
+}
+
+
+static BOOL WINAPI scoped_CloseHandle(HANDLE handle)
+{
+    size_t index = resource_index(OWN_FILE, (uintptr_t)handle);
+    if (!active) return reject_resource();
+    if (index != SIZE_MAX) {
+        BOOL ok = CloseHandle(handle);
+        if (ok) retire_resource(index);
+        return ok;
+    }
+    /* Other PG kernel objects (events, process handles, shared-memory
+     * mappings) are not yet tracked by this increment. Deny unowned
+     * file-like objects, count the still-unreviewed nonfile boundary.
+     * Never claim this passthrough is complete handle isolation. */
+    DWORD previous = GetLastError();
+    SetLastError(ERROR_SUCCESS);
+    DWORD type = GetFileType(handle);
+    DWORD error = GetLastError();
+    if (type != FILE_TYPE_UNKNOWN || error == ERROR_SUCCESS)
+        return reject_resource();
+    SetLastError(previous);
+    ++counts.untracked_nonfile_closes;
+    return CloseHandle(handle);
+}
+static BOOL WINAPI scoped_FindClose(HANDLE handle)
+{
+    size_t index = resource_index(OWN_FIND, (uintptr_t)handle);
+    if (!active || index == SIZE_MAX) return reject_resource();
+    BOOL result = FindClose(handle);
+    if (result) retire_resource(index);
+    return result;
+}
+static int scoped_open_osfhandle(intptr_t handle, int flags)
+{
+    size_t index = resource_index(OWN_FILE, (uintptr_t)handle);
+    if (!active || index == SIZE_MAX) { reject_resource(); return -1; }
+    int fd = _open_osfhandle(handle, flags | _O_NOINHERIT);
+    if (fd >= 0) {
+        resources[index] = (owned_file){OWN_FD, (uintptr_t)fd, -1};
+        ++counts.handle_to_fd;
+    }
+    return fd;
+}
+static int scoped_close(int fd)
+{
+    size_t index = resource_index(OWN_FD, (uintptr_t)fd);
+    if (!active || index == SIZE_MAX) { reject_resource(); return -1; }
+    int result = _close(fd);
+    if (result == 0) retire_resource(index);
+    return result;
+}
+static int scoped_dup(int fd)
+{
+    /* The real PG descriptor-capacity probe duplicates stderr. It must
+     * own only the duplicate, never the caller's original descriptor. */
+    if (!active || (!readable_fd(fd) && (fd < 0 || fd > 2))) {
+        reject_resource(); return -1;
+    }
+    if (!reserve_resource()) return -1;
+    int result = _dup(fd);
+    if (result < 0) return -1;
+    intptr_t handle = _get_osfhandle(result);
+    if (handle == -1 || !SetHandleInformation((HANDLE)handle, HANDLE_FLAG_INHERIT, 0)) {
+        _close(result); errno = EIO; return -1;
+    }
+    add_resource(OWN_FD, (uintptr_t)result, -1);
+    return result;
+}
+static FILE *scoped_fdopen(int fd, const char *mode)
+{
+    size_t index = resource_index(OWN_FD, (uintptr_t)fd);
+    if (!active || index == SIZE_MAX) { reject_resource(); return NULL; }
+    FILE *stream = _fdopen(fd, mode);
+    if (stream) {
+        resources[index] = (owned_file){OWN_STREAM, (uintptr_t)stream, fd};
+        ++counts.fd_to_stream;
+    }
+    return stream;
+}
+static int scoped_fclose(FILE *stream)
+{
+    size_t index = resource_index(OWN_STREAM, (uintptr_t)stream);
+    if (!active || index == SIZE_MAX) { reject_resource(); return EOF; }
+    int result = fclose(stream);
+    /* fclose consumes the stream even if flushing the buffer reports EOF. */
+    retire_resource(index);
+    return result;
+}
+static struct dirent *scoped_readdir(DIR *dir)
+{
+    if (!active || resource_index(OWN_DIR, (uintptr_t)dir) == SIZE_MAX) {
+        reject_resource(); return NULL;
+    }
+    return readdir(dir);
+}
+static int scoped_closedir(DIR *dir)
+{
+    size_t index = resource_index(OWN_DIR, (uintptr_t)dir);
+    if (!active || index == SIZE_MAX) { reject_resource(); return -1; }
+    int result = closedir(dir);
+    /* MinGW closedir releases its DIR storage even if the OS close fails. */
+    retire_resource(index);
     return result;
 }
 
@@ -451,3 +792,24 @@ REDIRECT(BOOL, WINAPI, FindNextFileA, scoped_FindNextFileA,(HANDLE h,LPWIN32_FIN
 
 OPEN_REDIRECT(open);
 OPEN_REDIRECT(_open);
+
+REDIRECT(BOOL, WINAPI, CloseHandle, scoped_CloseHandle, (HANDLE h), (h));
+REDIRECT(BOOL, WINAPI, FindClose, scoped_FindClose, (HANDLE h), (h));
+REDIRECT(int, __cdecl, _open_osfhandle, scoped_open_osfhandle, (intptr_t h,int f), (h,f));
+REDIRECT(int, __cdecl, close, scoped_close, (int f), (f));
+REDIRECT(int, __cdecl, _close, scoped_close, (int f), (f));
+REDIRECT(int, __cdecl, dup, scoped_dup, (int f), (f));
+REDIRECT(int, __cdecl, _dup, scoped_dup, (int f), (f));
+REDIRECT(FILE *, __cdecl, fdopen, scoped_fdopen, (int f,const char *m), (f,m));
+REDIRECT(FILE *, __cdecl, _fdopen, scoped_fdopen, (int f,const char *m), (f,m));
+REDIRECT(int, __cdecl, fclose, scoped_fclose, (FILE *f), (f));
+REDIRECT(struct dirent *, __cdecl, readdir, scoped_readdir, (DIR *d), (d));
+REDIRECT(int, __cdecl, closedir, scoped_closedir, (DIR *d), (d));
+
+
+REDIRECT(char *, __cdecl, getenv, private_getenv, (const char *n), (n));
+REDIRECT(int, __cdecl, putenv, pgwin32_putenv, (const char *a), (a));
+REDIRECT(int, __cdecl, _putenv, pgwin32_putenv, (const char *a), (a));
+REDIRECT(int, __cdecl, setenv, pgwin32_setenv, (const char *n,const char *v,int o), (n,v,o));
+REDIRECT(int, __cdecl, unsetenv, pgwin32_unsetenv, (const char *n), (n));
+REDIRECT(int, __cdecl, _putenv_s, private_putenv_s, (const char *n,const char *v), (n,v));
