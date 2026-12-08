@@ -9,7 +9,7 @@
 #include "catalog/catversion.h"
 #include "catalog/pg_control.h"
 #include "pginline.h"
-#include "port/pg_crc32c.h"
+#include "seed_format.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -54,29 +54,12 @@ static int random_bytes(void *data, size_t size)
     return 0;
 }
 
-static pg_crc32c control_crc(const ControlFileData *control)
-{
-    pg_crc32c crc;
-    INIT_CRC32C(crc);
-    COMP_CRC32C(crc, control, offsetof(ControlFileData, crc));
-    FIN_CRC32C(crc);
-    return crc;
-}
-
-static int wal_name(const char *name)
-{
-    return strlen(name) == 24 && strspn(name, "0123456789ABCDEF") == 24;
-}
-
 static int rewrite_wal(int wal_dir, const ControlFileData *control, uint64 new_id)
 {
     DIR *entries = fdopendir(dup(wal_dir));
     if (!entries) return -1;
-    XLogSegNo checkpoint_seg;
-    XLByteToSeg(control->checkPoint, checkpoint_seg, control->xlog_seg_size);
     char checkpoint[MAXFNAMELEN];
-    XLogFileName(checkpoint, control->checkPointCopy.ThisTimeLineID,
-                 checkpoint_seg, control->xlog_seg_size);
+    seed_checkpoint_name(control, checkpoint);
     int found = 0, rc = -1;
     for (;;) {
         errno = 0;
@@ -89,7 +72,7 @@ static int rewrite_wal(int wal_dir, const ControlFileData *control, uint64 new_i
         if (!strcmp(name, ".") || !strcmp(name, "..") ||
             !strcmp(name, "archive_status") || !strcmp(name, "summaries"))
             continue;
-        if (!wal_name(name)) { errno = EINVAL; break; }
+        if (!seed_wal_name(name)) { errno = EINVAL; break; }
         int fd = openat(wal_dir, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) break;
         struct stat st;
@@ -97,32 +80,12 @@ static int rewrite_wal(int wal_dir, const ControlFileData *control, uint64 new_i
         int valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                     st.st_size == (off_t)control->xlog_seg_size &&
                     read_exact(fd, &header, sizeof(header)) == 0;
-        if (valid) {
-            /* initdb may preallocate a completely zero first page. It has
-             * no valid header and must not be manufactured into a WAL page. */
-            XLogLongPageHeaderData zero;
-            memset(&zero, 0, sizeof(zero));
-            if (memcmp(&header, &zero, sizeof(header)) == 0) {
-                valid = strcmp(name, checkpoint) != 0;
-            } else {
-                valid = header.std.xlp_magic == XLOG_PAGE_MAGIC &&
-                    (header.std.xlp_info & XLP_LONG_HEADER) &&
-                    header.xlp_sysid == control->system_identifier &&
-                    header.xlp_seg_size == control->xlog_seg_size &&
-                    header.xlp_xlog_blcksz == XLOG_BLCKSZ;
-                if (valid) {
-                    TimeLineID tli;
-                    XLogSegNo segno;
-                    XLogFromFileName(name, &tli, &segno, control->xlog_seg_size);
-                    valid = header.std.xlp_tli == tli &&
-                        header.std.xlp_pageaddr == segno * (uint64)control->xlog_seg_size;
-                }
-                if (valid) {
-                    header.xlp_sysid = new_id;
-                    valid = write_exact(fd, &header, sizeof(header)) == 0;
-                    if (valid && !strcmp(name, checkpoint)) found = 1;
-                }
-            }
+        bool write_header = false;
+        if (valid)
+            valid = seed_rewrite_header(&header, control, name, checkpoint, new_id, &write_header);
+        if (valid && write_header) {
+            valid = write_exact(fd, &header, sizeof(header)) == 0;
+            if (valid && !strcmp(name, checkpoint)) found = 1;
         }
         int saved = errno;
         close(fd);
@@ -158,16 +121,7 @@ static int prepare_seed(const char *path, const char **stage)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size != PG_CONTROL_FILE_SIZE ||
         read_exact(fd, &control, sizeof(control)) != 0) goto done;
-    if (control.pg_control_version != PG_CONTROL_VERSION ||
-        control.catalog_version_no != CATALOG_VERSION_NO ||
-        control.state != DB_SHUTDOWNED || control.minRecoveryPoint != 0 ||
-        control.backupStartPoint != 0 || control.backupEndRequired ||
-        control.blcksz != BLCKSZ || control.xlog_blcksz != XLOG_BLCKSZ ||
-        !IsValidWalSegSize(control.xlog_seg_size) ||
-        control.system_identifier == 0 ||
-        !EQ_CRC32C(control.crc, control_crc(&control))) {
-        errno = EINVAL; goto done;
-    }
+    if (!seed_control_valid(&control)) { errno = EINVAL; goto done; }
     *stage = "generate independent cluster identity";
     do {
         if (random_bytes(&id, sizeof(id)) != 0) goto done;
@@ -179,7 +133,7 @@ static int prepare_seed(const char *path, const char **stage)
     if (rewrite_wal(wal, &control, id) != 0) goto done;
     *stage = "write seed control identity and checksum";
     control.system_identifier = id;
-    control.crc = control_crc(&control);
+    control.crc = seed_control_crc(&control);
     if (write_exact(fd, &control, sizeof(control)) != 0) goto done;
     rc = 0;
 done:
