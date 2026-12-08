@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <process.h>
+#include <io.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <errno.h>
 
 #define CAP (1024u * 1024u)
 static unsigned char input[CAP], output[CAP];
@@ -22,6 +26,15 @@ static int overflow;
 static wchar_t host_cwd[32768];
 static HANDLE host_stop, host_started;
 static volatile LONG host_bad, host_reads;
+static HANDLE host_file = INVALID_HANDLE_VALUE;
+static int host_fd = -1;
+static FILE *host_stream;
+static DIR *host_directory;
+extern BOOL WINAPI pginline_redirect_CloseHandle(HANDLE);
+extern int pginline_redirect_close(int);
+extern FILE *pginline_redirect__fdopen(int, const char *);
+extern int pginline_redirect_fclose(FILE *);
+extern int pginline_redirect_closedir(DIR *);
 
 extern char my_exec_path[];
 extern volatile bool send_ready_for_query;
@@ -49,6 +62,11 @@ static bool host_intact(void)
     DWORD read = 0;
     bool ok = ReadFile(file, &value, 1, &read, NULL) && read == 1 && value == 'H';
     CloseHandle(file);
+    if (ok && host_file != INVALID_HANDLE_VALUE) {
+        DWORD flags;
+        ok = GetHandleInformation(host_file, &flags) &&
+            _get_osfhandle(host_fd) != -1 && host_stream && _fileno(host_stream) >= 0;
+    }
     return ok;
 }
 static unsigned __stdcall host_monitor(void *unused)
@@ -220,7 +238,20 @@ int main(int argc, char **argv)
      * process-global startup/teardown semantics remain experimental. */
     require(GetCurrentDirectoryW(32768, host_cwd) > 0, "capture host cwd");
     require(host_intact(), "host sentinel before startup");
+    host_file = CreateFileW(L"host-relative.txt", GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    host_fd = _open("host-relative.txt", _O_RDONLY | _O_BINARY);
+    host_stream = fopen("host-relative.txt", "rb");
+    host_directory = opendir(".");
+    require(host_file != INVALID_HANDLE_VALUE && host_fd >= 0 && host_stream &&
+        host_directory, "open persistent host resources");
     require(pginline_win_engine_paths_begin(argv[3]), "initialize actual engine logical cwd");
+    require(!pginline_redirect_CloseHandle(host_file), "archive accepted foreign file handle");
+    require(pginline_redirect_close(host_fd) == -1, "archive accepted foreign fd close");
+    require(!pginline_redirect__fdopen(host_fd, "rb"), "archive accepted foreign fd transfer");
+    require(pginline_redirect_fclose(host_stream) == EOF, "archive accepted foreign FILE close");
+    require(pginline_redirect_closedir(host_directory) == -1, "archive accepted foreign DIR close");
+    require(host_intact(), "foreign close probes affected host resources");
     host_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     host_started = CreateEventW(NULL, TRUE, FALSE, NULL);
     require(host_stop && host_started, "host monitor synchronization");
@@ -280,6 +311,23 @@ int main(int argc, char **argv)
     require(InterlockedCompareExchange(&host_bad,0,0) == 0 && host_intact() &&
         InterlockedCompareExchange(&host_reads,0,0) > 1, "host pathname isolation failed");
     CloseHandle(monitor); CloseHandle(host_stop); CloseHandle(host_started);
+    require(stats.handle_to_fd > 0 && stats.fd_to_stream > 0 &&
+        stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 5,
+        "actual archive resource ownership evidence missing or unbalanced");
+    char sentinel = 0;
+    require(_lseek(host_fd, 0, SEEK_SET) == 0 && _read(host_fd, &sentinel, 1) == 1 &&
+        sentinel == 'H', "host descriptor unusable after engine shutdown");
+    require(fseek(host_stream, 0, SEEK_SET) == 0 && fgetc(host_stream) == 'H',
+        "host stream unusable after engine shutdown");
+    require(readdir(host_directory) != NULL, "host directory unusable after engine shutdown");
+    require(CloseHandle(host_file) && _close(host_fd) == 0 && fclose(host_stream) == 0 &&
+        closedir(host_directory) == 0, "host resource cleanup");
+    printf("Windows archive resources: opened=%llu closed=%llu handle-to-fd=%llu fd-to-stream=%llu cleanup=%llu rejected=%llu unreviewed-nonfile-closes=%llu\n",
+        (unsigned long long)stats.resources_opened, (unsigned long long)stats.resources_closed,
+        (unsigned long long)stats.handle_to_fd, (unsigned long long)stats.fd_to_stream,
+        (unsigned long long)stats.cleanup_closed, (unsigned long long)stats.foreign_rejected,
+        (unsigned long long)stats.untracked_nonfile_closes);
+    puts("PASS: windows-engine-owned-file-resources");
     printf("Windows archive path calls: cwd=%llu, files=%llu, directories=%llu, relative=%llu, host_reads=%ld\n",
         (unsigned long long)stats.cwd_changes, (unsigned long long)stats.file_opens,
         (unsigned long long)stats.directory_opens, (unsigned long long)stats.relative_resolutions,

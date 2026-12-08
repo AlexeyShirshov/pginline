@@ -11,6 +11,8 @@ typedef struct pginline_win_path_counts {
     uint64_t cwd_changes;
     uint64_t file_opens;
     uint64_t directory_opens;
+    uint64_t resources_opened, resources_closed, handle_to_fd, fd_to_stream;
+    uint64_t foreign_rejected, untracked_nonfile_closes, cleanup_closed;
 } pginline_win_path_counts;
 
 bool pginline_win_engine_paths_begin(const char *absolute);

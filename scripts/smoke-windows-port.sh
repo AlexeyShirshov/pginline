@@ -86,6 +86,7 @@ for mode in write read; do
         "$archive" "$mode" "$program" "$data" "$second"
     ) 2>&1 | tee "$build/archive-$mode.log"
     grep -Fx 'PASS: windows-engine-private-paths' "$build/archive-$mode.log"
+    grep -Fx 'PASS: windows-engine-owned-file-resources' "$build/archive-$mode.log"
 done
 grep -Fx 'PASS: windows-native-archive-write' "$build/archive-write.log"
 grep -Fx 'PASS: windows-native-archive-reopen' "$build/archive-read.log"

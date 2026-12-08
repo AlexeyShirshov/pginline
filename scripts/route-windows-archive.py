@@ -40,7 +40,9 @@ def main():
     for group in (("chdir", "_chdir", "SetCurrentDirectoryA"),
                   ("getcwd", "_getcwd", "GetCurrentDirectoryA"),
                   ("CreateFileA",),
-                  ("GetFileAttributesA", "GetFileAttributesExA")):
+                  ("GetFileAttributesA", "GetFileAttributesExA"),
+                  ("CloseHandle",), ("_open_osfhandle",), ("close", "_close"),
+                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("closedir",)):
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
     if not selected:
@@ -51,6 +53,8 @@ def main():
     after = symbols(args.destination, "--undefined-only")
     if selected.keys() & after or not set(selected.values()) <= after:
         raise SystemExit("Archive path redirect symbol audit failed")
+    args.mapping.with_name("archive-external-symbols.log").write_text(
+        "".join(name + "\n" for name in sorted(undefined - defined)), encoding="ascii", errors="backslashreplace")
     # Keep the unhandled path-looking imports as review evidence. They are
     # not a claim of coverage; later ports must account for all of them.
     import re
