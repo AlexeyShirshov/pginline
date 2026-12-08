@@ -11,8 +11,9 @@ sql="$root/tests/parity/pg17.sql"
 image="postgres:17.5-bookworm"
 docker pull "$image"
 docker image inspect "$image" --format '{{json .RepoDigests}}' | tee "$evidence/reference-image.log"
+image_id="$(docker image inspect "$image" --format '{{.Id}}')"
 container="$(docker run --rm -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust \
-    -e POSTGRES_INITDB_ARGS='--locale=C --encoding=UTF8' "$image")"
+    -e POSTGRES_INITDB_ARGS='--locale=C --encoding=UTF8' "$image_id")"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 ready=false
 for attempt in $(seq 1 60); do
@@ -49,8 +50,12 @@ def load(lines):
     return cases
 reference = load(Path(sys.argv[1]).read_text().splitlines())
 actual = load(line.removeprefix("PARITY ") for line in Path(sys.argv[2]).read_text().splitlines() if line.startswith("PARITY "))
-if len(reference) < 14 or reference.keys() != actual.keys():
-    raise SystemExit(f"Incomplete reference fixture: {sorted(reference.keys() ^ actual.keys())}")
+expected = {"engine", "scalar-null-json", "aggregate", "unicode-uuid-bytea",
+            "temporal", "array-range", "json-recordset", "cte-window", "join",
+            "upsert", "update-returning", "savepoint", "sql-prepare", "sqlstates",
+            "pg18-gates", "procedure", "final"}
+if reference.keys() != expected or actual.keys() != expected:
+    raise SystemExit(f"Incomplete reference fixture: reference={sorted(reference.keys() ^ expected)}, actual={sorted(actual.keys() ^ expected)}")
 for key in reference:
     if reference[key] != actual[key]:
         raise SystemExit(f"PostgreSQL 17.5 parity mismatch {key}: {reference[key]!r} != {actual[key]!r}")

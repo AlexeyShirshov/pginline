@@ -547,7 +547,7 @@
     },
     {
       "id": "aot",
-      "capability": "Native AOT and trim-safe managed execution",
+      "capability": "Native AOT installed-package full managed regression on Linux x64 and ARM64 (independent CI gate); other supported platforms pending",
       "owner": "driver",
       "status": "planned",
       "issues": [
@@ -569,7 +569,7 @@
     },
     {
       "id": "parity",
-      "capability": "Cross-provider version-matched integration and performance regression matrix",
+      "capability": "Stock PostgreSQL 17.5 deterministic SQL differential test and performance baselines; Nextorm integration/parity remains pending",
       "owner": "nextorm+driver",
       "status": "planned",
       "issues": [

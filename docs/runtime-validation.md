@@ -1,0 +1,52 @@
+# Runtime and regression validation — 0.1.8 development
+
+## Scope and acceptance
+
+The 0.1.7 release has native Linux x64 and ARM64 JIT support. This increment adds executable Native AOT and comparison gates for those same two RIDs. It does not declare the whole 0.1.8 milestone complete. Native AOT support is established only after successful publish and actual execution of the installed package on each architecture. Windows and macOS are still required ports, and Nextorm integration is still blocked on nextorm#461 and #462. All existing JIT, C ABI, host isolation and installed-package gates remain mandatory.
+
+## Native AOT
+
+The package remains a single managed provider plus its architecture-specific PostgreSQL shared libraries, resources and catalog templates. Applications choose PublishAot; the default is ordinary JIT. No static PostgreSQL linkage or separate provider implementation is needed.
+
+~~~bash
+dotnet publish -c Release -r linux-x64 -p:PublishAot=true
+~~~
+
+For ARM64 select linux-arm64 on a native ARM64 build host. The CI job restores from an isolated cache with an exact PgInline version sourced solely from the candidate .nupkg. Only explicitly mapped Microsoft SDK/compiler/runtime dependencies can use NuGet.org. It copies the full managed smoke suite into a fresh package-reference project, publishes self-contained Native AOT with trimming and AOT warnings treated as errors, checks the ELF architecture and matching runtime resources, and runs the native executable (not dotnet) from unrelated working directories.
+
+The test checks RuntimeFeature.IsDynamicCodeSupported and IsDynamicCodeCompiled, same PID, fresh bootstrap, rejected paths, persistent rows and vector indexes on independent process reopen, SQLSTATE diagnostics, native parameter/prepared execution, scalar/complex codecs including source-generated JSON, transactions/savepoints, cancellation/timeouts, large sequential results, batches, native COPY, pgvector, pending disposal and host-state diagnostics. An additional process tests invalid configuration. strace requires exactly one expected executable and only thread creation; C ABI fatal and descriptor tests remain part of the ordinary native suite. The manifest gates and hash checks are unchanged.
+
+Run on the actual target architecture (with .NET 10 SDK, clang, zlib1g-dev, strace and binutils):
+
+~~~bash
+bash scripts/smoke-aot-linux.sh artifacts/nupkgs <candidate-version>
+~~~
+
+The artifact logs include the compiler output and individual control/write/read/startup traces and regression evidence. A failed gate blocks source release and NuGet publication through the existing reusable native candidate workflow. There is no automatic issue closure based solely on a partial test matrix.
+
+## SQL compatibility and measurements
+
+The x64 AOT job also runs the deterministic tests/parity/pg17.sql fixture through both PgInline and stock PostgreSQL 17.5. A disposable official postgres:17.5-bookworm container is used only as a reference in CI; it has no external network or published ports. The image ID/digest and actual server_version_num are recorded/checked; the exact pulled image is run. The native application never connects to or starts the reference server. The fixture compares 17 named results (including scalar/null/JSON, Unicode, binary/UUID, dates/intervals, arrays/ranges, CTE/window, joins, upsert/RETURNING, savepoint rollback, SQL PREPARE, SQLSTATE and CALL). Results are parsed as JSON with decimal precision and compared by exact case identity. This is a SQL engine regression, not Nextorm/Npgsql functional parity.
+
+Direct managed tests also assert actual SQLSTATE rejections of array_sort, uuidv7, casefold and IGNORE NULLS syntax on the pinned 17.5 engine and subsequent query recovery. These are representative executable version gates, not a complete list of all later PostgreSQL features. To upgrade PostgreSQL, first update the source pins and ABI/seed compatibility policy, audit local embedding and extension patches, update the version-matched reference fixture/image, review version gates, and rerun all native, managed, host, extension, JIT, AOT and package checks. Do not advertise missing version-gated syntax simply because the driver accepts raw SQL.
+
+The normal write smoke emits three warmed samples for each of five cases: simple select, parse/bind/execute, prepared rebind, 100-row buffered typed reads and 100-row sequential typed reads. Each sample checks the answer and reports iterations, elapsed ns/op, total managed allocated bytes/op (including the dispatch thread), RID and runtime mode. Native allocator costs are not measured; runs under strace and shared CI are noisy. There is deliberately no speedup claim or arbitrary timing failure threshold. Use the actual logs as baselines for subsequent optimization, comparing the same RID, execution mode and comparable runner conditions.
+
+## Remaining platform ports
+
+The current native contract relies on more than a C compiler and a shared-library suffix. These are explicit unresolved acceptance requirements, not implemented platform support:
+
+| Boundary | Existing Linux implementation | Required port work |
+|---|---|---|
+| Filesystem | worker-private cwd and descriptor table via unshare; close_range on private table | explicit per-engine path resolution or demonstrably private thread cwd; track only engine-owned descriptors/handles; never process-wide chdir/restore |
+| Bootstrap | mkdir(0700), renameat2(RENAME_NOREPLACE), directory fsync, getrandom, native control/CRC | platform-equivalent exclusive staging, secure permissions, durable no-replace publication, identity generation and cleanup |
+| Native linkage | ELF whole archive, GNU --wrap, -Bsymbolic, RTLD_LOCAL, module linked to same engine | Mach-O and PE link/export/import rules, engine-local environment, libc/CRT, timer and signal shims; no process-global interposition |
+| Worker/interrupts | pthreads, epoll/signalfd, worker-local latch and native recovery | actual target latch implementation, cooperative cancellation, no host-wide timer/signal changes, no longjmp through CLR |
+| Runtime | glibc detection, .so and architecture-specific manifests | exact RID/ABI/format selection; dylib/DLL dependencies, UTF-8/Unicode path and extension module resolution |
+| Regression | /proc inventories, strace and native host probes | real OS-specific host-state, process creation and owned-handle evidence, native JIT and AOT end-to-end execution |
+
+macOS and Windows do not share the Linux CLONE_FILES isolation mechanism. A correct port needs to ensure PostgreSQL cannot close or reuse unrelated host handles and that other application threads continue relative filesystem operations. Compile-only or ABI-only builds do not satisfy #17/#18. The port must include native SQL, bootstrap, independent process reopen, COPY, pgvector, host-state and packaged consumer validation. Do not fall back to a separate server, WASM or unsafe process-global cwd changes.
+
+## Nextorm boundary
+
+The standalone provider remains free of Npgsql/ADO.NET. Nextorm #461 must establish its provider-native execution seam, and #462 must implement and exercise nextorm.pginline on that seam. The current pinned inventory remains a living acceptance contract, not evidence that existing Nextorm LINQ, query planning, materialization and provider tests work through PgInline. Keep #21 and #22 open until actual integration and the agreed platform coverage are verified.

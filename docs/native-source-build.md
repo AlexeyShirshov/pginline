@@ -59,3 +59,7 @@ bash scripts/smoke-nuget-linux.sh artifacts/nupkgs 0.1.7
 ```
 
 The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 and ARM64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.
+
+## Native AOT consumer regression (0.1.8 development)
+
+Install clang and zlib1g-dev, then use `bash scripts/smoke-aot-linux.sh artifacts/nupkgs <candidate-version>` on each supported architecture. The test publishes an executable from a clean package-reference project, executes the full managed smoke without a dotnet host, and preserves failure logs. See [runtime validation](runtime-validation.md).

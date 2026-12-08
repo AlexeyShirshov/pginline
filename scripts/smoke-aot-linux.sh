@@ -75,6 +75,16 @@ done
 test ! -e "$fixture/published/libcoreclr.so"
 test -z "$(find "$fixture/published" -type f \( -name initdb -o -name postgres -o -name pg_ctl \) -print -quit)"
 readelf -h "$app" > "$fixture/elf.log"
+# Verify ELF architecture independent of the .NET runtime mode assertion.
+python3 - "$app" "$PGINLINE_RID" <<'PY'
+from pathlib import Path
+import sys
+with Path(sys.argv[1]).open("rb") as stream:
+    header = stream.read(20)
+machine = {"linux-x64": 62, "linux-arm64": 183}[sys.argv[2]]
+if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+    raise SystemExit("Incorrect Native AOT executable architecture")
+PY
 printf 'PgInline host stdin sentinel\n' > "$fixture/stdin"
 run_host() (
     local mode="$1" data="$2"
