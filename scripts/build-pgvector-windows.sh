@@ -30,9 +30,13 @@ source = Path(sys.argv[1]).read_text()
 match = re.search(r'^PGLITE_DEFS="([^"]+)"$', source, re.M)
 if not match:
     raise SystemExit("Missing pinned backend COPT definition")
-flags = match.group(1).split()
-if not all(re.fullmatch(r"-[DU][A-Za-z_][A-Za-z_0-9]*(?:=[A-Za-z_0-9]+)?", x) for x in flags):
-    raise SystemExit("Unexpected nonliteral embedded backend define")
+# A backslash-newline is removed by Bash even within double quotes.
+# read_text() also normalizes CRLF to LF. Remove only that exact
+# continuation, not arbitrary escapes or shell expansions.
+flags = match.group(1).replace("\\\n", "").split()
+invalid = [x for x in flags if not re.fullmatch(r"-[DU][A-Za-z_][A-Za-z_0-9]*(?:=[A-Za-z_0-9]+)?", x)]
+if invalid:
+    raise SystemExit(f"Unexpected nonliteral embedded backend define: {invalid!r}")
 if not {"-D__PGLITE__", "-Dlongjmp=pgl_longjmp", "-Dsiglongjmp=pgl_siglongjmp",
         "-Dexit=pgl_exit", "-Dsetitimer=pgl_native_setitimer"} <= set(flags):
     raise SystemExit("Missing required embedded backend defines")
