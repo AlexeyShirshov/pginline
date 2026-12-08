@@ -175,7 +175,7 @@ internal sealed class CopyTransfer : IDisposable
                 _completed = true;
                 break;
             case 'E':
-                if (_sqlError is not null || _completed)
+                if (_sqlError is not null)
                     throw new InvalidDataException("Unexpected duplicate COPY ErrorResponse.");
                 _sqlError = WireResult.ReadError(body);
                 break;

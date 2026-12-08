@@ -139,6 +139,18 @@ internal static class CopyVectorSmoke
             cancel.CancelAfter(200);
             await ExpectAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(8)));
         }
+        // A cancelled queued COPY must never enter or consume the source.
+        using (var queuedSource = new MemoryStream(Encoding.UTF8.GetBytes("10\tqueued\n")))
+        using (var cancel = new CancellationTokenSource())
+        {
+            var blocker = db.QueryAsync("SELECT pg_sleep(0.3)", CancellationToken.None);
+            var queued = db.CopyFromAsync("COPY csv_probe FROM STDIN", queuedSource, new PgCommandOptions(cancel.Token));
+            cancel.Cancel();
+            await ExpectAsync<OperationCanceledException>(() => queued);
+            await blocker;
+            Require(queuedSource.Position == 0 && db.Scalar<long>("SELECT count(*) FROM csv_probe WHERE id=10") == 0,
+                "Queued cancelled COPY consumed its source or executed SQL.");
+        }
         using (var blocked = new CancelableSource())
         using (var cancel = new CancellationTokenSource())
         {
