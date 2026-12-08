@@ -5,6 +5,7 @@
  */
 #include "pginline.h"
 #include "host_isolation.h"
+#include "cancel.h"
 #include <errno.h>
 #include <pthread.h>
 
@@ -47,6 +48,46 @@ static size_t response_size, response_capacity;
 static int response_failed;
 static char *backend_argv[48];
 
+/* Incrementally verify the streamed response's actual message boundaries.
+ * No payload is accumulated in native bridge memory for the streaming path. */
+static pginline_write_callback stream_writer;
+static void *stream_context;
+static uint8_t stream_header[5], stream_ready;
+static size_t stream_header_size, stream_remaining;
+static int stream_invalid;
+static int scan_stream(const uint8_t *bytes, size_t length)
+{
+    while (length) {
+        if (stream_ready) return 0; /* no data after terminal Z */
+        if (stream_remaining) {
+            size_t n = length < stream_remaining ? length : stream_remaining;
+            if (stream_header[0] == 'Z') {
+                if (n != 1 || (*bytes != 'I' && *bytes != 'T' && *bytes != 'E'))
+                    return 0;
+                stream_ready = *bytes;
+            }
+            bytes += n; length -= n; stream_remaining -= n;
+            if (!stream_remaining) stream_header_size = 0;
+            continue;
+        }
+        size_t n = 5 - stream_header_size;
+        if (n > length) n = length;
+        memcpy(stream_header + stream_header_size, bytes, n);
+        stream_header_size += n; bytes += n; length -= n;
+        if (stream_header_size == 5) {
+            uint32_t size = ((uint32_t)stream_header[1] << 24) |
+                ((uint32_t)stream_header[2] << 16) |
+                ((uint32_t)stream_header[3] << 8) | stream_header[4];
+            if (size < 4 || size > 0x7fffffffu ||
+                (stream_header[0] == 'Z' && size != 5))
+                return 0;
+            stream_remaining = size - 4;
+            if (!stream_remaining) stream_header_size = 0;
+        }
+    }
+    return 1;
+}
+
 static ssize_t receive_bytes(void *buffer, size_t count)
 {
     size_t available = input_size - input_offset;
@@ -60,7 +101,15 @@ static ssize_t receive_bytes(void *buffer, size_t count)
 
 static ssize_t send_bytes(void *buffer, size_t count)
 {
-    /* Bound memory use for the proof of concept. */
+    if (stream_writer) {
+        if (stream_invalid || !scan_stream(buffer, count) ||
+            stream_writer(stream_context, buffer, count)) {
+            stream_invalid = 1;
+            return -1;
+        }
+        return (ssize_t) count;
+    }
+    /* Bound memory use for buffered exchanges. */
     const size_t limit = 16u * 1024u * 1024u;
     if (count > limit - response_size) {
         response_failed = 1;
@@ -92,6 +141,8 @@ static void begin_exchange(const uint8_t *bytes, size_t size)
     input_offset = 0;
     response_size = 0;
     response_failed = 0;
+    stream_header_size = stream_remaining = 0;
+    stream_ready = 0; stream_invalid = 0;
 }
 
 static void end_exchange(void)
@@ -160,6 +211,8 @@ static int pump(int closing)
                 return 0;
             return PGINLINE_ENGINE_FAILED;
         }
+        if (stream_invalid)
+            return PGINLINE_ENGINE_FAILED;
         if (response_failed)
             return PGINLINE_RESPONSE_LIMIT;
     }
@@ -297,16 +350,30 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     return PGINLINE_OK;
 }
 
-static int32_t exchange_engine(const uint8_t *input, size_t length, pginline_buffer *out)
+static int32_t exchange_engine(const uint8_t *input, size_t length,
+                               uint64_t request_id, pginline_write_callback writer,
+                               void *context, uint8_t *ready, pginline_buffer *out)
 {
     pginline_clear_diagnostics();
+    stream_writer = writer; stream_context = context;
     begin_exchange(input, length);
+    pginline_cancel_begin(request_id);
     int rc = pgl_native_call(query_call, 0, NULL);
+    pginline_cancel_end();
     end_exchange();
+    stream_writer = NULL; stream_context = NULL;
     if (rc == CALL_LIMIT)
         return fail(out, PGINLINE_RESPONSE_LIMIT, "PostgreSQL response exceeded the 16 MiB buffer limit");
+    if (stream_invalid)
+        return fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL streaming callback or response framing failed");
     if (rc != CALL_OK)
         return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL engine failed during request execution");
+    if (writer) {
+        if (!stream_ready || stream_remaining || stream_header_size || ignore_till_sync)
+            return fail(out, PGINLINE_ENGINE_FAILED, "Stream lacks a single terminal ReadyForQuery");
+        *ready = stream_ready;
+        return PGINLINE_OK;
+    }
     if (!response_ready_at_end() || ignore_till_sync)
         return fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL response lacks a single terminal ReadyForQuery or remains out of sync");
     return buffer_copy(out, response, response_size);
@@ -330,6 +397,10 @@ struct request {
     const char *data_dir, *runtime_dir;
     const uint8_t *input;
     size_t length;
+    uint64_t request_id;
+    pginline_write_callback writer;
+    void *context;
+    uint8_t *ready;
     pginline_buffer *out;
     int32_t result;
 };
@@ -369,7 +440,10 @@ static void *worker_main(void *unused)
         int32_t rc = PGINLINE_OK;
         switch (req.op) {
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
-            case OP_EXCHANGE: rc = exchange_engine(req.input, req.length, req.out); break;
+            case OP_EXCHANGE:
+                rc = exchange_engine(req.input, req.length, req.request_id,
+                                     req.writer, req.context, req.ready, req.out);
+                break;
             case OP_CLOSE: rc = close_engine(req.out); break;
             case OP_STOP: break;
         }
@@ -513,10 +587,15 @@ static int valid_request(const uint8_t *input, size_t length)
            !strcmp(kinds, "BDES") || !strcmp(kinds, "CS");
 }
 
-PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
+static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t request_id,
+                                pginline_write_callback writer, void *context,
+                                uint8_t *ready, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (ready) *ready = 0;
+    if ((writer && !ready) || (!writer && ready))
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid streaming arguments");
     if (!input || length < 5 || length > 16u * 1024u * 1024u)
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request size");
     if (!valid_request(input, length))
@@ -525,11 +604,34 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
     else {
-        rc = submit((struct request){.op = OP_EXCHANGE, .input = input, .length = length, .out = out});
+        rc = submit((struct request){.op = OP_EXCHANGE, .input = input, .length = length,
+            .request_id = request_id, .writer = writer, .context = context, .ready = ready, .out = out});
         if (rc != PGINLINE_OK) state = 2;
     }
     pthread_mutex_unlock(&api_lock); return rc;
 }
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
+{
+    return exchange_request(input, length, 0, NULL, NULL, NULL, out);
+}
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
+{
+    return exchange_request(input, length, request_id, NULL, NULL, NULL, out);
+}
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
+    const uint8_t *input, size_t length, uint64_t request_id,
+    pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
+{
+    if (!writer || !ready) {
+        if (!out) return PGINLINE_INVALID_ARGUMENT;
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Streaming requires a callback and status output");
+    }
+    return exchange_request(input, length, request_id, writer, context, ready, out);
+}
+
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;

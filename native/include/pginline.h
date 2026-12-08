@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 4u
+#define PGINLINE_ABI_VERSION 5u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -63,6 +63,22 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir,
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
                                                    size_t input_len,
                                                    pginline_buffer *output);
+/* Controlled exchanges use a monotonically increasing, nonzero request ID.
+ * Cancel is lock-free and may be called before/during that exact request;
+ * it is cooperative, not proof that SQL did not commit. ID 0 disables it.
+ * A stream callback runs synchronously on the engine worker, borrows bytes
+ * only during invocation, and must not reenter PgInline or throw/unwind.
+ * Return 0 after consuming (or deliberately discarding) bytes; nonzero
+ * poisons the lifetime. Successful streaming returns ReadyForQuery status
+ * separately and has no whole-result buffer. Diagnostic ownership is unchanged. */
+typedef int32_t (PGINLINE_CALL *pginline_write_callback)(void *context,
+                                                        const uint8_t *bytes, size_t length);
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
+    const uint8_t *input, size_t input_len, uint64_t request_id,
+    pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *output);
+PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id);
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *output);
 
 #ifdef __cplusplus

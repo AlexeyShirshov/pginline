@@ -6,7 +6,7 @@ namespace PgInline;
 /// <summary>Locate the relocatable runtime copied by the NuGet build target.</summary>
 internal static class RuntimePackage
 {
-    internal const uint Abi = 4;
+    internal const uint Abi = 5;
     internal const string PostgreSqlVersion = "17.5";
     internal const string MajorVersion = "17";
     internal const string SeedName = "pginline-template.zip";

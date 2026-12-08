@@ -19,7 +19,7 @@ Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
     "Unexpected PostgreSQL symbol in the host before opening the engine.");
 
 using var db = Engine.Open(path);
-Require(PgInlineRuntime.AbiVersion == 4, "Unexpected ABI.");
+Require(PgInlineRuntime.AbiVersion == 5, "Unexpected ABI.");
 Require(db.Query("SELECT pg_backend_pid()").Rows[0][0] == Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
     "PostgreSQL did not execute in the consumer process.");
 Require(db.Query("SELECT current_setting('server_version_num')").Rows[0][0] == "170005", "Wrong PostgreSQL version.");

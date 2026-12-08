@@ -7,7 +7,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 4, $"Unexpected native ABI version: {version}");
+        Require(version == 5, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)

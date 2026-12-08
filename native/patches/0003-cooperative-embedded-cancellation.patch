@@ -1,0 +1,166 @@
+diff --git a/src/include/miscadmin.h b/src/include/miscadmin.h
+--- a/src/include/miscadmin.h
++++ b/src/include/miscadmin.h
+@@ -106,7 +106,17 @@
+ extern PGDLLIMPORT volatile uint32 CritSectionCount;
+ 
+ /* in tcop/postgres.c */
+-extern void ProcessInterrupts(void);
++extern void ProcessInterrupts(void);
++
++#if defined(__PGLITE__) && !defined(WIN32)
++/* Optional embedded-worker hook; NULL in the standalone executable. */
++extern PGDLLIMPORT void (*pginline_interrupt_hook)(void);
++extern PGDLLIMPORT bool pginline_command_active;
++#define PGINLINE_POLL_INTERRUPT() \
++	do { if (pginline_interrupt_hook) pginline_interrupt_hook(); } while(0)
++#else
++#define PGINLINE_POLL_INTERRUPT() ((void) 0)
++#endif
+ 
+ /* Test whether an interrupt is pending */
+ #ifndef WIN32
+@@ -119,9 +129,10 @@
+ #endif
+ 
+ /* Service interrupt, if one is pending and it's safe to service it now */
+-#define CHECK_FOR_INTERRUPTS() \
+-do { \
+-	if (INTERRUPTS_PENDING_CONDITION()) \
++#define CHECK_FOR_INTERRUPTS() \
++do { \
++	PGINLINE_POLL_INTERRUPT(); \
++	if (INTERRUPTS_PENDING_CONDITION()) \
+ 		ProcessInterrupts(); \
+ } while(0)
+ 
+diff --git a/src/backend/utils/init/globals.c b/src/backend/utils/init/globals.c
+--- a/src/backend/utils/init/globals.c
++++ b/src/backend/utils/init/globals.c
+@@ -28,7 +28,11 @@
+ ProtocolVersion FrontendProtocol;
+ 
+ volatile sig_atomic_t InterruptPending = false;
+-volatile sig_atomic_t QueryCancelPending = false;
++volatile sig_atomic_t QueryCancelPending = false;
++#if defined(__PGLITE__) && !defined(WIN32)
++void (*pginline_interrupt_hook)(void) = NULL;
++bool pginline_command_active = false;
++#endif
+ volatile sig_atomic_t ProcDiePending = false;
+ volatile sig_atomic_t CheckClientConnectionPending = false;
+ volatile sig_atomic_t ClientConnectionLost = false;
+diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -4431,10 +4431,13 @@
+ 		}
+ }
+ 
+-void PostgresMainLoopOnce() {
+-
+-		int			firstchar;
+-		StringInfoData input_message;
++void PostgresMainLoopOnce() {
++
++		int			firstchar;
++		StringInfoData input_message;
++#if defined(__PGLITE__) && !defined(WIN32)
++		pginline_command_active = false;
++#endif
+ 
+ 		/*
+ 		 * At top of loop, reset extended-query-message flag, so that any
+@@ -4524,10 +4527,18 @@
+ 		 * (7) process the command.  But ignore it if we're skipping till
+ 		 * Sync.
+ 		 */
+-		if (ignore_till_sync && firstchar != EOF)
+-			return;
+-
+-		switch (firstchar)
++		if (ignore_till_sync && firstchar != EOF)
++			return;
++
++#if defined(__PGLITE__) && !defined(WIN32)
++		/* Do not cancel idle input, Sync/commit cleanup or Close. */
++		pginline_command_active = firstchar == PqMsg_Query ||
++			firstchar == PqMsg_Parse || firstchar == PqMsg_Bind ||
++			firstchar == PqMsg_Describe || firstchar == PqMsg_Execute;
++		CHECK_FOR_INTERRUPTS();
++#endif
++
++		switch (firstchar)
+ 		{
+ 			case PqMsg_Query:
+ 				{
+@@ -4799,10 +4810,16 @@
+ 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+ 						 errmsg("invalid frontend message type %d",
+ 								firstchar)));
+-		}
+-}
+-
+-void PostgresMainLongJmp() {
++		}
++#if defined(__PGLITE__) && !defined(WIN32)
++		pginline_command_active = false;
++#endif
++}
++
++void PostgresMainLongJmp() {
++#if defined(__PGLITE__) && !defined(WIN32)
++		pginline_command_active = false;
++#endif
+ 		/*
+ 		 * NOTE: if you are tempted to add more code in this if-block,
+ 		 * consider the high probability that it should be in
+diff --git a/src/backend/storage/ipc/latch.c b/src/backend/storage/ipc/latch.c
+--- a/src/backend/storage/ipc/latch.c
++++ b/src/backend/storage/ipc/latch.c
+@@ -1453,9 +1453,21 @@
+ 	/* Ensure that signals are serviced even if latch is already set */
+ 	pgwin32_dispatch_queued_signals();
+ #endif
+-	while (returned_events == 0)
+-	{
+-		int			rc;
++	while (returned_events == 0)
++	{
++		int			rc;
++#if defined(__PGLITE__) && !defined(WIN32)
++		bool pginline_slice;
++		/* Poll only our worker's own latch. SetLatch is called by the
++		 * worker, not by the requesting host thread. Preserve real deadlines. */
++		if (pginline_interrupt_hook && pginline_command_active &&
++			set->latch && set->latch == MyLatch)
++		{
++			pginline_interrupt_hook();
++			if (QueryCancelPending)
++				SetLatch(set->latch);
++		}
++#endif
+ 
+ 		/*
+ 		 * Check if the latch is set already first.  If so, we either exit
+@@ -1522,8 +1534,18 @@
+ 		 * this file. If -1 is returned, a timeout has occurred, if 0 we have
+ 		 * to retry, everything >= 1 is the number of returned events.
+ 		 */
+-		rc = WaitEventSetWaitBlock(set, cur_timeout,
+-								   occurred_events, nevents - returned_events);
++#if defined(__PGLITE__) && !defined(WIN32)
++		pginline_slice = pginline_interrupt_hook && pginline_command_active &&
++			set->latch && set->latch == MyLatch &&
++			(cur_timeout < 0 || cur_timeout > 50);
++		rc = WaitEventSetWaitBlock(set, pginline_slice ? 50 : cur_timeout,
++								   occurred_events, nevents - returned_events);
++		if (pginline_slice && rc == -1)
++			rc = 0; /* internal polling slice, not the caller's timeout */
++#else
++		rc = WaitEventSetWaitBlock(set, cur_timeout,
++								   occurred_events, nevents - returned_events);
++#endif
+ 
+ 		if (set->latch &&
+ 			set->latch->maybe_sleeping)
