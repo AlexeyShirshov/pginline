@@ -7,7 +7,7 @@
 #include "host_isolation.h"
 #include "cancel.h"
 #include <errno.h>
-#include <pthread.h>
+#include "worker_thread.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -65,8 +65,8 @@ static int stream_invalid;
  * ring to the synchronous interop caller, which invokes the writer. */
 #define STREAM_RING_SIZE (256u * 1024u)
 static uint8_t stream_ring[STREAM_RING_SIZE];
-static pthread_mutex_t stream_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t stream_changed = PTHREAD_COND_INITIALIZER;
+static pginline_mutex stream_lock = PGINLINE_MUTEX_INIT;
+static pginline_cond stream_changed = PGINLINE_COND_INIT;
 static size_t ring_read, ring_count;
 static bool ring_done, ring_failed;
 
@@ -80,18 +80,18 @@ static pginline_read_callback copy_reader;
 
 static ssize_t receive_copy(void *buffer, size_t count)
 {
-    pthread_mutex_lock(&stream_lock);
+    pginline_mutex_lock(&stream_lock);
     if (copy_frame_offset == copy_frame_size) {
         if (copy_terminal || ring_failed) {
-            pthread_mutex_unlock(&stream_lock);
+            pginline_mutex_unlock(&stream_lock);
             return 0;
         }
         copy_need_input = true;
-        pthread_cond_broadcast(&stream_changed);
+        pginline_cond_broadcast(&stream_changed);
         while (copy_need_input && !ring_failed)
-            pthread_cond_wait(&stream_changed, &stream_lock);
+            pginline_cond_wait(&stream_changed, &stream_lock);
         if (ring_failed) {
-            pthread_mutex_unlock(&stream_lock);
+            pginline_mutex_unlock(&stream_lock);
             return -1;
         }
     }
@@ -99,28 +99,28 @@ static ssize_t receive_copy(void *buffer, size_t count)
     if (n > count) n = count;
     memcpy(buffer, copy_frame + copy_frame_offset, n);
     copy_frame_offset += n;
-    pthread_mutex_unlock(&stream_lock);
+    pginline_mutex_unlock(&stream_lock);
     return (ssize_t)n;
 }
 
 static void reset_ring(void)
 {
-    pthread_mutex_lock(&stream_lock);
+    pginline_mutex_lock(&stream_lock);
     ring_read = ring_count = 0;
     ring_done = ring_failed = false;
     copy_frame_size = copy_frame_offset = 0;
     copy_need_input = copy_terminal = false;
-    pthread_mutex_unlock(&stream_lock);
+    pginline_mutex_unlock(&stream_lock);
 }
 
 static int publish_stream(const uint8_t *bytes, size_t count)
 {
-    pthread_mutex_lock(&stream_lock);
+    pginline_mutex_lock(&stream_lock);
     while (count) {
         while (ring_count == STREAM_RING_SIZE && !ring_failed)
-            pthread_cond_wait(&stream_changed, &stream_lock);
+            pginline_cond_wait(&stream_changed, &stream_lock);
         if (ring_failed) {
-            pthread_mutex_unlock(&stream_lock);
+            pginline_mutex_unlock(&stream_lock);
             return -1;
         }
         size_t write_pos = (ring_read + ring_count) % STREAM_RING_SIZE;
@@ -130,18 +130,18 @@ static int publish_stream(const uint8_t *bytes, size_t count)
         memcpy(stream_ring + write_pos, bytes, n);
         ring_count += n;
         bytes += n; count -= n;
-        pthread_cond_broadcast(&stream_changed);
+        pginline_cond_broadcast(&stream_changed);
     }
-    pthread_mutex_unlock(&stream_lock);
+    pginline_mutex_unlock(&stream_lock);
     return 0;
 }
 
 static void finish_ring(void)
 {
-    pthread_mutex_lock(&stream_lock);
+    pginline_mutex_lock(&stream_lock);
     ring_done = true;
-    pthread_cond_broadcast(&stream_changed);
-    pthread_mutex_unlock(&stream_lock);
+    pginline_cond_broadcast(&stream_changed);
+    pginline_mutex_unlock(&stream_lock);
 }
 static int scan_stream(const uint8_t *bytes, size_t length)
 {
@@ -390,18 +390,23 @@ static int close_call(int argc, char **argv)
 
 static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginline_buffer *out)
 {
-    int isolate = pginline_worker_isolate();
+    int isolate = pginline_worker_isolate(data_dir);
     if (isolate) {
         char message[256];
-        snprintf(message, sizeof(message), "Cannot isolate Linux engine worker: %s", strerror(isolate));
+        snprintf(message, sizeof(message), "Cannot isolate PostgreSQL engine worker: %s", strerror(isolate));
         return fail(out, PGINLINE_ISOLATION_FAILED, message);
     }
     pginline_clear_diagnostics();
     pginline_install_diagnostics();
-    size_t path_len = strlen(runtime_dir) + sizeof("/bin/postgres");
+#ifdef _WIN32
+    const char *program_suffix = "/bin/postgres.exe";
+#else
+    const char *program_suffix = "/bin/postgres";
+#endif
+    size_t path_len = strlen(runtime_dir) + strlen(program_suffix) + 1;
     char *program = malloc(path_len);
     if (!program) return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot allocate program path");
-    snprintf(program, path_len, "%s/bin/postgres", runtime_dir);
+    snprintf(program, path_len, "%s%s", runtime_dir, program_suffix);
     if (pginline_set_runtime_path(program) != 0) {
         free(program);
         return fail(out, PGINLINE_INVALID_ARGUMENT, "PostgreSQL runtime path exceeds MAXPGPATH");
@@ -414,6 +419,9 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         "-c", "datestyle=ISO, YMD", "-c", "intervalstyle=iso_8601",
         "-c", "bytea_output=hex", "-c", "extra_float_digits=3",
         "-c", "update_process_title=off", "-c", "max_worker_processes=0",
+#ifdef _WIN32
+        "-c", "huge_pages=off",
+#endif
         "-c", "max_parallel_workers=0", "-c", "max_parallel_workers_per_gather=0",
         "-c", "max_parallel_maintenance_workers=0", "-D", data_dir, "postgres"
     };
@@ -514,15 +522,15 @@ struct request {
     pginline_buffer *out;
     int32_t result;
 };
-static pthread_t worker;
-static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t work_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t work_changed = PTHREAD_COND_INITIALIZER;
+static pginline_thread worker;
+static pginline_mutex api_lock = PGINLINE_MUTEX_INIT;
+static pginline_mutex work_lock = PGINLINE_MUTEX_INIT;
+static pginline_cond work_changed = PGINLINE_COND_INIT;
 static struct request slot;
 static bool pending, finished, worker_created;
 /* state: 0 unused, 1 active, 2 consumed/poisoned; protected by api_lock. */
 
-static void release_bridge_resources(void)
+static int release_bridge_resources(void)
 {
     end_exchange();
     free(response);
@@ -532,7 +540,7 @@ static void release_bridge_resources(void)
         free(backend_argv[i]);
         backend_argv[i] = NULL;
     }
-    pginline_worker_release();
+    return pginline_worker_release();
 }
 
 /* Do not attempt to reinitialize stale PostgreSQL globals. This cleanup
@@ -541,12 +549,12 @@ static void release_bridge_resources(void)
 static void *worker_main(void *unused)
 {
     (void)unused;
-    pthread_mutex_lock(&work_lock);
+    pginline_mutex_lock(&work_lock);
     for (;;) {
-        while (!pending) pthread_cond_wait(&work_changed, &work_lock);
+        while (!pending) pginline_cond_wait(&work_changed, &work_lock);
         struct request req = slot;
         pending = false;
-        pthread_mutex_unlock(&work_lock);
+        pginline_mutex_unlock(&work_lock);
         int32_t rc = PGINLINE_OK;
         switch (req.op) {
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
@@ -559,11 +567,16 @@ static void *worker_main(void *unused)
             case OP_CLOSE: rc = close_engine(req.out); break;
             case OP_STOP: break;
         }
-        pthread_mutex_lock(&work_lock);
-        slot.result = rc; finished = true; pthread_cond_broadcast(&work_changed);
-        if (req.op == OP_CLOSE || req.op == OP_STOP || (req.op == OP_OPEN && rc != PGINLINE_OK)) {
-            pthread_mutex_unlock(&work_lock);
-            release_bridge_resources();
+        bool stop = req.op == OP_CLOSE || req.op == OP_STOP || (req.op == OP_OPEN && rc != PGINLINE_OK);
+        if (stop) {
+            int cleanup = release_bridge_resources();
+            if (cleanup && rc == PGINLINE_OK)
+                rc = fail(req.out, PGINLINE_ISOLATION_FAILED, "PostgreSQL worker resource cleanup failed");
+        }
+        pginline_mutex_lock(&work_lock);
+        slot.result = rc; finished = true; pginline_cond_broadcast(&work_changed);
+        if (stop) {
+            pginline_mutex_unlock(&work_lock);
             return NULL;
         }
     }
@@ -571,35 +584,35 @@ static void *worker_main(void *unused)
 
 static int32_t submit(struct request req)
 {
-    pthread_mutex_lock(&work_lock);
+    pginline_mutex_lock(&work_lock);
     slot = req; finished = false; pending = true;
-    pthread_cond_broadcast(&work_changed);
-    while (!finished) pthread_cond_wait(&work_changed, &work_lock);
+    pginline_cond_broadcast(&work_changed);
+    while (!finished) pginline_cond_wait(&work_changed, &work_lock);
     int32_t result = slot.result;
-    pthread_mutex_unlock(&work_lock); return result;
+    pginline_mutex_unlock(&work_lock); return result;
 }
 /* api_lock is held by the interop caller throughout. There is only one
  * producer (engine worker) and one consumer (this calling thread). */
 static int32_t submit_stream(struct request req)
 {
     reset_ring();
-    pthread_mutex_lock(&work_lock);
+    pginline_mutex_lock(&work_lock);
     slot = req; finished = false; pending = true;
-    pthread_cond_broadcast(&work_changed);
-    pthread_mutex_unlock(&work_lock);
+    pginline_cond_broadcast(&work_changed);
+    pginline_mutex_unlock(&work_lock);
 
     uint8_t chunk[64u * 1024u];
     bool callback_failed = false;
-    pthread_mutex_lock(&stream_lock);
+    pginline_mutex_lock(&stream_lock);
     for (;;) {
         while (!ring_count && !ring_done && !copy_need_input)
-            pthread_cond_wait(&stream_changed, &stream_lock);
+            pginline_cond_wait(&stream_changed, &stream_lock);
         if (!ring_count && ring_done) break;
         if (!ring_count && copy_need_input) {
             /* The worker is blocked waiting for a complete frontend frame. */
-            pthread_mutex_unlock(&stream_lock);
+            pginline_mutex_unlock(&stream_lock);
             int32_t got = req.reader ? req.reader(req.context, copy_frame + 5, COPY_CHUNK_SIZE) : -1;
-            pthread_mutex_lock(&stream_lock);
+            pginline_mutex_lock(&stream_lock);
             if (got < 0 || got > (int32_t)COPY_CHUNK_SIZE) {
                 static const char message[] = "PgInline COPY source aborted";
                 copy_frame[0] = 'f';
@@ -616,7 +629,7 @@ static int32_t submit_stream(struct request req)
             copy_frame_size = (size_t)got + 5;
             copy_frame_offset = 0;
             copy_need_input = false;
-            pthread_cond_broadcast(&stream_changed);
+            pginline_cond_broadcast(&stream_changed);
             continue;
         }
         size_t n = ring_count;
@@ -625,44 +638,58 @@ static int32_t submit_stream(struct request req)
         memcpy(chunk, stream_ring + ring_read, n);
         ring_read = (ring_read + n) % STREAM_RING_SIZE;
         ring_count -= n;
-        pthread_cond_broadcast(&stream_changed);
-        pthread_mutex_unlock(&stream_lock);
+        pginline_cond_broadcast(&stream_changed);
+        pginline_mutex_unlock(&stream_lock);
         int rc = req.writer(req.context, chunk, n);
-        pthread_mutex_lock(&stream_lock);
+        pginline_mutex_lock(&stream_lock);
         if (rc) {
             callback_failed = true;
             ring_failed = true;
             ring_count = 0;
-            pthread_cond_broadcast(&stream_changed);
-            while (!ring_done) pthread_cond_wait(&stream_changed, &stream_lock);
+            pginline_cond_broadcast(&stream_changed);
+            while (!ring_done) pginline_cond_wait(&stream_changed, &stream_lock);
             break;
         }
     }
-    pthread_mutex_unlock(&stream_lock);
-    pthread_mutex_lock(&work_lock);
-    while (!finished) pthread_cond_wait(&work_changed, &work_lock);
+    pginline_mutex_unlock(&stream_lock);
+    pginline_mutex_lock(&work_lock);
+    while (!finished) pginline_cond_wait(&work_changed, &work_lock);
     int32_t result = slot.result;
-    pthread_mutex_unlock(&work_lock);
+    pginline_mutex_unlock(&work_lock);
     if (callback_failed && result == PGINLINE_OK)
         return fail(req.out, PGINLINE_ENGINE_FAILED, "Streaming consumer rejected response bytes");
     return result;
 }
 
-static void join_worker(void) { pthread_join(worker, NULL); worker_created = false; }
+static void join_worker(void) { pginline_thread_join(worker); worker_created = false; }
+
+static bool absolute_path(const char *path)
+{
+    if (!path || !*path) return false;
+#ifdef _WIN32
+    /* Initial Windows dev contract: fully-qualified local drive paths.
+     * No drive-relative paths, device namespaces or UNC fallback. */
+    return ((path[0] >= 'A' && path[0] <= 'Z') ||
+            (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#else
+    return path[0] == '/';
+#endif
+}
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir,
                                                pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
-    if (!data_dir || !runtime_dir || data_dir[0] != '/' || runtime_dir[0] != '/')
+    if (!absolute_path(data_dir) || !absolute_path(runtime_dir))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Data and runtime paths must be absolute");
-    pthread_mutex_lock(&api_lock);
+    pginline_mutex_lock(&api_lock);
     int32_t rc;
     if (state) rc = fail(out, PGINLINE_INVALID_STATE, "Only one PostgreSQL engine lifetime is supported");
     else {
         state = 2;
-        if (pthread_create(&worker, NULL, worker_main, NULL))
+        if (pginline_thread_create(&worker, worker_main, NULL))
             rc = fail(out, PGINLINE_ISOLATION_FAILED, "Cannot start PostgreSQL worker thread");
         else {
             worker_created = true;
@@ -671,7 +698,7 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const cha
             else join_worker();
         }
     }
-    pthread_mutex_unlock(&api_lock); return rc;
+    pginline_mutex_unlock(&api_lock); return rc;
 }
 /* Validate the complete bounded request BEFORE touching the engine. A
  * frontend exchange must end at one Sync (or be one simple Query).
@@ -803,7 +830,7 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
         if (pos != length)
             return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid guarded batch member");
     }
-    pthread_mutex_lock(&api_lock);
+    pginline_mutex_lock(&api_lock);
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
     else {
@@ -814,7 +841,7 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
         rc = writer ? submit_stream(req) : submit(req);
         if (rc != PGINLINE_OK) state = 2;
     }
-    pthread_mutex_unlock(&api_lock); return rc;
+    pginline_mutex_unlock(&api_lock); return rc;
 }
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
 {
@@ -860,13 +887,13 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
-    pthread_mutex_lock(&api_lock);
+    pginline_mutex_lock(&api_lock);
     int32_t rc = PGINLINE_OK;
     if (worker_created) {
         if (state == 1) rc = submit((struct request){.op = OP_CLOSE, .out = out});
-        else (void)submit((struct request){.op = OP_STOP, .out = out});
+        else rc = submit((struct request){.op = OP_STOP, .out = out});
         join_worker();
     }
     if (state != 0) state = 2;
-    pthread_mutex_unlock(&api_lock); return rc;
+    pginline_mutex_unlock(&api_lock); return rc;
 }

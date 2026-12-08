@@ -128,6 +128,7 @@ static _Thread_local env_entry *environment;
 static _Thread_local char *saved_locale;
 static _Thread_local int saved_locale_mode;
 static _Thread_local DWORD saved_thread_error_mode;
+static _Thread_local unsigned winsock_references;
 
 static bool valid_name(const char *name)
 {
@@ -260,11 +261,16 @@ bool pginline_win_engine_paths_end(pginline_win_path_counts *result)
     bool resources_ok = cleanup_resources();
     *result = counts;
     active = false;
+    bool winsock_ok = true;
+    while (winsock_references) {
+        if (WSACleanup() != 0) winsock_ok = false;
+        --winsock_references;
+    }
     bool scope_ok = pginline_win_files_release(&scope);
     release_environment();
     bool locale_ok = end_locale();
     bool error_mode_ok = !!SetThreadErrorMode(saved_thread_error_mode, NULL);
-    return resources_ok && scope_ok && locale_ok && error_mode_ok;
+    return resources_ok && scope_ok && locale_ok && error_mode_ok && winsock_ok;
 }
 
 static bool relative_path(const char *path)
@@ -1084,3 +1090,22 @@ REDIRECT(FILE *, __cdecl, freopen, scoped_freopen,(const char *p,const char *m,F
 REDIRECT(int, __cdecl, system, scoped_system, (const char *p), (p));
 REDIRECT(FILE *, __cdecl, _popen, scoped_popen, (const char *p,const char *m), (p,m));
 REDIRECT(int, __cdecl, _pclose, scoped_pclose, (FILE *f), (f));
+
+static int scoped_WSAStartup(WORD version,LPWSADATA data)
+{
+    if (!active) return WSASYSNOTREADY;
+    int rc = WSAStartup(version,data);
+    if (!rc) ++winsock_references;
+    return rc;
+}
+static int scoped_WSACleanup(void)
+{
+    if (!active || !winsock_references) {
+        WSASetLastError(WSANOTINITIALISED); return SOCKET_ERROR;
+    }
+    int rc = WSACleanup();
+    if (!rc) --winsock_references;
+    return rc;
+}
+REDIRECT(int, WSAAPI, WSAStartup, scoped_WSAStartup,(WORD v,LPWSADATA d),(v,d));
+REDIRECT(int, WSAAPI, WSACleanup, scoped_WSACleanup,(void),());

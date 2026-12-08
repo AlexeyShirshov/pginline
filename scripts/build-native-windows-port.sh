@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Experimental Windows port: build exact PostgreSQL source and the actual
-# Windows filesystem/seed component. DO NOT produce a provider DLL or nupkg
-# until the complete host isolation contract is implemented.
+# Windows filesystem/seed components and an experimental provider DLL.
+# This build is a development/CI payload only, not a Windows NuGet RID.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/native/upstream.lock"
@@ -86,7 +86,7 @@ ar d "$output/libpglite-private-input.a" win32env_srv.o
 # The standalone backend's signal listener and persistent timer thread
 # cannot coexist with a host application. Replace those exact archive
 # members and pgkill; keep the original upstream build evidence untouched.
-for member in signal.o timer.o kill_srv.o; do
+for member in signal.o timer.o kill_srv.o win32dlopen_srv.o; do
     [[ "$(ar t "$output/libpglite-private-input.a" | grep -cx "$member")" == 1 ]] || {
         echo "Missing or ambiguous private signal object: $member" >&2; exit 1;
     }
@@ -96,6 +96,9 @@ gcc -O2 -DBUILDING_DLL -D__PGLITE__ -Dsetitimer=pgl_native_setitimer \
     -DWIN32_STACK_RLIMIT=4194304 \
     -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \
     -c "$platform/win_engine_signals.c" -o "$output/win_engine_signals.o"
+gcc -O2 -DBUILDING_DLL -D__PGLITE__ -DWIN32_STACK_RLIMIT=4194304 \
+    -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \
+    -c "$platform/win_engine_loader.c" -o "$output/win_engine_loader.o"
 python3 "$root/scripts/route-windows-archive.py" "$output/libpglite-private-input.a" \
     "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
 cat "$output/redirected-symbols.log"
@@ -105,7 +108,7 @@ cat "$output/redirected-symbols.log"
 # but this probe itself is C and has no Rust/ADO.NET dependency.
 gcc -std=c11 -O2 -Wall -Wextra -I"$upstream/native" -I"$platform" \
     "$root/tests/native/windows/engine_probe.c" "$output/win_engine_paths.o" "$output/win_files.o" \
-    "$output/win_engine_signals.o" \
+    "$output/win_engine_signals.o" "$output/win_engine_loader.o" \
     -Wl,--stack,4194304 -Wl,--whole-archive "$output/libpglite-scoped.a" -Wl,--no-whole-archive \
     -lz -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lbcrypt -ldbghelp -lm \
     -o "$output/windows_engine_probe.exe"
@@ -113,3 +116,43 @@ objdump -f "$output/windows_engine_probe.exe" | tee "$output/engine-pe-architect
 grep -q 'file format pei-x86-64' "$output/engine-pe-architecture.log"
 sha256sum "$output/libpglite-scoped.a" "$output/windows_engine_probe.exe" >> "$output/build-info.txt"
 echo "PASS: windows-native-archive-link"
+
+# Build the SAME native bridge used by Linux, not a second wire/API driver.
+# Only platform worker isolation, seed preparation and the thread primitive
+# differ. The upstream backend globals and extensions are in one DLL.
+mkdir -p "$output/bridge"
+common=(-O2 -DPGINLINE_BUILD -I"$root/native/include" -I"$root/native/src" -I"$platform")
+pg_headers=(-DBUILDING_DLL -D__PGLITE__ -DWIN32_STACK_RLIMIT=4194304
+    -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32")
+for unit in pginline postgres_bridge; do
+    gcc -std=c11 "${common[@]}" -c "$root/native/src/$unit.c" -o "$output/bridge/$unit.o"
+done
+for unit in pg_diagnostics cancel; do
+    gcc "${common[@]}" "${pg_headers[@]}" -c "$root/native/src/$unit.c" -o "$output/bridge/$unit.o"
+done
+for unit in win_worker win_seed_abi; do
+    gcc -std=c11 "${common[@]}" -c "$platform/$unit.c" -o "$output/bridge/$unit.o"
+done
+# Explicitly link zlib statically; the shared bridge uses native SRWLOCK
+# and _beginthreadex rather than depending on a winpthreads DLL.
+gcc -shared -static-libgcc -Wl,--exclude-all-symbols \
+    -o "$output/bridge/pginline.dll" "$output/bridge/"*.o \
+    "$output/win_engine_paths.o" "$output/win_files.o" "$output/seed_windows.o" \
+    "$output/win_engine_signals.o" "$output/win_engine_loader.o" \
+    -Wl,--whole-archive "$output/libpglite-scoped.a" -Wl,--no-whole-archive \
+    -Wl,-Bstatic -lz -Wl,-Bdynamic \
+    -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lbcrypt -ldbghelp -lm
+objdump -p "$output/bridge/pginline.dll" > "$output/provider-pe.log"
+objdump -f "$output/bridge/pginline.dll" | tee "$output/provider-pe-architecture.log"
+grep -q 'file format pei-x86-64' "$output/provider-pe-architecture.log"
+for symbol in abi_version buffer_size free prepare_seed sync_directory open exchange exchange_controlled \
+    exchange_batch exchange_stream copy cancel close; do
+    grep -Eq "[[:space:]]pginline_$symbol\$" "$output/provider-pe.log" || {
+        echo "Missing PgInline ABI export: $symbol" >&2; exit 1;
+    }
+done
+if grep -Eiq 'DLL Name: (msys-2\.0|libwinpthread-1|libgcc_s_seh-1|zlib1)\.dll' "$output/provider-pe.log"; then
+    echo "Unexpected development toolchain runtime dependency in pginline.dll" >&2; exit 1
+fi
+sha256sum "$output/bridge/pginline.dll" >> "$output/build-info.txt"
+echo "PASS: windows-provider-dll-abi"
