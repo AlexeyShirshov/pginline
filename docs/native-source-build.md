@@ -1,4 +1,4 @@
-# Reproducible native engine build (Linux x64)
+# Reproducible native engine build (Linux x64 and ARM64)
 
 The PoC previously consumed a prebuilt archive from pglite-rs. The default development and CI path now builds the C engine from source. [native/upstream.lock](../native/upstream.lock) pins both source revisions:
 
@@ -11,18 +11,18 @@ The first revision is the source of the previously tested engine release `engine
 
 ## Build and run
 
-On Ubuntu Linux x64 or WSL with the .NET 10 SDK installed, as an unprivileged user:
+On Ubuntu Linux x64, ARM64 or compatible WSL with the .NET 10 SDK installed, as an unprivileged user:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y git gcc make binutils bison flex cmake zlib1g-dev libssl-dev pkg-config strace python3
 
 # Build from sources and run the complete baseline suite.
-bash scripts/smoke-linux-x64.sh
+bash scripts/smoke-linux.sh
 
 # Or build into a fresh output directory and reuse it locally.
-bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
-bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
+bash scripts/build-native-linux.sh artifacts/native-linux-x64
+bash scripts/smoke-linux.sh artifacts/native-linux-x64
 ```
 
 The native build directory must be empty and its path must not contain whitespace (upstream make limitation). No working source tree is overwritten. A normal CI smoke run builds a fresh engine. Output:
@@ -30,7 +30,7 @@ The native build directory must be empty and its path must not contain whitespac
 - `pglite-rs/native/out/install/`: matching runtime resources, including `share/postgresql`, native modules and temporary test bootstrap executables.
 - `upstream-build.log`, `build-info.txt`: build log, exact revisions, tool versions, upstream patch hashes, engine version and final library hash.
 - `notices/`: copied MIT and PostgreSQL copyright notices.
-- `package/`: staged Linux x64 native library, relocatable runtime resources, build-time clean template archive, hashes, source/patch provenance and third-party notices. The package staging directory includes no postgres or initdb executable.
+- `package/`: staged architecture-specific native library, relocatable runtime resources, build-time clean template archive, hashes, source/patch provenance and third-party notices. The package staging directory includes no postgres or initdb executable.
 
 The build-time staging step creates a pristine template using the matching initdb and pg_controldata. The smoke host initializes a new cluster from that template entirely in-process, executes SQL, closes it, and opens the same data in a second independent process. PID and Linux process tracing cover both initialization and SQL execution. The raw bootstrap entry point is not ported; see [bootstrap and lifecycle](bootstrap-lifecycle.md). See [host-state audit](host-state-audit.md). Results and provenance are uploaded by CI. This is a reproducible procedure with pinned source and recorded tools, not a guarantee of byte-identical builds across different compiler versions or OS images.
 
@@ -53,8 +53,9 @@ The source build applies all checked-in `native/patches/*.patch` before upstream
 ## Pack and test the actual NuGet artifact
 
 ```bash
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.6 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.6
+# Collect each tested package/ directory under artifacts/combined/<rid> first.
+bash scripts/pack-linux.sh artifacts/combined 0.1.7 artifacts/nupkgs
+bash scripts/smoke-nuget-linux.sh artifacts/nupkgs 0.1.7
 ```
 
-The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.
+The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 and ARM64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.

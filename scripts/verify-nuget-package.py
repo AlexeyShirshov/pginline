@@ -1,4 +1,4 @@
-"""Verify the exact Linux x64 release payload before NuGet deployment."""
+"""Verify the exact Linux x64 and ARM64 release payload before NuGet deployment."""
 import argparse
 import hashlib
 import io
@@ -45,6 +45,56 @@ def verify_seed(package, path, major):
         require(seed.testzip() is None, "Template CRC verification failed.")
 
 
+RIDS = {"linux-x64": 62, "linux-arm64": 183}
+
+
+def verify_elf(package, path, machine):
+    with package.open(path) as stream:
+        header = stream.read(20)
+    require(len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
+            and int.from_bytes(header[16:18], "little") == 3
+            and int.from_bytes(header[18:20], "little") == machine,
+            f"Wrong ELF architecture or file type: {path}")
+
+
+def verify_rid(package, names, rid, machine):
+    prefix = f"pginline-runtime/{rid}/"
+    native = f"runtimes/{rid}/native/libpginline.so"
+    notice = f"notices/{rid}/"
+    required = {
+        native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
+        prefix + "share/postgresql/postgres.bki",
+        prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so",
+        prefix + "share/postgresql/extension/vector.control",
+        prefix + "share/postgresql/extension/vector--0.8.2.sql",
+        notice + "pgvector-LICENSE", notice + "upstream.lock",
+        notice + "postgresql-COPYRIGHT", notice + "pglite-rs-LICENSE",
+        notice + "PgInline-LICENSE", notice + "seed-control.txt",
+        notice + "postgresql/src/backend/regex/COPYRIGHT", notice + "build-info.txt",
+    }
+    require(required <= names, f"Publication blocked: missing {rid} payload: "
+            + ", ".join(sorted(required - names)))
+    manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
+    require(manifest["schema"] == 1 and manifest["rid"] == rid
+            and manifest["abi"] == 8 and manifest["postgresql"] == "17.5"
+            and manifest["glibc_min"] == "2.39",
+            f"Publication blocked: incompatible {rid} runtime manifest.")
+    require(digest(package, native) == manifest["native_sha256"],
+            f"Publication blocked: {rid} native engine checksum mismatch.")
+    runtime_names = {name[len(prefix):] for name in names if name.startswith(prefix)
+                     and not name.endswith("/") and name != prefix + "pginline-manifest.json"}
+    require(runtime_names == set(manifest["files"]), f"{rid} runtime manifest/file inventory mismatch.")
+    for relative, expected in manifest["files"].items():
+        require(safe_path(relative) and re.fullmatch(r"[a-f0-9]{64}", expected)
+                and digest(package, prefix + relative) == expected,
+                f"Publication blocked: invalid {rid} runtime file {relative}.")
+    for binary in (native, prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so"):
+        verify_elf(package, binary, machine)
+    require(f"RID={rid}" in package.read(notice + "build-info.txt").decode("utf-8").splitlines(),
+            f"Missing {rid} native build provenance.")
+    verify_seed(package, prefix + "pginline-template.zip", "17")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -70,43 +120,23 @@ def main():
         require(metadata.findtext("{*}readme") == "README.md", "Missing NuGet README metadata.")
         require("README.md" in names and "LICENSE" in names, "Missing README or LICENSE.")
         require("lib/net10.0/PgInline.dll" in names, "Missing managed provider assembly.")
-        require(not any(name.startswith("runtimes/") and not name.startswith("runtimes/linux-x64/")
-                        for name in names), "Unsupported RID payload.")
+        native_names = {name for name in names if name.startswith("runtimes/") and not name.endswith("/")}
+        expected_native = {f"runtimes/{rid}/native/libpginline.so" for rid in RIDS}
+        require(native_names <= expected_native, "Unexpected native RID or payload.")
+        for prefix in ("pginline-runtime/", "notices/"):
+            require(not any(name.startswith(prefix) and not name.endswith("/")
+                            and not any(name.startswith(f"{prefix}{rid}/") for rid in RIDS)
+                            for name in names), f"Unexpected RID in {prefix}")
         if args.release:
-            prefix = "pginline-runtime/"
-            native = "runtimes/linux-x64/native/libpginline.so"
-            required = {
-                native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
-                prefix + "share/postgresql/postgres.bki",
-                prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so",
-                prefix + "share/postgresql/extension/vector.control",
-                prefix + "share/postgresql/extension/vector--0.8.2.sql",
-                "notices/pgvector-LICENSE", "buildTransitive/PgInline.targets",
-                "THIRD-PARTY-NOTICES.txt", "build-info.txt",
-                "notices/upstream.lock", "notices/postgresql-COPYRIGHT",
-                "notices/pglite-rs-LICENSE", "notices/PgInline-LICENSE",
-                "notices/seed-control.txt", "notices/postgresql/src/backend/regex/COPYRIGHT",
-            }
-            require(required <= names, "Publication blocked: missing Linux x64 payload: "
-                    + ", ".join(sorted(required - names)))
-            manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
-            require(manifest["schema"] == 1 and manifest["rid"] == "linux-x64"
-                    and manifest["abi"] == 7 and manifest["postgresql"] == "17.5",
-                    "Publication blocked: incompatible runtime manifest.")
-            require(digest(package, native) == manifest["native_sha256"],
-                    "Publication blocked: native engine checksum mismatch.")
-            runtime_names = {name[len(prefix):] for name in names if name.startswith(prefix)
-                             and not name.endswith("/") and name != prefix + "pginline-manifest.json"}
-            require(runtime_names == set(manifest["files"]), "Runtime manifest/file inventory mismatch.")
-            for relative, expected in manifest["files"].items():
-                require(safe_path(relative) and re.fullmatch(r"[a-f0-9]{64}", expected)
-                        and digest(package, prefix + relative) == expected,
-                        f"Publication blocked: invalid runtime file {relative}.")
+            require(native_names == expected_native, "Publication blocked: both Linux native architectures are required.")
+            require({"buildTransitive/PgInline.targets", "THIRD-PARTY-NOTICES.txt", "build-info.txt"} <= names,
+                    "Publication blocked: missing root package metadata.")
+            for rid, machine in RIDS.items():
+                verify_rid(package, names, rid, machine)
             require(not any(PurePosixPath(name).name in ("postgres", "initdb", "pg_ctl")
                             for name in names), "External database executables must not be shipped.")
-            verify_seed(package, prefix + "pginline-template.zip", "17")
             readme = package.read("README.md").decode("utf-8")
-            require("dotnet add package PgInline" in readme and "Linux x64" in readme
+            require("dotnet add package PgInline" in readme and "Linux x64" in readme and "ARM64" in readme
                     and "PgInline.Open" in readme, "README lacks usable installation/platform instructions.")
             notices = package.read("THIRD-PARTY-NOTICES.txt").decode("utf-8")
             require("PostgreSQL" in notices and "pglite-rs" in notices and

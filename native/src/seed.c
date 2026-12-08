@@ -212,3 +212,15 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *path,
     }
     return PGINLINE_SEED_FAILED;
 }
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_sync_directory(const char *path)
+{
+    if (!path || path[0] != '/') return EINVAL;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int rc;
+    do { rc = fsync(fd); } while (rc != 0 && errno == EINTR);
+    int saved = rc == 0 ? 0 : errno;
+    if (close(fd) != 0 && !saved) saved = errno;
+    return saved;
+}

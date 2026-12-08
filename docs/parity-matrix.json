@@ -520,14 +520,27 @@
       ]
     },
     {
+      "id": "linux-platforms",
+      "capability": "Native Linux x64 and ARM64, GNU libc 2.39 baseline and architecture-matched bootstrap",
+      "owner": "native",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/19"
+      ],
+      "markers": [
+        "linux-native-rid",
+        "linux-elf-libc-baseline"
+      ],
+      "sources": []
+    },
+    {
       "id": "platforms",
-      "capability": "Windows/macOS/Linux ARM64 and defined Linux libc baseline",
+      "capability": "Windows and macOS native engine support",
       "owner": "native",
       "status": "planned",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/17",
-        "https://github.com/AlexeyShirshov/pginline/issues/18",
-        "https://github.com/AlexeyShirshov/pginline/issues/19"
+        "https://github.com/AlexeyShirshov/pginline/issues/18"
       ],
       "markers": [],
       "sources": []

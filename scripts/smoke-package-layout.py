@@ -25,6 +25,10 @@ def main():
         "THIRD-PARTY-NOTICES.txt": b"notices",
         "build-info.txt": b"provenance",
     }
+    fixtures = {f"{rid}/{path}": rid.encode() + b":" + content
+                for rid in ("linux-x64", "linux-arm64") for path, content in fixtures.items()}
+    fixtures["THIRD-PARTY-NOTICES.txt"] = b"combined notices"
+    fixtures["build-info.txt"] = b"combined provenance"
     with tempfile.TemporaryDirectory(prefix="pginline-pack-layout-") as directory:
         temp = Path(directory)
         stage = temp / "stage"
@@ -45,12 +49,20 @@ def main():
             raise SystemExit("Expected exactly one disposable layout-test package.")
         expected = {}
         for relative, content in fixtures.items():
-            if relative.startswith("runtime/"):
-                target = "pginline-runtime/" + relative.removeprefix("runtime/")
-            elif relative.startswith("native/"):
-                target = "runtimes/linux-x64/" + relative
-            else:
+            if "/" not in relative:
                 target = relative
+            else:
+                rid, path = relative.split("/", 1)
+                if path.startswith("runtime/"):
+                    target = f"pginline-runtime/{rid}/" + path.removeprefix("runtime/")
+                elif path.startswith("native/"):
+                    target = f"runtimes/{rid}/" + path
+                elif path.startswith("notices/"):
+                    target = f"notices/{rid}/" + path.removeprefix("notices/")
+                elif path == "build-info.txt":
+                    target = f"notices/{rid}/build-info.txt"
+                else:
+                    continue
             expected[target] = content
         with zipfile.ZipFile(packages[0]) as package:
             names = package.namelist()
@@ -66,7 +78,7 @@ def main():
                                 if name.startswith(("pginline-runtime/", "notices/", "runtimes/"))}
             if actual != expected_payload:
                 raise SystemExit(f"Unexpected package layout: {sorted(actual ^ expected_payload)}")
-        print("PASS: recursive NuGet package layout")
+        print("PASS: recursive multi-RID NuGet package layout")
 
 
 if __name__ == "__main__":

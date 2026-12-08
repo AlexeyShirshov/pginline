@@ -1,0 +1,206 @@
+name: Build and verify native candidate
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      artifact_prefix:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      multi: ${{ steps.matrix.outputs.multi }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Resolve native build matrix from the exact commit
+        id: matrix
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          if [[ -f scripts/pack-linux.sh ]]; then
+            echo 'multi=true' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"rid":"linux-x64","runner":"ubuntu-24.04"},{"rid":"linux-arm64","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+          else
+            # Keep backfills of historical source-only and x64 releases intact.
+            echo 'multi=false' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"rid":"linux-x64","runner":"ubuntu-24.04"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    name: Native source smoke (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PGINLINE_EXPECT_RID: ${{ matrix.rid }}
+      VERIFIED_COMMIT: ${{ inputs.commit }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+      MULTI: ${{ needs.plan.outputs.multi }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace binutils
+      - name: Verify the native build and all smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          python3 scripts/verify-parity.py
+          if [[ -f scripts/tests/test_release_milestone.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_release_milestone.py'
+          fi
+          build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          packages="$RUNNER_TEMP/pginline-candidate"
+          {
+            if [[ "$MULTI" == true ]]; then
+              source scripts/linux-rid.sh
+              bash scripts/build-native-linux.sh "$build"
+              bash scripts/smoke-linux.sh "$build"
+            elif [[ -f scripts/pack-linux-x64.sh ]]; then
+              bash scripts/build-native-linux-x64.sh "$build"
+              bash scripts/smoke-linux-x64.sh "$build"
+              bash scripts/pack-linux-x64.sh "$build" "$PACKAGE_VERSION" "$packages"
+              bash scripts/smoke-nuget-linux-x64.sh "$packages" "$PACKAGE_VERSION"
+            else
+              bash scripts/smoke-linux-x64.sh
+            fi
+          } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
+          python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
+          if [[ "$MULTI" == true ]]; then
+            tar -C "$build/package" -czf "$RUNNER_TEMP/stage.tar.gz" .
+          fi
+      - name: Upload tested RID staging payload
+        if: needs.plan.outputs.multi == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-stage-${{ matrix.rid }}
+          path: ${{ runner.temp }}/stage.tar.gz
+          if-no-files-found: error
+      - name: Upload native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}
+          path: |
+            ${{ runner.temp }}/pginline-smoke.log
+            artifacts/native-source.*/build-info.txt
+            artifacts/native-source.*/upstream-build.log
+            artifacts/native-source.*/notices/*
+            artifacts/pginline-smoke.*/*.trace
+            artifacts/pginline-smoke.*/*.log
+            ${{ runner.temp }}/pginline-candidate/*.nupkg
+          if-no-files-found: warn
+
+  package:
+    needs: [plan, build]
+    if: needs.plan.outputs.multi == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Download independently tested native payloads
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: ${{ inputs.artifact_prefix }}-stage-*
+          path: ${{ runner.temp }}/stages
+      - name: Assemble and verify one multi-RID package
+        env:
+          PREFIX: ${{ inputs.artifact_prefix }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+          VERIFIED_COMMIT: ${{ inputs.commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          python3 scripts/smoke-package-layout.py
+          for rid in linux-x64 linux-arm64; do
+            mkdir -p "$RUNNER_TEMP/combined/$rid"
+            tar -xzf "$RUNNER_TEMP/stages/$PREFIX-stage-$rid/stage.tar.gz" -C "$RUNNER_TEMP/combined/$rid"
+          done
+          bash scripts/pack-linux.sh "$RUNNER_TEMP/combined" "$PACKAGE_VERSION" artifacts/nupkgs
+      - name: Upload exact candidate package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs/*.nupkg
+          if-no-files-found: error
+
+  consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.multi == 'true'
+    name: Installed package (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PGINLINE_EXPECT_RID: ${{ matrix.rid }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Download the same immutable package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y strace zlib1g
+      - name: Run isolated installed-package consumers
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-nuget-linux.sh artifacts/nupkgs "$PACKAGE_VERSION" 2>&1 | tee "$RUNNER_TEMP/consumer.log"
+      - name: Upload consumer evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}
+          path: |
+            ${{ runner.temp }}/consumer.log
+            ${{ runner.temp }}/pginline-consumer.*/**/*.log
+            ${{ runner.temp }}/pginline-consumer.*/**/*.trace
+          if-no-files-found: warn

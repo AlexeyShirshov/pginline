@@ -19,7 +19,13 @@ Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
     "Unexpected PostgreSQL symbol in the host before opening the engine.");
 
 using var db = Engine.Open(path);
-Require(PgInlineRuntime.AbiVersion == 7, "Unexpected ABI.");
+Require(PgInlineRuntime.AbiVersion == 8, "Unexpected ABI.");
+var expectedRid = Environment.GetEnvironmentVariable("PGINLINE_EXPECT_RID");
+Require(expectedRid is "linux-x64" or "linux-arm64", "Missing expected native RID.");
+Require(PgInlineRuntime.RuntimeIdentifier == expectedRid, "Loaded runtime RID differs from the native runner.");
+Require(RuntimeInformation.ProcessArchitecture == (expectedRid == "linux-x64" ? Architecture.X64 : Architecture.Arm64),
+    "Consumer process architecture mismatch.");
+Console.WriteLine("PASS: native-consumer-rid");
 Require(db.Query("SELECT pg_backend_pid()").Rows[0][0] == Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
     "PostgreSQL did not execute in the consumer process.");
 Require(db.Query("SELECT current_setting('server_version_num')").Rows[0][0] == "170005", "Wrong PostgreSQL version.");

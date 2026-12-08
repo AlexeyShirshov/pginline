@@ -18,6 +18,8 @@ jobs:
   package:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -61,82 +63,14 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/v')"
         run: dotnet build PgInline.slnx -c Release
 
-      - name: Install native build dependencies
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace
-
-      - name: Build, test and pack the tagged native provider
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
-          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          set -euo pipefail
-          build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
-          {
-            bash scripts/build-native-linux-x64.sh "$build"
-            bash scripts/smoke-linux-x64.sh "$build"
-            bash scripts/pack-linux-x64.sh "$build" "$PACKAGE_VERSION" artifacts/nupkgs
-          } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
-          python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
-
-      - name: Upload package
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: pginline-nupkg
-          path: artifacts/nupkgs/*.nupkg
-          if-no-files-found: error
-
-      - name: Upload native package build evidence
-        if: always() && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: pginline-package-build-evidence
-          path: |
-            ${{ runner.temp }}/pginline-smoke.log
-            artifacts/native-source.*/build-info.txt
-            artifacts/native-source.*/upstream-build.log
-            artifacts/pginline-smoke.*/*.log
-            artifacts/pginline-smoke.*/*.trace
-          if-no-files-found: warn
-
   release-readiness:
     if: github.repository == 'AlexeyShirshov/pginline' && startsWith(github.ref, 'refs/tags/v')
     needs: package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout release validation script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Download candidate package
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: pginline-nupkg
-          path: artifacts/nupkgs
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Install runtime and tracing dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y strace zlib1g
-
-      - name: Check release readiness with an isolated package consumer
-        run: |
-          set -euo pipefail
-          bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs "${GITHUB_REF_NAME#v}"
+    uses: ./.github/workflows/native-candidate.yml
+    with:
+      commit: ${{ github.sha }}
+      version: ${{ needs.package.outputs.version }}
+      artifact_prefix: pginline
 
   publish:
     # Do not enter the protected environment or create a deployment until
