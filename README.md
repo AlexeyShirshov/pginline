@@ -113,6 +113,10 @@ var nearest = db.Query(
 
 The package ships the pinned pgvector 0.8.2 extension, including HNSW and IVFFlat. Native COPY FROM/TO supports binary, text and CSV streams; the typed binary importer validates target OIDs and encodes rows lazily. See [COPY and pgvector](docs/copy-and-pgvector.md) for cancellation, stream ownership, version limits and codec examples.
 
+## Native AOT validation (0.1.8 development)
+
+The release candidate runs the same managed regression suite against the actual multi-RID NuGet package published as a Native AOT executable for Linux x64 and ARM64. JIT remains the default. Native AOT support is conditional on the corresponding CI execution gate; no Windows/macOS or Nextorm parity claim is made by this increment. See [runtime and regression validation](docs/runtime-validation.md).
+
 ## Current limitations
 
 One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level row-reader streaming, binary query result sets and arbitrary extensions are future work. COPY supports STDIN/STDOUT streams (not server files or PROGRAM); only PL/pgSQL and pgvector are reviewed bundled extensions. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.

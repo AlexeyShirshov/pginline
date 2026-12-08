@@ -23,6 +23,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       multi: ${{ steps.matrix.outputs.multi }}
+      aot: ${{ steps.matrix.outputs.aot }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,6 +36,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          if [[ -f scripts/smoke-aot-linux.sh ]]; then
+            echo 'aot=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'aot=false' >> "$GITHUB_OUTPUT"
+          fi
           if [[ -f scripts/pack-linux.sh ]]; then
             echo 'multi=true' >> "$GITHUB_OUTPUT"
             echo 'matrix={"include":[{"rid":"linux-x64","runner":"ubuntu-24.04"},{"rid":"linux-arm64","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
@@ -203,4 +209,52 @@ jobs:
             ${{ runner.temp }}/consumer.log
             ${{ runner.temp }}/pginline-consumer.*/**/*.log
             ${{ runner.temp }}/pginline-consumer.*/**/*.trace
+          if-no-files-found: warn
+
+  aot-consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.aot == 'true'
+    name: Native AOT installed package (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      PGINLINE_EXPECT_RID: ${{ matrix.rid }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Download the same immutable package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Install Native AOT compiler and runtime prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev strace binutils
+      - name: Publish and run full Native AOT installed-package smoke
+        env:
+          PGINLINE_REFERENCE_PARITY: ${{ matrix.rid == 'linux-x64' && '1' || '0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-aot-linux.sh artifacts/nupkgs "$PACKAGE_VERSION" 2>&1 | tee "$RUNNER_TEMP/aot-consumer.log"
+      - name: Upload AOT execution evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact_prefix }}-aot-evidence-${{ matrix.rid }}
+          path: |
+            ${{ runner.temp }}/aot-consumer.log
+            ${{ runner.temp }}/pginline-aot.*/**/*.log
+            ${{ runner.temp }}/pginline-aot.*/**/*.trace
+            ${{ runner.temp }}/pginline-aot.*/reference.jsonl
           if-no-files-found: warn

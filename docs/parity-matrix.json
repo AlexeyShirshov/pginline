@@ -9,7 +9,7 @@
     "sourceRevision": "06c837c6a30335169df786c610ed224bc51d81c0"
   },
   "statusDefinitions": {
-    "baseline": "A baseline check is implemented and must pass in the Linux x64 JIT run; not a claim about other environments.",
+    "baseline": "A baseline check is implemented and must pass on both Linux x64 and ARM64 JIT runs; additional execution modes have independent gates. This is not a claim about unsupported platforms.",
     "planned": "Capability is a parity target; not implemented or validated by this milestone.",
     "version-gated": "Requires later PostgreSQL engine features; actual capability gate and integration test must be verified before advertising.",
     "native-constraint": "Requires an explicit native equivalent or an agreed scope decision; no ADO.NET/network compatibility layer."
@@ -547,7 +547,7 @@
     },
     {
       "id": "aot",
-      "capability": "Native AOT and trim-safe managed execution",
+      "capability": "Native AOT installed-package full managed regression on Linux x64 and ARM64 (independent CI gate); other supported platforms pending",
       "owner": "driver",
       "status": "planned",
       "issues": [
@@ -569,7 +569,7 @@
     },
     {
       "id": "parity",
-      "capability": "Cross-provider version-matched integration and performance regression matrix",
+      "capability": "Stock PostgreSQL 17.5 deterministic SQL differential test and performance baselines; Nextorm integration/parity remains pending",
       "owner": "nextorm+driver",
       "status": "planned",
       "issues": [
@@ -577,6 +577,32 @@
         "https://github.com/AlexeyShirshov/nextorm/issues/462"
       ],
       "markers": [],
+      "sources": []
+    },
+    {
+      "id": "pg17-executable-gates",
+      "capability": "Representative PostgreSQL 18/19 syntax/function rejections on 17.5 and session recovery",
+      "owner": "engine+driver",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/22"
+      ],
+      "markers": [
+        "pg17-version-gates"
+      ],
+      "sources": []
+    },
+    {
+      "id": "performance-baseline",
+      "capability": "Warm measured public API elapsed time and managed allocation samples for simple/bound/prepared/streamed/ buffered rows; no performance threshold",
+      "owner": "driver",
+      "status": "baseline",
+      "issues": [
+        "https://github.com/AlexeyShirshov/pginline/issues/22"
+      ],
+      "markers": [
+        "performance-baseline"
+      ],
       "sources": []
     }
   ],

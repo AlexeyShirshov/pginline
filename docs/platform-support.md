@@ -9,3 +9,7 @@ The release gate independently executes the same installed package on both runne
 ## Remaining ports
 
 Windows and macOS do not offer the Linux private descriptor table and working-directory isolation contract used by the current engine. Porting the CMake link flags or enabling the managed OS check alone would be insufficient. Each port needs a reviewed replacement for filesystem path resolution, descriptor ownership, CRT/libc state, signals/timers and extension loading, followed by actual same-process SQL, persistence, bootstrap, COPY, pgvector and host-state regression tests. No separate server or WASM fallback is accepted. Track Windows in #17 and macOS in #18; neither is implemented by this Linux increment.
+
+## 0.1.8 increment and port acceptance
+
+The Linux Native AOT gate is being added independently of the remaining ports. Windows and macOS must pass the same native engine and installed-package tests on real runners before their RID payloads can be added. See [runtime validation](runtime-validation.md#remaining-platform-ports). Do not use a successful ABI-only probe, a Linux compatibility layer, or an emulated package as evidence of platform completion.

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace PgInline.Smoke;
 
@@ -6,12 +7,25 @@ internal static class Program
 {
     private static void Main(string[] args)
     {
+        bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
+        if (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1" && !aot)
+            throw new InvalidOperationException("The Native AOT test was executed with a dynamic-code runtime.");
+        Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
+        if (aot) Console.WriteLine("PASS: native-aot-execution");
         var version = PgInlineRuntime.AbiVersion;
         Require(version == 8, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)
             return;
+
+        // Differential SQL mode is a separate disposable host, not a second
+        // engine lifetime inside an ordinary regression process.
+        if (args.Length == 3 && args[0] == "--reference-parity")
+        {
+            RegressionSmoke.ReferenceParity(args[1], args[2]);
+            return;
+        }
 
         // Preserve the original single-directory smoke invocation.
         var mode = args.Length == 1 ? "--write" : args[0];
@@ -140,6 +154,9 @@ internal static class Program
         BatchAndTypeSmoke.RunAsync(db).GetAwaiter().GetResult();
         CopyVectorSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
         LifecycleSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
+        RegressionSmoke.VersionGates(db);
+        // Benchmark only once per execution mode/architecture, after warming.
+        if (mode == "--write") RegressionSmoke.Measure(db, aot ? "native-aot" : "jit");
 
         // A different managed task must continue relative I/O while the native
         // worker performs queries. The same opening thread also checks cwd.
