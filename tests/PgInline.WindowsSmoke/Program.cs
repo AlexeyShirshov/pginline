@@ -83,7 +83,8 @@ internal static partial class Program
             ParameterSmoke.Run(db);
             await BatchAndTypeSmoke.RunAsync(db);
             await LifecycleSmoke.RunAsync(db, writing);
-            await CopyVectorSmoke.CopyAsync(db);
+            await CopyVectorSmoke.RunAsync(db, writing);
+            Console.WriteLine("PASS: windows-dll-static-pgvector");
             Expect<InvalidOperationException>(() => PgInline.Open(data + "-second"));
             Require(!Directory.Exists(data + "-second"), "Second engine attempt changed filesystem.");
             Console.WriteLine("PASS: windows-dll-managed-regressions");

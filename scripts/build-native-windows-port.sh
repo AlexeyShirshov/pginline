@@ -92,6 +92,13 @@ for member in signal.o timer.o kill_srv.o win32dlopen_srv.o; do
     }
     ar d "$output/libpglite-private-input.a" "$member"
 done
+# Build the reviewed vector extension against these same configured headers,
+# not an installed/system PostgreSQL. The static registry is routed with PG.
+checkout_pinned "$PGVECTOR_REPOSITORY" "$PGVECTOR_REVISION" "$output/pgvector"
+bash "$root/scripts/build-pgvector-windows.sh" "$output" > "$output/vector-build.log" 2>&1 || {
+    cat "$output/vector-build.log" >&2; exit 1;
+}
+cat "$output/vector-build.log"
 gcc -O2 -DBUILDING_DLL -D__PGLITE__ -Dsetitimer=pgl_native_setitimer \
     -DWIN32_STACK_RLIMIT=4194304 \
     -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \

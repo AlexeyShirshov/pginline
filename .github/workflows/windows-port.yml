@@ -13,6 +13,8 @@ on:
       - 'scripts/build-native-windows-port.sh'
       - 'scripts/smoke-windows-port.sh'
       - 'scripts/route-windows-archive.py'
+      - 'scripts/build-pgvector-windows.sh'
+      - 'scripts/generate-vector-registry.py'
       - '.github/workflows/windows-port.yml'
   push:
     branches: [main]
@@ -27,6 +29,8 @@ on:
       - 'scripts/build-native-windows-port.sh'
       - 'scripts/smoke-windows-port.sh'
       - 'scripts/route-windows-archive.py'
+      - 'scripts/build-pgvector-windows.sh'
+      - 'scripts/generate-vector-registry.py'
       - '.github/workflows/windows-port.yml'
   workflow_dispatch:
 

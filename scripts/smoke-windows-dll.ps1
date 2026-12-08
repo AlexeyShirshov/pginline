@@ -35,7 +35,8 @@ function Run-Host([string]$Mode,[string]$Kind,[string]$Data,[string]$Label) {
         if ($lines -notcontains 'PASS: windows-dll-startup-error-contained') { throw 'Missing startup failure evidence' }
     } else {
         foreach ($marker in @('windows-dll-managed-regressions','windows-dll-managed-host-isolation',
-            'windows-dll-shutdown','extended-bind','active-cancel-timeout','ordered-batch','binary-copy-scalar')) {
+            'windows-dll-shutdown','extended-bind','active-cancel-timeout','ordered-batch','binary-copy-scalar',
+            'windows-dll-static-pgvector','vector-codecs-distance','vector-hnsw-ivfflat-persistence','extension-discovery')) {
             if ($lines -notcontains "PASS: $marker") { throw "Missing $marker evidence" }
         }
         $expected = if ($Mode -eq 'read') { 'windows-dll-persisted-reopen' } else { 'windows-dll-in-process-bootstrap' }
