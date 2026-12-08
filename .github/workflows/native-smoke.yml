@@ -11,9 +11,11 @@ permissions:
   contents: read
 
 jobs:
-  linux-x64:
+  scope:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -37,7 +39,7 @@ jobs:
           run=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/build-pgvector-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
+              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/linux-rid.sh|scripts/build-native-*|scripts/build-pgvector-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml|.github/workflows/native-candidate.yml|.github/workflows/release-milestone.yml|.github/workflows/publish-nuget.yml)
                 run=true
                 break
                 ;;
@@ -47,47 +49,34 @@ jobs:
           if [[ "$run" == false ]]; then
             echo "No native, managed, test, or native-smoke input changed; skipping compilation and smoke."
           fi
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        if: steps.scope.outputs.run == 'true'
-        with:
-          dotnet-version: '10.0.x'
-      - name: Check NuGet recursive package layout
-        if: steps.scope.outputs.run == 'true'
-        run: python3 scripts/smoke-package-layout.py
-      - name: Install native build dependencies
-        if: steps.scope.outputs.run == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace
-      - name: Validate parity inventory
-        if: steps.scope.outputs.run == 'true'
-        run: python3 scripts/verify-parity.py
-      - name: Build PostgreSQL from pinned sources and test (JIT + NuGet consumer)
-        if: steps.scope.outputs.run == 'true'
+
+  candidate:
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    uses: ./.github/workflows/native-candidate.yml
+    with:
+      commit: ${{ github.sha }}
+      version: 0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
+      artifact_prefix: ci
+
+  # Preserve the existing required status check; now both RID tests must pass.
+  linux-x64:
+    needs: [scope, candidate]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      SMOKE_REQUIRED: ${{ needs.scope.outputs.run }}
+      CANDIDATE_RESULT: ${{ needs.candidate.result }}
+    steps:
+      - name: Gate native smoke
         shell: bash
         run: |
           set -euo pipefail
-          build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
-          version="0.0.0-ci.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
-          packages="$RUNNER_TEMP/pginline-candidate"
-          {
-            bash scripts/build-native-linux-x64.sh "$build"
-            bash scripts/smoke-linux-x64.sh "$build"
-            bash scripts/pack-linux-x64.sh "$build" "$version" "$packages"
-            bash scripts/smoke-nuget-linux-x64.sh "$packages" "$version"
-          } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
-          python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
-      - name: Upload source build and smoke diagnostics
-        if: always() && steps.scope.outputs.run == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: pginline-linux-x64-evidence
-          path: |
-            ${{ runner.temp }}/pginline-smoke.log
-            artifacts/native-source.*/build-info.txt
-            artifacts/native-source.*/upstream-build.log
-            artifacts/native-source.*/notices/*
-            artifacts/pginline-smoke.*/*.trace
-            artifacts/pginline-smoke.*/*.log
-            ${{ runner.temp }}/pginline-candidate/*.nupkg
-          if-no-files-found: warn
+          [[ "$SCOPE_RESULT" == success ]]
+          if [[ "$SMOKE_REQUIRED" == true ]]; then
+            [[ "$CANDIDATE_RESULT" == success ]]
+          else
+            [[ "$SMOKE_REQUIRED" == false && "$CANDIDATE_RESULT" == skipped ]]
+          fi

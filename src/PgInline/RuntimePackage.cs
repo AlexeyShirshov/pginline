@@ -15,6 +15,7 @@ internal static partial class RuntimePackage
     internal const string MinimumGlibc = "2.39";
     private const string NativeFile = "libpginline.so";
     private static readonly Lazy<string> s_currentRid = new(DetectRid);
+    private static readonly Lazy<string> s_nativePath = new(SelectNativeLibrary);
 
     internal static string CurrentRid => s_currentRid.Value;
 
@@ -47,7 +48,9 @@ internal static partial class RuntimePackage
     // NuGet puts native assets under runtimes/RID/native in portable builds
     // and at the output root in RID-specific builds/publishes. Never resolve
     // a different architecture or a system-installed library by name.
-    internal static string ResolveNativeLibrary()
+    internal static string ResolveNativeLibrary() => s_nativePath.Value;
+
+    private static string SelectNativeLibrary()
     {
         _ = CurrentRid;
         string? developmentPath = Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH");
@@ -116,15 +119,13 @@ internal static partial class RuntimePackage
         using var doc = JsonDocument.Parse(stream);
         var root = doc.RootElement;
         VerifyIdentity(root);
-        // Development paths may intentionally override library resolution,
-        // but a provided manifest must still match that exact library.
-        var nativeOverride = Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH");
-        if (!string.IsNullOrEmpty(nativeOverride))
+        // Compare with the library selected once by the process, including
+        // explicit development runtime paths. Do not select again from the environment.
+        using (var native = File.OpenRead(ResolveNativeLibrary()))
         {
-            using var native = File.OpenRead(nativeOverride);
             if (!string.Equals(Convert.ToHexString(SHA256.HashData(native)),
                 root.GetProperty("native_sha256").GetString(), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Development native library and runtime manifest do not match.");
+                throw new InvalidDataException("Native library and runtime manifest do not match.");
         }
 
         var files = root.GetProperty("files");

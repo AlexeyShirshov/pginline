@@ -54,62 +54,11 @@ jobs:
 
   build-test:
     needs: resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout exact release commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.resolve.outputs.commit }}
-          persist-credentials: false
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace
-
-      - name: Verify release build and native tests
-        shell: bash
-        env:
-          VERIFIED_COMMIT: ${{ needs.resolve.outputs.commit }}
-          VERIFIED_VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
-          python3 scripts/verify-parity.py
-          if [[ -f scripts/tests/test_release_milestone.py ]]; then
-            python3 -m unittest discover -s scripts/tests -p 'test_release_milestone.py'
-          fi
-          if [[ -f scripts/pack-linux-x64.sh ]]; then
-            build="$GITHUB_WORKSPACE/artifacts/native-source.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
-            packages="$RUNNER_TEMP/pginline-release-candidate"
-            {
-              bash scripts/build-native-linux-x64.sh "$build"
-              bash scripts/smoke-linux-x64.sh "$build"
-              bash scripts/pack-linux-x64.sh "$build" "$VERIFIED_VERSION" "$packages"
-              bash scripts/smoke-nuget-linux-x64.sh "$packages" "$VERIFIED_VERSION"
-            } 2>&1 | tee "$RUNNER_TEMP/pginline-release-smoke.log"
-          else
-            # Historical source-only milestones retain their original scope.
-            bash scripts/smoke-linux-x64.sh 2>&1 | tee "$RUNNER_TEMP/pginline-release-smoke.log"
-          fi
-          python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-release-smoke.log"
-
-      - name: Upload verification evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: pginline-release-verification
-          path: ${{ runner.temp }}/pginline-release-smoke.log
-          if-no-files-found: warn
+    uses: ./.github/workflows/native-candidate.yml
+    with:
+      commit: ${{ needs.resolve.outputs.commit }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact_prefix: release
 
   generate-notes:
     needs: [resolve, build-test]
