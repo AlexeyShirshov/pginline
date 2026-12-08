@@ -22,6 +22,8 @@ internal sealed class DispatchQueue
         return job.Task;
     }
 
+    internal bool IsDispatcherThread => Thread.CurrentThread == _thread;
+
     internal void Complete() => _jobs.CompleteAdding();
 
     private void Run()

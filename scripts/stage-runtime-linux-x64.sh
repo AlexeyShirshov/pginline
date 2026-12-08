@@ -18,8 +18,7 @@ test ! -e "$stage"
 mkdir -p "$stage/native" "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/notices"
 cp "$build/bridge/libpginline.so" "$stage/native/"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
-# Only the default PL/pgSQL module is shipped; arbitrary contrib extensions
-# and other loadable libraries are not part of this milestone.
+# Ship the reviewed PL/pgSQL and pgvector modules, not arbitrary contrib libraries.
 # The stock module expects backend symbols in the executable's global scope.
 # Relink its pinned PIC objects against our shared engine (DT_NEEDED by SONAME).
 # Keep the original installed module untouched for build-time initdb/postgres.
@@ -27,6 +26,11 @@ plpgsql_objects="$build/pglite-rs/native/out/build/src/pl/plpgsql/src"
 gcc -shared -Wl,-z,defs -o "$stage/runtime/lib/postgresql/plpgsql.so" \
     "$plpgsql_objects/"{pl_comp,pl_exec,pl_funcs,pl_gram,pl_handler,pl_scanner}.o \
     "$stage/native/libpginline.so"
+cp "$build/extension/vector.so" "$stage/runtime/lib/postgresql/"
+mkdir -p "$stage/runtime/share/postgresql/extension"
+cp "$build/pgvector/vector.control" "$stage/runtime/share/postgresql/extension/"
+cp "$build/pgvector/sql/vector.sql" "$stage/runtime/share/postgresql/extension/vector--$PGVECTOR_VERSION.sql"
+cp "$build/pgvector/sql/"*--*--*.sql "$stage/runtime/share/postgresql/extension/"
 
 # Test actual loader scope before packaging: the module must resolve the same
 # backend instance without making backend symbols visible to the host.
@@ -53,6 +57,11 @@ if get_address(engine) != get_address(module):
     raise SystemExit("PL/pgSQL resolved a different PostgreSQL engine instance.")
 require_private()
 print("PASS: plpgsql-local-loader")
+vector = ctypes.CDLL(str(stage / "runtime/lib/postgresql/vector.so"), mode=os.RTLD_NOW | os.RTLD_LOCAL)
+if get_address(engine) != get_address(vector):
+    raise SystemExit("pgvector resolved a different PostgreSQL engine instance.")
+require_private()
+print("PASS: pgvector-local-loader")
 PY
 cp "$build/notices/"* "$stage/notices/"
 cp "$build/build-info.txt" "$stage/build-info.txt"
@@ -83,6 +92,8 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
     printf '\n%s\n' 'Additional original component license notices and source headers are retained under notices/postgresql/ (getopt, cryptographic primitives, CRC and timezone data).'
     printf '\n%s\n' '=== pglite-rs native embedding glue ==='
     cat "$stage/notices/pglite-rs-LICENSE"
+    printf '\n%s\n' '=== pgvector ==='
+    cat "$stage/notices/pgvector-LICENSE"
     printf '\n%s\n' '=== PgInline ==='
     cat "$stage/notices/PgInline-LICENSE"
     printf '\n%s\n' 'Pinned source, patches and build provenance: notices/ and build-info.txt.'
@@ -95,6 +106,7 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
     ldd "$stage/native/libpginline.so"
     # For dependency inventory only: at runtime the matching SONAME is already loaded.
     LD_LIBRARY_PATH="$stage/native" ldd "$stage/runtime/lib/postgresql/plpgsql.so"
+    LD_LIBRARY_PATH="$stage/native" ldd "$stage/runtime/lib/postgresql/vector.so"
 } >> "$stage/build-info.txt"
 if grep -q 'not found' "$stage/build-info.txt"; then
     echo "Missing native dynamic dependency." >&2; exit 1

@@ -6,7 +6,7 @@ namespace PgInline;
 /// <summary>Locate the relocatable runtime copied by the NuGet build target.</summary>
 internal static class RuntimePackage
 {
-    internal const uint Abi = 6;
+    internal const uint Abi = 7;
     internal const string PostgreSqlVersion = "17.5";
     internal const string MajorVersion = "17";
     internal const string SeedName = "pginline-template.zip";
@@ -46,7 +46,9 @@ internal static class RuntimePackage
             throw new InvalidDataException("PgInline runtime manifest is incompatible with this managed provider.");
 
         var files = root.GetProperty("files");
-        foreach (var required in new[] { SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.so" })
+        foreach (var required in new[] { SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.so",
+            "lib/postgresql/vector.so", "share/postgresql/extension/vector.control",
+            "share/postgresql/extension/vector--0.8.2.sql" })
             if (!files.TryGetProperty(required, out _))
                 throw new InvalidDataException($"PgInline runtime manifest lacks {required}.");
 

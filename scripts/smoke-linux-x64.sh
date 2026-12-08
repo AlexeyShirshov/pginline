@@ -23,7 +23,7 @@ elif [[ $# == 1 ]]; then
     # Explicitly reuse a local source build for development. CI always builds fresh.
     build="$(realpath "$1")"
     test -f "$build/build-info.txt"
-    while IFS= read -r pin; do grep -Fx "$pin" "$build/build-info.txt" >/dev/null; done < <(grep -E '^(PGLITE_RS_REVISION|POSTGRES_REVISION|POSTGRES_VERSION)=' "$root/native/upstream.lock")
+    while IFS= read -r pin; do grep -Fx "$pin" "$build/build-info.txt" >/dev/null; done < <(grep -E '^(PGLITE_RS_REVISION|POSTGRES_REVISION|POSTGRES_VERSION|PGVECTOR_REVISION|PGVECTOR_VERSION)=' "$root/native/upstream.lock")
     echo "PASS: source-build"
 else
     echo "Usage: $0 [existing-source-build-directory]" >&2; exit 2

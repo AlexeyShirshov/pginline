@@ -90,6 +90,64 @@ static void *cancel_after_delay(void *context)
     return NULL;
 }
 
+struct copy_probe {
+    pthread_t caller;
+    const char *input;
+    size_t input_offset;
+    uint8_t output[4096];
+    size_t output_size;
+};
+static int32_t copy_input(void *context, uint8_t *buffer, size_t capacity)
+{
+    struct copy_probe *probe = context;
+    check(pthread_equal(probe->caller, pthread_self()), "COPY input callback ran on native worker");
+    size_t remaining = strlen(probe->input) - probe->input_offset;
+    if (remaining > capacity) remaining = capacity;
+    memcpy(buffer, probe->input + probe->input_offset, remaining);
+    probe->input_offset += remaining;
+    return (int32_t)remaining;
+}
+static int32_t copy_output(void *context, const uint8_t *bytes, size_t length)
+{
+    struct copy_probe *probe = context;
+    check(pthread_equal(probe->caller, pthread_self()), "COPY output callback ran on native worker");
+    check(length <= sizeof(probe->output) - probe->output_size, "Test COPY response too large");
+    memcpy(probe->output + probe->output_size, bytes, length);
+    probe->output_size += length;
+    return 0;
+}
+static void run_copy_probe(void)
+{
+    pginline_buffer result = query("CREATE TEMP TABLE c_copy_probe(id int)");
+    pginline_free(result.data);
+    struct copy_probe probe = {.caller = pthread_self(), .input = "1\n2\n"};
+    const char *commands[] = {"COPY c_copy_probe FROM STDIN", "COPY (SELECT id FROM c_copy_probe ORDER BY id) TO STDOUT"};
+    for (int i = 0; i < 2; i++) {
+        const char *sql = commands[i];
+        size_t n = strlen(sql) + 1;
+        uint8_t packet[256];
+        uint32_t len = (uint32_t)(n + 4);
+        check(n + 5 <= sizeof(packet), "Test COPY request too long");
+        packet[0] = 'Q'; packet[1] = len >> 24; packet[2] = len >> 16;
+        packet[3] = len >> 8; packet[4] = len;
+        memcpy(packet + 5, sql, n);
+        pginline_buffer out;
+        uint8_t ready = 0;
+        probe.output_size = 0;
+        int32_t rc = pginline_copy(packet, n + 5, 0, i + 1, NULL, -1,
+            i == 0 ? copy_input : NULL, copy_output, &probe, &ready, &out);
+        ok(rc, out);
+        check(!out.data && ready == 'I' && memmem(probe.output, probe.output_size, "COPY 2", 7),
+              "Native COPY completion failed");
+        if (i == 0) check(probe.input_offset == 4, "Native COPY did not consume input");
+        else {
+            const uint8_t rows[] = {'d',0,0,0,6,'1','\n','d',0,0,0,6,'2','\n'};
+            check(memmem(probe.output, probe.output_size, rows, sizeof(rows)) != NULL, "Native COPY output mismatch");
+        }
+    }
+    puts("PASS: native-copy-transport");
+}
+
 static void host_handler(int signo) { (void)signo; }
 static void check_host(void)
 {
@@ -336,6 +394,7 @@ int main(int argc, char **argv)
     pginline_free(out.data);
     check_host();
     puts("PASS: native-request-cancellation");
+    run_copy_probe();
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();

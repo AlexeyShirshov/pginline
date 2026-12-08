@@ -25,6 +25,8 @@ public enum PgType : uint
     TimestampTz = 1184,
     Interval = 1186,
     TimeTz = 1266,
+    Bit = 1560,
+    Varbit = 1562,
     Numeric = 1700,
     Record = 2249,
     Uuid = 2950,

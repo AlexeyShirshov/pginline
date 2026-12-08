@@ -20,7 +20,7 @@ internal static partial class PgScalarCodec
             PgType.Float32 => float.Parse(value, NumberStyles.Float, s_invariant),
             PgType.Float64 => double.Parse(value, NumberStyles.Float, s_invariant),
             PgType.Numeric => DecodeNumeric(value),
-            PgType.Text or PgType.Char or PgType.Varchar => value,
+            PgType.Text or PgType.Char or PgType.Varchar or PgType.Bit or PgType.Varbit => value,
             PgType.Json or PgType.Jsonb => PgCodecs.ParseJson(value),
             PgType.Bytea => DecodeBytea(value),
             PgType.Uuid => Guid.ParseExact(value, "D"),

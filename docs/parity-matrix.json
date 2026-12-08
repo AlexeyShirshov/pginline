@@ -362,14 +362,20 @@
     },
     {
       "id": "copy",
-      "capability": "Binary COPY import, text/CSV COPY FROM/TO, progress, options and cleanup",
+      "capability": "Native COPY FROM/TO STDIN/STDOUT, OID-checked binary scalar/vector bulk import, bounded raw binary/text/CSV streaming, progress and transaction/cancellation cleanup; PG17 options",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/32",
         "https://github.com/AlexeyShirshov/pginline/issues/15"
       ],
-      "markers": [],
+      "markers": [
+        "binary-copy-scalar",
+        "copy-large-stream",
+        "copy-text-csv",
+        "copy-error-cancel",
+        "native-copy-transport"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.postgres/PostgresCopyExtensions.cs"
@@ -377,14 +383,19 @@
     },
     {
       "id": "vector",
-      "capability": "pgvector/halfvec/sparsevec/bit codecs, vector arrays, HNSW/IVFFlat, distance/search",
+      "capability": "Pinned pgvector 0.8.2, dynamic OIDs, binary vector/halfvec/sparsevec/bit binding, arrays, distance operators, HNSW and IVFFlat indexed search and persistence",
       "owner": "native+driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/33",
         "https://github.com/AlexeyShirshov/pginline/issues/16"
       ],
-      "markers": [],
+      "markers": [
+        "pgvector-native-build",
+        "pgvector-local-loader",
+        "vector-codecs-distance",
+        "vector-hnsw-ivfflat-persistence"
+      ],
       "sources": [
         "src/nextorm.postgres/Vector/PostgresVectorTypes.cs",
         "src/nextorm.postgres/Vector/PostgresVectorArrays.cs"
@@ -392,13 +403,16 @@
     },
     {
       "id": "extensions",
-      "capability": "pgcrypto and other supported extensions, loading policy and capability discovery",
+      "capability": "Reviewed PL/pgSQL and pgvector matching native artifacts, catalog availability and installed-version discovery; pgcrypto and other extensions not supported",
       "owner": "native+driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/16"
       ],
-      "markers": [],
+      "markers": [
+        "extension-discovery",
+        "pgvector-local-loader"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDialect.cs"
       ]

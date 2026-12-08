@@ -78,7 +78,10 @@ def main():
             required = {
                 native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
                 prefix + "share/postgresql/postgres.bki",
-                prefix + "lib/postgresql/plpgsql.so", "buildTransitive/PgInline.targets",
+                prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so",
+                prefix + "share/postgresql/extension/vector.control",
+                prefix + "share/postgresql/extension/vector--0.8.2.sql",
+                "notices/pgvector-LICENSE", "buildTransitive/PgInline.targets",
                 "THIRD-PARTY-NOTICES.txt", "build-info.txt",
                 "notices/upstream.lock", "notices/postgresql-COPYRIGHT",
                 "notices/pglite-rs-LICENSE", "notices/PgInline-LICENSE",
@@ -88,7 +91,7 @@ def main():
                     + ", ".join(sorted(required - names)))
             manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
             require(manifest["schema"] == 1 and manifest["rid"] == "linux-x64"
-                    and manifest["abi"] == 6 and manifest["postgresql"] == "17.5",
+                    and manifest["abi"] == 7 and manifest["postgresql"] == "17.5",
                     "Publication blocked: incompatible runtime manifest.")
             require(digest(package, native) == manifest["native_sha256"],
                     "Publication blocked: native engine checksum mismatch.")

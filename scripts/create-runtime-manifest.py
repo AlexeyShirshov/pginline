@@ -55,7 +55,7 @@ def main():
     manifest = {
         "schema": 1,
         "rid": "linux-x64",
-        "abi": 6,
+        "abi": 7,
         "postgresql": pg_version,
         "native_sha256": sha(stage / "native/libpginline.so"),
         "files": {p.relative_to(runtime).as_posix(): sha(p) for p in regular_files(runtime)},

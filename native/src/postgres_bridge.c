@@ -36,6 +36,10 @@ extern void PostgresMainLongJmp(void);
 extern volatile bool ignore_till_sync;
 extern volatile bool send_ready_for_query;
 extern bool pginline_batch_guard;
+extern int pginline_copy_mode;
+extern bool pginline_copy_entered, pginline_copy_input_started;
+extern const uint32_t *pginline_copy_types;
+extern int pginline_copy_type_count;
 extern void PostgresSendReadyForQueryIfNecessary(void);
 extern void pgl_run_atexit_funcs(void);
 extern void pgl_native_reset(void);
@@ -66,11 +70,46 @@ static pthread_cond_t stream_changed = PTHREAD_COND_INITIALIZER;
 static size_t ring_read, ring_count;
 static bool ring_done, ring_failed;
 
+/* Demand-driven input: one complete frontend frame at a time. The
+ * interop caller reads the source only when COPY FROM requests bytes. */
+#define COPY_CHUNK_SIZE (64u * 1024u)
+static uint8_t copy_frame[COPY_CHUNK_SIZE + 5];
+static size_t copy_frame_size, copy_frame_offset;
+static bool copy_need_input, copy_terminal;
+static pginline_read_callback copy_reader;
+
+static ssize_t receive_copy(void *buffer, size_t count)
+{
+    pthread_mutex_lock(&stream_lock);
+    if (copy_frame_offset == copy_frame_size) {
+        if (copy_terminal || ring_failed) {
+            pthread_mutex_unlock(&stream_lock);
+            return 0;
+        }
+        copy_need_input = true;
+        pthread_cond_broadcast(&stream_changed);
+        while (copy_need_input && !ring_failed)
+            pthread_cond_wait(&stream_changed, &stream_lock);
+        if (ring_failed) {
+            pthread_mutex_unlock(&stream_lock);
+            return -1;
+        }
+    }
+    size_t n = copy_frame_size - copy_frame_offset;
+    if (n > count) n = count;
+    memcpy(buffer, copy_frame + copy_frame_offset, n);
+    copy_frame_offset += n;
+    pthread_mutex_unlock(&stream_lock);
+    return (ssize_t)n;
+}
+
 static void reset_ring(void)
 {
     pthread_mutex_lock(&stream_lock);
     ring_read = ring_count = 0;
     ring_done = ring_failed = false;
+    copy_frame_size = copy_frame_offset = 0;
+    copy_need_input = copy_terminal = false;
     pthread_mutex_unlock(&stream_lock);
 }
 
@@ -140,6 +179,8 @@ static int scan_stream(const uint8_t *bytes, size_t length)
 static ssize_t receive_bytes(void *buffer, size_t count)
 {
     size_t available = input_size - input_offset;
+    if (!available && copy_reader && pginline_copy_input_started)
+        return receive_copy(buffer, count);
     if (count > available)
         count = available;
     if (count)
@@ -245,6 +286,9 @@ static int pump(int closing)
 {
     while (input_offset < input_size || pq_buffer_remaining_data() > 0) {
         int rc = pgl_native_pump();
+        /* CopyData is supplied only inside COPY, not while recovering or
+         * reading subsequent top-level protocol messages. */
+        pginline_copy_input_started = false;
         if (rc == 100) {
             PostgresMainLongJmp();
             /* pgl_longjmp sets send_ready_for_query before recovery sets
@@ -401,16 +445,26 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
 
 static int32_t exchange_engine(const uint8_t *input, size_t length,
                                uint64_t request_id, bool batch_guard, pginline_write_callback writer,
+                               pginline_read_callback reader, int copy_mode,
+                               const uint32_t *types, int type_count,
                                uint8_t *ready, pginline_buffer *out)
 {
     pginline_clear_diagnostics();
     stream_writer = writer;
     begin_exchange(input, length);
     pginline_batch_guard = batch_guard;
+    pginline_copy_mode = copy_mode;
+    pginline_copy_entered = pginline_copy_input_started = false;
+    pginline_copy_types = types; pginline_copy_type_count = type_count;
+    copy_reader = reader;
     pginline_cancel_begin(request_id);
     int rc = pgl_native_call(query_call, 0, NULL);
     pginline_cancel_end();
     pginline_batch_guard = false;
+    pginline_copy_mode = 0;
+    pginline_copy_entered = pginline_copy_input_started = false;
+    pginline_copy_types = NULL; pginline_copy_type_count = -1;
+    copy_reader = NULL;
     end_exchange();
     stream_writer = NULL;
     if (rc == CALL_LIMIT)
@@ -451,6 +505,10 @@ struct request {
     uint64_t request_id;
     bool batch_guard;
     pginline_write_callback writer;
+    pginline_read_callback reader;
+    int copy_mode;
+    const uint32_t *types;
+    int type_count;
     void *context;
     uint8_t *ready;
     pginline_buffer *out;
@@ -494,7 +552,8 @@ static void *worker_main(void *unused)
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
             case OP_EXCHANGE:
                 rc = exchange_engine(req.input, req.length, req.request_id, req.batch_guard,
-                                     req.writer, req.ready, req.out);
+                                     req.writer, req.reader, req.copy_mode, req.types, req.type_count,
+                                     req.ready, req.out);
                 if (req.writer) finish_ring();
                 break;
             case OP_CLOSE: rc = close_engine(req.out); break;
@@ -533,9 +592,33 @@ static int32_t submit_stream(struct request req)
     bool callback_failed = false;
     pthread_mutex_lock(&stream_lock);
     for (;;) {
-        while (!ring_count && !ring_done)
+        while (!ring_count && !ring_done && !copy_need_input)
             pthread_cond_wait(&stream_changed, &stream_lock);
         if (!ring_count && ring_done) break;
+        if (!ring_count && copy_need_input) {
+            /* The worker is blocked waiting for a complete frontend frame. */
+            pthread_mutex_unlock(&stream_lock);
+            int32_t got = req.reader ? req.reader(req.context, copy_frame + 5, COPY_CHUNK_SIZE) : -1;
+            pthread_mutex_lock(&stream_lock);
+            if (got < 0 || got > (int32_t)COPY_CHUNK_SIZE) {
+                static const char message[] = "PgInline COPY source aborted";
+                copy_frame[0] = 'f';
+                memcpy(copy_frame + 5, message, sizeof(message));
+                got = (int32_t)sizeof(message);
+                copy_terminal = true;
+            } else if (!got) {
+                copy_frame[0] = 'c';
+                copy_terminal = true;
+            } else {
+                copy_frame[0] = 'd';
+            }
+            put_u32(copy_frame + 1, (uint32_t)got + 4);
+            copy_frame_size = (size_t)got + 5;
+            copy_frame_offset = 0;
+            copy_need_input = false;
+            pthread_cond_broadcast(&stream_changed);
+            continue;
+        }
         size_t n = ring_count;
         if (n > sizeof(chunk)) n = sizeof(chunk);
         if (n > STREAM_RING_SIZE - ring_read) n = STREAM_RING_SIZE - ring_read;
@@ -688,6 +771,8 @@ static int valid_request(const uint8_t *input, size_t length)
 
 static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t request_id,
                                 bool batch_guard, pginline_write_callback writer, void *context,
+                                pginline_read_callback reader, int copy_mode,
+                                const uint32_t *types, int type_count,
                                 uint8_t *ready, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
@@ -699,6 +784,12 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request size");
     if (!valid_request(input, length))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid or unsupported PostgreSQL request sequence");
+    if (copy_mode && (input[0] != 'Q' || !writer || !ready ||
+        (copy_mode != 1 && copy_mode != 2) ||
+        ((copy_mode == 1) != (reader != NULL)) ||
+        type_count < -1 || type_count > 32767 ||
+        (type_count > 0 && !types) || (copy_mode == 2 && type_count != -1)))
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid COPY streaming arguments");
     if (batch_guard) {
         const uint8_t expected[] = {'P', 'B', 'D', 'E', 'S'};
         size_t pos = 0;
@@ -717,7 +808,9 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
     else {
         struct request req = {.op = OP_EXCHANGE, .input = input, .length = length,
-            .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context, .ready = ready, .out = out};
+            .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context,
+            .reader = reader, .copy_mode = copy_mode, .types = types, .type_count = type_count,
+            .ready = ready, .out = out};
         rc = writer ? submit_stream(req) : submit(req);
         if (rc != PGINLINE_OK) state = 2;
     }
@@ -725,19 +818,19 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
 }
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
 {
-    return exchange_request(input, length, 0, false, NULL, NULL, NULL, out);
+    return exchange_request(input, length, 0, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, false, NULL, NULL, NULL, out);
+    return exchange_request(input, length, request_id, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, true, NULL, NULL, NULL, out);
+    return exchange_request(input, length, request_id, true, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
@@ -748,7 +841,19 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
         if (!out) return PGINLINE_INVALID_ARGUMENT;
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Streaming requires a callback and status output");
     }
-    return exchange_request(input, length, request_id, false, writer, context, ready, out);
+    return exchange_request(input, length, request_id, false, writer, context, NULL, 0, NULL, -1, ready, out);
+}
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
+    const uint8_t *input, size_t length, uint64_t request_id, int32_t direction,
+    const uint32_t *types, int32_t type_count, pginline_read_callback reader,
+    pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
+{
+    if (!out) return PGINLINE_INVALID_ARGUMENT;
+    if (direction != 1 && direction != 2)
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid COPY direction");
+    return exchange_request(input, length, request_id, false, writer, context,
+                            reader, direction, types, type_count, ready, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)

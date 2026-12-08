@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 6u
+#define PGINLINE_ABI_VERSION 7u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -82,6 +82,18 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
     const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
     const uint8_t *input, size_t input_len, uint64_t request_id,
+    pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *output);
+/* COPY uses one validated simple query, direction 1=FROM STDIN, 2=TO STDOUT.
+ * Reader yields payload bytes (1..capacity), 0=CopyDone, negative=CopyFail.
+ * Optional binary target OIDs are checked before source read; type_count=-1
+ * accepts the SQL-selected format, otherwise requires binary.
+ * Both callbacks execute on the interop caller and must not reenter.
+ * Writer receives wire stream in bounded chunks (not just CopyData).
+ * Input and output pointers are borrowed until the synchronous call returns. */
+typedef int32_t (PGINLINE_CALL *pginline_read_callback)(void *context, uint8_t *bytes, size_t capacity);
+PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
+    const uint8_t *input, size_t input_len, uint64_t request_id, int32_t direction,
+    const uint32_t *types, int32_t type_count, pginline_read_callback reader,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *output);
 PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id);
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *output);

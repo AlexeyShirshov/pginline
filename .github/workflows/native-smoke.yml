@@ -37,7 +37,7 @@ jobs:
           run=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
+              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/build-native-*|scripts/build-pgvector-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml)
                 run=true
                 break
                 ;;

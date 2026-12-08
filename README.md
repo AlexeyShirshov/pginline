@@ -2,7 +2,7 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 preview (0.1.5). Not production-ready.
+**Status:** Experimental Linux x64 preview (0.1.6). Not production-ready.
 
 ## Requirements
 
@@ -93,9 +93,29 @@ Console.WriteLine(batch.Results[1].Rows.Count);
 
 Complex codecs compose with native positional bindings and typed readers: JSON/JSONB, enum/domain, rectangular arrays with lower bounds and SQL NULL elements, ranges/multiranges, composites and explicitly mapped records. Type identity is discovered from the current database catalog. Batch execution is atomic by default (transaction or savepoint); sequential mode retains completed command outcomes on failure. Native CALL output rows use ordinary typed results. See [complex types, batches and procedures](docs/complex-types-batches.md).
 
+## Native bulk COPY and pgvector
+
+~~~csharp
+db.Execute("CREATE EXTENSION IF NOT EXISTS vector");
+db.Execute("CREATE TABLE IF NOT EXISTS embeddings(id int, embedding vector(3))");
+
+var vector = PgCodecs.Vector(db.GetTypeInfo("vector"));
+await db.CopyBinaryAsync("COPY embeddings FROM STDIN (FORMAT binary)",
+    new uint[] { (uint)PgType.Int32, vector.TypeOid },
+    new PgParameter[][] {
+        [PgParameter.Int32(1), vector.Bind([1f, 2f, 3f])]
+    });
+
+var nearest = db.Query(
+    "SELECT id FROM embeddings ORDER BY embedding <-> $1 LIMIT 1",
+    vector.Bind([1f, 2f, 3f]));
+~~~
+
+The package ships the pinned pgvector 0.8.2 extension, including HNSW and IVFFlat. Native COPY FROM/TO supports binary, text and CSV streams; the typed binary importer validates target OIDs and encodes rows lazily. See [COPY and pgvector](docs/copy-and-pgvector.md) for cancellation, stream ownership, version limits and codec examples.
+
 ## Current limitations
 
-One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level streaming, binary result sets, COPY and arbitrary extensions are future work. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
+One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level row-reader streaming, binary query result sets and arbitrary extensions are future work. COPY supports STDIN/STDOUT streams (not server files or PROGRAM); only PL/pgSQL and pgvector are reviewed bundled extensions. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
 See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
 
@@ -106,10 +126,10 @@ See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/ma
 ```bash
 bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
 bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.5 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.5
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.6 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.6
 ```
 
 ## License
 
-PgInline's own source is licensed under the [MIT License](https://github.com/AlexeyShirshov/pginline/blob/main/LICENSE). Bundled PostgreSQL and pglite-rs components retain their own licenses. The package includes original license notices and source/build provenance. See the [NuGet release workflow](https://github.com/AlexeyShirshov/pginline/blob/main/docs/nuget-publishing.md).
+PgInline's own source is licensed under the [MIT License](https://github.com/AlexeyShirshov/pginline/blob/main/LICENSE). Bundled PostgreSQL, pglite-rs and pgvector components retain their own licenses. The package includes original license notices and source/build provenance. See the [NuGet release workflow](https://github.com/AlexeyShirshov/pginline/blob/main/docs/nuget-publishing.md).

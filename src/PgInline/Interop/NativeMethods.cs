@@ -63,6 +63,12 @@ internal static unsafe partial class NativeMethods
     internal static partial int ExchangeStream(byte* input, nuint inputLength, ulong requestId,
         delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> writer, nint context, out byte ready, out NativeBuffer output);
 
+    [LibraryImport(LibraryName, EntryPoint = "pginline_copy")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int Copy(byte* input, nuint inputLength, ulong requestId, int direction,
+        uint* types, int typeCount, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> reader,
+        delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> writer, nint context, out byte ready, out NativeBuffer output);
+
     [LibraryImport(LibraryName, EntryPoint = "pginline_cancel")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial void Cancel(ulong requestId);
