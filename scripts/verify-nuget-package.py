@@ -91,7 +91,7 @@ def main():
                     + ", ".join(sorted(required - names)))
             manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
             require(manifest["schema"] == 1 and manifest["rid"] == "linux-x64"
-                    and manifest["abi"] == 6 and manifest["postgresql"] == "17.5",
+                    and manifest["abi"] == 7 and manifest["postgresql"] == "17.5",
                     "Publication blocked: incompatible runtime manifest.")
             require(digest(package, native) == manifest["native_sha256"],
                     "Publication blocked: native engine checksum mismatch.")
