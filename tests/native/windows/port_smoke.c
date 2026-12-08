@@ -11,6 +11,17 @@
 #include <sys/stat.h>
 #include <process.h>
 
+/* The pinned build compiles frontend libpgcommon/libpgport with
+ * -Dexit=pgl_exit as well. This standalone test executable deliberately
+ * does not link the backend or its process-exit trampoline. Any fatal
+ * frontend exit must fail this test, never report a successful probe.
+ * This symbol is test-only and is not included in the provider DLL. */
+_Noreturn void pgl_exit(int status)
+{
+    fprintf(stderr, "FAIL: PostgreSQL frontend requested exit(%d)\n", status);
+    ExitProcess(status == 0 ? 1u : (UINT)status);
+}
+
 static void check(bool result, const char *description)
 {
     if (!result) {
