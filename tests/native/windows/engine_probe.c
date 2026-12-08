@@ -32,6 +32,9 @@ static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
 static char *host_locale;
+static HANDLE host_event;
+static UINT host_error_mode;
+static LPTOP_LEVEL_EXCEPTION_FILTER host_filter;
 extern char *pginline_redirect_getenv(const char *);
 extern int pgwin32_setenv(const char *, const char *, int);
 extern int pgwin32_unsetenv(const char *);
@@ -41,6 +44,8 @@ extern int pginline_redirect_close(int);
 extern FILE *pginline_redirect__fdopen(int, const char *);
 extern int pginline_redirect_fclose(FILE *);
 extern int pginline_redirect_closedir(DIR *);
+extern bool pginline_win_signals_shutdown(void);
+extern BOOL WINAPI pginline_redirect_TerminateProcess(HANDLE, UINT);
 
 extern char my_exec_path[];
 extern volatile bool send_ready_for_query;
@@ -56,6 +61,11 @@ static void require(bool value, const char *description)
 
 /* Host I/O stays outside the rewritten archive. Check continuously from a
  * separate thread, including startup and shutdown, and at each SQL boundary. */
+static LONG WINAPI sentinel_filter(EXCEPTION_POINTERS *info)
+{
+    (void)info; return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static bool host_intact(void)
 {
     wchar_t cwd[32768];
@@ -76,7 +86,8 @@ static bool host_intact(void)
     char variable[128];
     const char *crt_user = getenv("PGUSER");
     if (host_locale)
-        ok = ok && crt_user && !strcmp(crt_user, "pginline-host-user") &&
+        ok = ok && GetErrorMode() == host_error_mode &&
+            (!host_event || WaitForSingleObject(host_event,0) == WAIT_TIMEOUT) && crt_user && !strcmp(crt_user, "pginline-host-user") &&
             GetEnvironmentVariableA("PGUSER", variable, sizeof(variable)) > 0 &&
             !strcmp(variable, "pginline-host-user");
     return ok;
@@ -137,10 +148,11 @@ static void reset(size_t n)
 
 /* Return terminal protocol evidence, check full frame boundaries, and
  * extract exactly one scalar if the SQL test expects one. */
+static const char *expected_error;
 static bool response(bool startup, const char *scalar)
 {
     size_t pos = 0;
-    bool authentication = false, completed = false, ready = false;
+    bool authentication = false, completed = false, ready = false, matched_error = false;
     unsigned rows = 0;
     if (overflow) return false;
     while (pos < output_size) {
@@ -154,6 +166,20 @@ static bool response(bool startup, const char *scalar)
                 authentication = true;
                 break;
             case 'E':
+                if (expected_error) {
+                    size_t offset = 0;
+                    while (offset < body_len && body[offset]) {
+                        unsigned char code = body[offset++];
+                        const unsigned char *terminator = memchr(body + offset, 0, body_len - offset);
+                        if (!terminator) return false;
+                        size_t n = (size_t)(terminator - (body + offset));
+                        if (code == 'C' && n == strlen(expected_error) &&
+                            !memcmp(body + offset, expected_error,n)) matched_error = true;
+                        offset += n + 1;
+                    }
+                    if (!matched_error) return false;
+                    break;
+                }
                 fprintf(stderr, "PostgreSQL ErrorResponse:");
                 for (size_t i = 0; i < body_len; ++i)
                     fputc(body[i] ? body[i] : ' ', stderr);
@@ -178,7 +204,7 @@ static bool response(bool startup, const char *scalar)
         }
         pos += 1u + len;
     }
-    return ready && (startup ? authentication : completed) &&
+    return ready && (expected_error ? matched_error : (startup ? authentication : completed)) &&
         rows == (scalar ? 1u : 0u);
 }
 
@@ -259,6 +285,10 @@ int main(int argc, char **argv)
     require(locale && strcmp(locale, "C"), "establish distinct host locale");
     host_locale = _strdup(locale);
     require(host_locale != NULL, "capture host locale");
+    host_error_mode = GetErrorMode();
+    host_filter = SetUnhandledExceptionFilter(sentinel_filter);
+    host_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    require(host_event != NULL, "create host-owned nonfile handle");
     require(GetCurrentDirectoryW(32768, host_cwd) > 0, "capture host cwd");
     require(host_intact(), "host sentinel before startup");
     host_file = CreateFileW(L"host-relative.txt", GENERIC_READ,
@@ -270,6 +300,8 @@ int main(int argc, char **argv)
         host_directory, "open persistent host resources");
     require(pginline_win_engine_paths_begin(argv[3]), "initialize actual engine logical cwd");
     require(!pginline_redirect_CloseHandle(host_file), "archive accepted foreign file handle");
+    require(!pginline_redirect_CloseHandle(host_event), "archive accepted foreign event handle");
+    require(!pginline_redirect_TerminateProcess(GetCurrentProcess(), 99), "archive permitted host termination");
     require(pginline_redirect_close(host_fd) == -1, "archive accepted foreign fd close");
     require(!pginline_redirect__fdopen(host_fd, "rb"), "archive accepted foreign fd transfer");
     require(pginline_redirect_fclose(host_stream) == EOF, "archive accepted foreign FILE close");
@@ -305,6 +337,7 @@ int main(int argc, char **argv)
         "-c", "exit_on_error=false",
         "-c", "log_checkpoints=false",
         "-c", "update_process_title=off",
+        "-c", "huge_pages=off",
         "-c", "max_worker_processes=0",
         "-c", "max_parallel_workers=0",
         "-c", "max_parallel_workers_per_gather=0",
@@ -328,12 +361,22 @@ int main(int argc, char **argv)
     query("SELECT id::text FROM native_port_probe", "42");
     query("SELECT btrim(pg_read_file('PG_VERSION'), chr(13) || chr(10))", "17");
     query("SELECT (count(*) >= 3)::text FROM pg_ls_dir('base') AS x(name) WHERE name ~ '^[0-9]+$'", "true");
+    query("SET statement_timeout = '100ms'", NULL);
+    expected_error = "57014";
+    ULONGLONG before_timeout = GetTickCount64();
+    query("SELECT pg_sleep(3)", NULL);
+    require(GetTickCount64() - before_timeout < 2500, "private statement timeout did not interrupt wait");
+    expected_error = NULL;
+    query("SET statement_timeout = 0", NULL);
+    query("SELECT 42::text", "42");
+    puts("PASS: windows-engine-private-statement-timeout");
     reset(5);
     input[0] = 'X'; put32(input + 1, 4);
     require(pgl_native_call(pump_call, 1, NULL) == 0, "native archive shutdown");
     pgl_setPGliteActive(0);
     pgl_run_atexit_funcs();
     pgl_native_reset();
+    require(pginline_win_signals_shutdown(), "join private timer and release signal event");
     pginline_win_path_counts stats;
     require(pginline_win_engine_paths_end(&stats), "release engine pathname scope");
     require(stats.cwd_changes > 0 && stats.file_opens > 0 &&
@@ -349,8 +392,21 @@ int main(int argc, char **argv)
         "private environment/locale evidence missing or host locale changed");
     free(host_locale); host_locale = NULL;
     puts("PASS: windows-engine-private-environment-locale");
+    require(stats.kernel_opened > 0 && stats.kernel_opened == stats.kernel_closed &&
+        stats.untracked_nonfile_closes == 2 && stats.host_state_calls_blocked > 0,
+        "untracked kernel close or host-state evidence missing");
+    require(SetUnhandledExceptionFilter(host_filter) == sentinel_filter &&
+        GetErrorMode() == host_error_mode && SetEvent(host_event) &&
+        WaitForSingleObject(host_event,0) == WAIT_OBJECT_0 && CloseHandle(host_event),
+        "host error mode, exception filter or event changed");
+    printf("Windows archive kernel handles: opened=%llu closed=%llu rejected-untracked=%llu blocked-host-state=%llu\n",
+        (unsigned long long)stats.kernel_opened, (unsigned long long)stats.kernel_closed,
+        (unsigned long long)stats.untracked_nonfile_closes,
+        (unsigned long long)stats.host_state_calls_blocked);
+    puts("PASS: windows-engine-owned-kernel-handles");
+    puts("PASS: windows-engine-host-process-state");
     require(stats.handle_to_fd > 0 && stats.fd_to_stream > 0 &&
-        stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 5,
+        stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 6,
         "actual archive resource ownership evidence missing or unbalanced");
     char sentinel = 0;
     require(_lseek(host_fd, 0, SEEK_SET) == 0 && _read(host_fd, &sentinel, 1) == 1 &&

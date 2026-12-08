@@ -4,9 +4,9 @@
  *
  * We intercept pathname-taking OS/CRT calls below PG's own port layer, so
  * pgwin32_open_handle's share flags, retry logic and open mode remain intact.
- * File handles, CRT descriptors, FILE streams and directory iterators are
- * tracked with explicit ownership transfers. Other kernel handles remain
- * under review; no consumer DLL is produced.
+ * File handles, CRT descriptors, streams, directory iterators and reviewed
+ * kernel handle creators share one registry. Other callback and I/O paths
+ * remain under review; no consumer DLL is produced.
  */
 #include "win_files.h"
 #include "win_engine_paths.h"
@@ -36,7 +36,7 @@ static _Thread_local pginline_win_path_counts counts;
  * _fdopen in turn transfers the descriptor to a FILE stream. Keep exactly
  * one cleanup record throughout both transitions. */
 typedef enum {
-    OWN_FILE, OWN_FD, OWN_STREAM, OWN_DIR, OWN_FIND
+    OWN_FILE, OWN_FD, OWN_STREAM, OWN_DIR, OWN_FIND, OWN_KERNEL, OWN_WSA_EVENT
 } owned_kind;
 typedef struct {
     owned_kind kind;
@@ -69,9 +69,12 @@ static void add_resource(owned_kind kind, uintptr_t value, int fd)
 {
     resources[resource_count++] = (owned_file){kind, value, fd};
     ++counts.resources_opened;
+    if (kind == OWN_KERNEL || kind == OWN_WSA_EVENT) ++counts.kernel_opened;
 }
 static void retire_resource(size_t index)
 {
+    if (resources[index].kind == OWN_KERNEL || resources[index].kind == OWN_WSA_EVENT)
+        ++counts.kernel_closed;
     resources[index] = resources[--resource_count];
     ++counts.resources_closed;
 }
@@ -101,6 +104,8 @@ static bool cleanup_resources(void)
             case OWN_STREAM: closed = fclose((FILE *)r.value) == 0; break;
             case OWN_DIR: closed = closedir((DIR *)r.value) == 0; break;
             case OWN_FIND: closed = !!FindClose((HANDLE)r.value); break;
+            case OWN_KERNEL: closed = !!CloseHandle((HANDLE)r.value); break;
+            case OWN_WSA_EVENT: closed = !!WSACloseEvent((WSAEVENT)r.value); break;
         }
         if (!closed) ok = false;
         ++counts.cleanup_closed;
@@ -122,6 +127,7 @@ typedef struct env_entry {
 static _Thread_local env_entry *environment;
 static _Thread_local char *saved_locale;
 static _Thread_local int saved_locale_mode;
+static _Thread_local DWORD saved_thread_error_mode;
 
 static bool valid_name(const char *name)
 {
@@ -244,6 +250,7 @@ bool pginline_win_engine_paths_begin(const char *absolute)
         SetLastError(error); return false;
     }
     memset(&counts, 0, sizeof(counts));
+    saved_thread_error_mode = GetThreadErrorMode();
     active = true;
     return true;
 }
@@ -256,7 +263,8 @@ bool pginline_win_engine_paths_end(pginline_win_path_counts *result)
     bool scope_ok = pginline_win_files_release(&scope);
     release_environment();
     bool locale_ok = end_locale();
-    return resources_ok && scope_ok && locale_ok;
+    bool error_mode_ok = !!SetThreadErrorMode(saved_thread_error_mode, NULL);
+    return resources_ok && scope_ok && locale_ok && error_mode_ok;
 }
 
 static bool relative_path(const char *path)
@@ -636,27 +644,260 @@ static DIR *scoped_opendir(const char *name)
 
 static BOOL WINAPI scoped_CloseHandle(HANDLE handle)
 {
-    size_t index = resource_index(OWN_FILE, (uintptr_t)handle);
     if (!active) return reject_resource();
-    if (index != SIZE_MAX) {
-        BOOL ok = CloseHandle(handle);
-        if (ok) retire_resource(index);
-        return ok;
-    }
-    /* Other PG kernel objects (events, process handles, shared-memory
-     * mappings) are not yet tracked by this increment. Deny unowned
-     * file-like objects, count the still-unreviewed nonfile boundary.
-     * Never claim this passthrough is complete handle isolation. */
-    DWORD previous = GetLastError();
-    SetLastError(ERROR_SUCCESS);
-    DWORD type = GetFileType(handle);
-    DWORD error = GetLastError();
-    if (type != FILE_TYPE_UNKNOWN || error == ERROR_SUCCESS)
+    size_t index = resource_index(OWN_FILE, (uintptr_t)handle);
+    if (index == SIZE_MAX) index = resource_index(OWN_KERNEL, (uintptr_t)handle);
+    if (index == SIZE_MAX) {
+        ++counts.untracked_nonfile_closes;
         return reject_resource();
-    SetLastError(previous);
-    ++counts.untracked_nonfile_closes;
-    return CloseHandle(handle);
+    }
+    BOOL ok = CloseHandle(handle);
+    if (ok) retire_resource(index);
+    return ok;
 }
+
+/* All ordinary kernel handles issued to the archive must have an owner.
+ * Never close an arbitrary handle just because GetFileType cannot classify
+ * it. Named signal-pipe and process-spawn paths are explicitly denied. */
+static LPSECURITY_ATTRIBUTES noninheriting(LPSECURITY_ATTRIBUTES attrs, SECURITY_ATTRIBUTES *copy)
+{
+    if (!attrs) return NULL;
+    *copy = *attrs;
+    copy->bInheritHandle = FALSE;
+    return copy;
+}
+static bool kernel_slot(void)
+{
+    if (!active) return reject_resource();
+    return reserve_resource();
+}
+static HANDLE register_kernel(HANDLE handle)
+{
+    if (handle && handle != INVALID_HANDLE_VALUE)
+        add_resource(OWN_KERNEL, (uintptr_t)handle, -1);
+    return handle;
+}
+static HANDLE WINAPI scoped_CreateEventA(LPSECURITY_ATTRIBUTES attrs, BOOL manual, BOOL initial, LPCSTR name)
+{
+    if (!kernel_slot()) return NULL;
+    SECURITY_ATTRIBUTES copy;
+    return register_kernel(CreateEventA(noninheriting(attrs, &copy), manual, initial, name));
+}
+static HANDLE WINAPI scoped_CreateSemaphoreA(LPSECURITY_ATTRIBUTES attrs, LONG initial, LONG maximum, LPCSTR name)
+{
+    if (!kernel_slot()) return NULL;
+    SECURITY_ATTRIBUTES copy;
+    return register_kernel(CreateSemaphoreA(noninheriting(attrs, &copy), initial, maximum, name));
+}
+static HANDLE WINAPI scoped_CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES attrs,
+    DWORD protection, DWORD hi, DWORD lo, LPCSTR name)
+{
+    if (file != INVALID_HANDLE_VALUE &&
+        resource_index(OWN_FILE, (uintptr_t)file) == SIZE_MAX) {
+        reject_resource(); return NULL;
+    }
+    if (!kernel_slot()) return NULL;
+    SECURITY_ATTRIBUTES copy;
+    return register_kernel(CreateFileMappingA(file, noninheriting(attrs, &copy), protection, hi, lo, name));
+}
+static HANDLE WINAPI scoped_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
+{
+    (void)inherit;
+    if (!kernel_slot()) return NULL;
+    return register_kernel(OpenFileMappingA(access, FALSE, name));
+}
+static HANDLE WINAPI scoped_OpenProcess(DWORD access, BOOL inherit, DWORD pid)
+{
+    (void)inherit;
+    /* Process inspection/liveness only. No termination, remote memory or
+     * duplicate-handle rights for a foreign process in the embedded path. */
+    const DWORD allowed = SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+    if (access & ~allowed) { SetLastError(ERROR_ACCESS_DENIED); return NULL; }
+    if (!kernel_slot()) return NULL;
+    return register_kernel(OpenProcess(access, FALSE, pid));
+}
+static BOOL WINAPI scoped_OpenProcessToken(HANDLE process, DWORD access, PHANDLE out)
+{
+    /* Read-only access; never modify the host's process token. */
+    if (!out || (access & ~(TOKEN_QUERY | TOKEN_QUERY_SOURCE))) {
+        SetLastError(ERROR_ACCESS_DENIED); return FALSE;
+    }
+    if (!kernel_slot()) return FALSE;
+    if (!OpenProcessToken(process, access, out)) return FALSE;
+    register_kernel(*out);
+    return TRUE;
+}
+static BOOL WINAPI scoped_DuplicateHandle(HANDLE source_process, HANDLE source, HANDLE target_process,
+    LPHANDLE target, DWORD access, BOOL inherit, DWORD options)
+{
+    (void)inherit;
+    HANDLE self = GetCurrentProcess();
+    size_t index = resource_index(OWN_KERNEL, (uintptr_t)source);
+    owned_kind kind = OWN_KERNEL;
+    if (index == SIZE_MAX) {
+        index = resource_index(OWN_FILE, (uintptr_t)source);
+        kind = OWN_FILE;
+    }
+    if (!active || source_process != self || target_process != self ||
+        !target || index == SIZE_MAX || (options & DUPLICATE_CLOSE_SOURCE)) {
+        reject_resource(); return FALSE;
+    }
+    if (!reserve_resource()) return FALSE;
+    if (!DuplicateHandle(self, source, self, target, access, FALSE, options)) return FALSE;
+    add_resource(kind, (uintptr_t)*target, -1);
+    return TRUE;
+}
+static HANDLE WINAPI scoped_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULONG_PTR key, DWORD threads)
+{
+    if (!active ||
+        (existing && resource_index(OWN_KERNEL, (uintptr_t)existing) == SIZE_MAX) ||
+        (file != INVALID_HANDLE_VALUE && resource_index(OWN_FILE, (uintptr_t)file) == SIZE_MAX)) {
+        reject_resource(); return NULL;
+    }
+    if (!existing && !reserve_resource()) return NULL;
+    HANDLE result = CreateIoCompletionPort(file, existing, key, threads);
+    return existing ? result : register_kernel(result);
+}
+static WSAEVENT WSAAPI scoped_WSACreateEvent(void)
+{
+    if (!kernel_slot()) return WSA_INVALID_EVENT;
+    WSAEVENT event = WSACreateEvent();
+    if (event != WSA_INVALID_EVENT) add_resource(OWN_WSA_EVENT, (uintptr_t)event, -1);
+    return event;
+}
+static BOOL WSAAPI scoped_WSACloseEvent(WSAEVENT event)
+{
+    size_t index = resource_index(OWN_WSA_EVENT, (uintptr_t)event);
+    if (!active || index == SIZE_MAX) return reject_resource();
+    BOOL result = WSACloseEvent(event);
+    if (result) retire_resource(index);
+    return result;
+}
+
+static void denied_global(void)
+{
+    ++counts.host_state_calls_blocked;
+    SetLastError(ERROR_ACCESS_DENIED);
+    errno = EPERM;
+}
+static BOOL WINAPI scoped_CreateProcessA(LPCSTR app, LPSTR command, LPSECURITY_ATTRIBUTES process,
+    LPSECURITY_ATTRIBUTES thread, BOOL inherit, DWORD flags, LPVOID env, LPCSTR dir,
+    LPSTARTUPINFOA startup, LPPROCESS_INFORMATION info)
+{
+    (void)app;(void)command;(void)process;(void)thread;(void)inherit;
+    (void)flags;(void)env;(void)dir;(void)startup;(void)info;
+    denied_global(); return FALSE;
+}
+static HANDLE WINAPI scoped_CreateNamedPipeA(LPCSTR name,DWORD access,DWORD mode,DWORD instances,
+    DWORD out_size,DWORD in_size,DWORD timeout,LPSECURITY_ATTRIBUTES attrs)
+{
+    (void)name;(void)access;(void)mode;(void)instances;(void)out_size;(void)in_size;(void)timeout;(void)attrs;
+    denied_global(); return INVALID_HANDLE_VALUE;
+}
+static BOOL WINAPI scoped_CreatePipe(PHANDLE read_pipe,PHANDLE write_pipe,LPSECURITY_ATTRIBUTES attrs,DWORD size)
+{
+    (void)read_pipe;(void)write_pipe;(void)attrs;(void)size;
+    denied_global(); return FALSE;
+}
+static HANDLE WINAPI scoped_CreateThread(LPSECURITY_ATTRIBUTES attrs,SIZE_T stack,LPTHREAD_START_ROUTINE entry,
+    LPVOID argument,DWORD flags,LPDWORD id)
+{
+    (void)attrs;(void)stack;(void)entry;(void)argument;(void)flags;(void)id;
+    denied_global(); return NULL;
+}
+static BOOL WINAPI scoped_TerminateProcess(HANDLE process,UINT code)
+{
+    (void)process;(void)code;
+    denied_global(); return FALSE;
+}
+/* Server startup assumptions that cannot be applied to a library host.
+ * SetErrorMode can be represented by Windows' thread-local alternative.
+ * No application exception or console control handler is ever installed. */
+static UINT WINAPI scoped_SetErrorMode(UINT mode)
+{
+    DWORD previous = GetThreadErrorMode();
+    if (!SetThreadErrorMode(mode, NULL)) denied_global();
+    return (UINT)previous;
+}
+static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI scoped_SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER handler)
+{
+    (void)handler;
+    ++counts.host_state_calls_blocked;
+    return NULL;
+}
+static BOOL WINAPI scoped_SetConsoleCtrlHandler(PHANDLER_ROUTINE handler,BOOL add)
+{
+    (void)handler;(void)add;
+    denied_global(); return FALSE;
+}
+static _Thread_local int private_error_mode;
+static int scoped_set_error_mode(int mode)
+{
+    int previous = private_error_mode;
+    if (mode != _REPORT_ERRMODE) private_error_mode = mode;
+    ++counts.host_state_calls_blocked;
+    return previous;
+}
+static _Thread_local int private_umask;
+static int scoped_umask(int mask)
+{
+    int previous = private_umask;
+    private_umask = mask;
+    ++counts.host_state_calls_blocked;
+    return previous;
+}
+static int scoped_setvbuf(FILE *file,char *buffer,int mode,size_t size)
+{
+    if (resource_index(OWN_STREAM, (uintptr_t)file) != SIZE_MAX)
+        return setvbuf(file,buffer,mode,size);
+    if (file == stdin || file == stdout || file == stderr) {
+        ++counts.host_state_calls_blocked;
+        return 0; /* host buffering deliberately unchanged */
+    }
+    reject_resource(); return -1;
+}
+static int scoped_setmode(int fd,int mode)
+{
+    if (readable_fd(fd)) return _setmode(fd,mode);
+    if (fd >= 0 && fd <= 2) {
+        ++counts.host_state_calls_blocked;
+        return _O_BINARY; /* no caller CRT mode mutation */
+    }
+    reject_resource(); return -1;
+}
+static int scoped_fflush(FILE *file)
+{
+    if (!file || file == stdin || file == stdout || file == stderr) {
+        ++counts.host_state_calls_blocked; return 0;
+    }
+    if (resource_index(OWN_STREAM,(uintptr_t)file) == SIZE_MAX) {
+        reject_resource(); return EOF;
+    }
+    return fflush(file);
+}
+static int scoped_system(const char *command)
+{
+    (void)command;
+    denied_global(); return -1;
+}
+static FILE *scoped_popen(const char *command, const char *mode)
+{
+    (void)command; (void)mode;
+    denied_global(); return NULL;
+}
+static int scoped_pclose(FILE *file)
+{
+    (void)file;
+    denied_global(); return -1;
+}
+static FILE *scoped_freopen(const char *path,const char *mode,FILE *file)
+{
+    /* No host stream rebinding, even on failure. The reviewed embedded
+     * SQL path does not require rebinding any stream. */
+    (void)path;(void)mode;(void)file;
+    denied_global(); return NULL;
+}
+
 static BOOL WINAPI scoped_FindClose(HANDLE handle)
 {
     size_t index = resource_index(OWN_FIND, (uintptr_t)handle);
@@ -813,3 +1054,33 @@ REDIRECT(int, __cdecl, _putenv, pgwin32_putenv, (const char *a), (a));
 REDIRECT(int, __cdecl, setenv, pgwin32_setenv, (const char *n,const char *v,int o), (n,v,o));
 REDIRECT(int, __cdecl, unsetenv, pgwin32_unsetenv, (const char *n), (n));
 REDIRECT(int, __cdecl, _putenv_s, private_putenv_s, (const char *n,const char *v), (n,v));
+
+REDIRECT(HANDLE, WINAPI, CreateEventA, scoped_CreateEventA,(LPSECURITY_ATTRIBUTES a,BOOL m,BOOL i,LPCSTR n),(a,m,i,n));
+REDIRECT(HANDLE, WINAPI, CreateSemaphoreA, scoped_CreateSemaphoreA,(LPSECURITY_ATTRIBUTES a,LONG i,LONG m,LPCSTR n),(a,i,m,n));
+REDIRECT(HANDLE, WINAPI, CreateFileMappingA, scoped_CreateFileMappingA,(HANDLE h,LPSECURITY_ATTRIBUTES a,DWORD p,DWORD hi,DWORD lo,LPCSTR n),(h,a,p,hi,lo,n));
+REDIRECT(HANDLE, WINAPI, OpenFileMappingA, scoped_OpenFileMappingA,(DWORD a,BOOL i,LPCSTR n),(a,i,n));
+REDIRECT(HANDLE, WINAPI, OpenProcess, scoped_OpenProcess,(DWORD a,BOOL i,DWORD p),(a,i,p));
+REDIRECT(BOOL, WINAPI, OpenProcessToken, scoped_OpenProcessToken,(HANDLE h,DWORD a,PHANDLE p),(h,a,p));
+REDIRECT(BOOL, WINAPI, DuplicateHandle, scoped_DuplicateHandle,(HANDLE p,HANDLE h,HANDLE q,LPHANDLE t,DWORD a,BOOL i,DWORD o),(p,h,q,t,a,i,o));
+REDIRECT(HANDLE, WINAPI, CreateIoCompletionPort, scoped_CreateIoCompletionPort,(HANDLE f,HANDLE p,ULONG_PTR k,DWORD t),(f,p,k,t));
+REDIRECT(WSAEVENT, WSAAPI, WSACreateEvent, scoped_WSACreateEvent,(void),());
+REDIRECT(BOOL, WSAAPI, WSACloseEvent, scoped_WSACloseEvent,(WSAEVENT e),(e));
+REDIRECT(BOOL, WINAPI, CreateProcessA, scoped_CreateProcessA,(LPCSTR a,LPSTR b,LPSECURITY_ATTRIBUTES c,LPSECURITY_ATTRIBUTES d,BOOL e,DWORD f,LPVOID g,LPCSTR h,LPSTARTUPINFOA i,LPPROCESS_INFORMATION j),(a,b,c,d,e,f,g,h,i,j));
+REDIRECT(HANDLE, WINAPI, CreateNamedPipeA, scoped_CreateNamedPipeA,(LPCSTR n,DWORD a,DWORD m,DWORD i,DWORD o,DWORD b,DWORD t,LPSECURITY_ATTRIBUTES s),(n,a,m,i,o,b,t,s));
+REDIRECT(BOOL, WINAPI, CreatePipe, scoped_CreatePipe,(PHANDLE a,PHANDLE b,LPSECURITY_ATTRIBUTES c,DWORD d),(a,b,c,d));
+REDIRECT(HANDLE, WINAPI, CreateThread, scoped_CreateThread,(LPSECURITY_ATTRIBUTES a,SIZE_T b,LPTHREAD_START_ROUTINE c,LPVOID d,DWORD e,LPDWORD f),(a,b,c,d,e,f));
+REDIRECT(BOOL, WINAPI, TerminateProcess, scoped_TerminateProcess,(HANDLE h,UINT c),(h,c));
+REDIRECT(UINT, WINAPI, SetErrorMode, scoped_SetErrorMode,(UINT m),(m));
+REDIRECT(LPTOP_LEVEL_EXCEPTION_FILTER, WINAPI, SetUnhandledExceptionFilter, scoped_SetUnhandledExceptionFilter,(LPTOP_LEVEL_EXCEPTION_FILTER h),(h));
+REDIRECT(BOOL, WINAPI, SetConsoleCtrlHandler, scoped_SetConsoleCtrlHandler,(PHANDLER_ROUTINE h,BOOL a),(h,a));
+REDIRECT(int, __cdecl, _set_error_mode, scoped_set_error_mode,(int m),(m));
+REDIRECT(int, __cdecl, umask, scoped_umask,(int m),(m));
+REDIRECT(int, __cdecl, _umask, scoped_umask,(int m),(m));
+REDIRECT(int, __cdecl, setvbuf, scoped_setvbuf,(FILE *f,char *b,int m,size_t s),(f,b,m,s));
+REDIRECT(int, __cdecl, _setmode, scoped_setmode,(int f,int m),(f,m));
+REDIRECT(int, __cdecl, fflush, scoped_fflush,(FILE *f),(f));
+REDIRECT(FILE *, __cdecl, freopen, scoped_freopen,(const char *p,const char *m,FILE *f),(p,m,f));
+
+REDIRECT(int, __cdecl, system, scoped_system, (const char *p), (p));
+REDIRECT(FILE *, __cdecl, _popen, scoped_popen, (const char *p,const char *m), (p,m));
+REDIRECT(int, __cdecl, _pclose, scoped_pclose, (FILE *f), (f));

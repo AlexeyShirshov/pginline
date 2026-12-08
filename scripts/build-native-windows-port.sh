@@ -83,6 +83,19 @@ gcc -std=c11 -O2 -Wall -Wextra -I"$platform" \
 cp "$engine/libpglite.a" "$output/libpglite-private-input.a"
 [[ "$(ar t "$output/libpglite-private-input.a" | grep -cx 'win32env_srv.o')" == 1 ]]
 ar d "$output/libpglite-private-input.a" win32env_srv.o
+# The standalone backend's signal listener and persistent timer thread
+# cannot coexist with a host application. Replace those exact archive
+# members and pgkill; keep the original upstream build evidence untouched.
+for member in signal.o timer.o kill_srv.o; do
+    [[ "$(ar t "$output/libpglite-private-input.a" | grep -cx "$member")" == 1 ]] || {
+        echo "Missing or ambiguous private signal object: $member" >&2; exit 1;
+    }
+    ar d "$output/libpglite-private-input.a" "$member"
+done
+gcc -O2 -DBUILDING_DLL -D__PGLITE__ -Dsetitimer=pgl_native_setitimer \
+    -DWIN32_STACK_RLIMIT=4194304 \
+    -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \
+    -c "$platform/win_engine_signals.c" -o "$output/win_engine_signals.o"
 python3 "$root/scripts/route-windows-archive.py" "$output/libpglite-private-input.a" \
     "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
 cat "$output/redirected-symbols.log"
@@ -92,6 +105,7 @@ cat "$output/redirected-symbols.log"
 # but this probe itself is C and has no Rust/ADO.NET dependency.
 gcc -std=c11 -O2 -Wall -Wextra -I"$upstream/native" -I"$platform" \
     "$root/tests/native/windows/engine_probe.c" "$output/win_engine_paths.o" "$output/win_files.o" \
+    "$output/win_engine_signals.o" \
     -Wl,--stack,4194304 -Wl,--whole-archive "$output/libpglite-scoped.a" -Wl,--no-whole-archive \
     -lz -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lbcrypt -ldbghelp -lm \
     -o "$output/windows_engine_probe.exe"
