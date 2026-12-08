@@ -1,15 +1,13 @@
 namespace PgInline;
 
-/// <summary>A named native PostgreSQL statement owned by the opening session.
-/// PostgreSQL owns parsing, planning and dependency invalidation. Rebind values
-/// without reparsing; dispose to release the server-side statement.</summary>
-public sealed class PgPreparedStatement : IDisposable
+/// <summary>A named native PostgreSQL statement owned by the opening session.</summary>
+public sealed class PgPreparedStatement : IDisposable, IAsyncDisposable
 {
     private readonly PgInline _owner;
     private readonly string _name;
     private readonly uint[] _types;
     private readonly object _gate = new();
-    private bool _disposed;
+    private Task? _closeTask;
 
     internal PgPreparedStatement(PgInline owner, string name, uint[] types)
     {
@@ -21,25 +19,39 @@ public sealed class PgPreparedStatement : IDisposable
 
     public IReadOnlyList<uint> ParameterTypeOids { get; }
 
-    public PgResult Query(params PgParameter[] parameters)
+    public PgResult Query(params PgParameter[] parameters) => QueryAsync(default, parameters).GetAwaiter().GetResult();
+    public Task<PgResult> QueryAsync(PgCommandOptions options = default, params PgParameter[] parameters)
     {
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            return _owner.ExecutePrepared(_name, _types, parameters);
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            return _owner.ExecutePreparedAsync(_name, _types, parameters, options);
+        }
+    }
+    public long? Execute(params PgParameter[] parameters) => Query(parameters).AffectedRows;
+    public T Scalar<T>(params PgParameter[] parameters) => Query(parameters).Get<T>(0, 0);
+    public async Task<long?> ExecuteAsync(PgCommandOptions options = default, params PgParameter[] parameters) =>
+        (await QueryAsync(options, parameters).ConfigureAwait(false)).AffectedRows;
+    public async Task<T> ScalarAsync<T>(PgCommandOptions options = default, params PgParameter[] parameters) =>
+        (await QueryAsync(options, parameters).ConfigureAwait(false)).Get<T>(0, 0);
+
+    public PgRowReader OpenReader(params PgParameter[] parameters) => OpenReaderAsync(default, parameters).GetAwaiter().GetResult();
+    public Task<PgRowReader> OpenReaderAsync(PgCommandOptions options = default, params PgParameter[] parameters)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            return _owner.StartReaderAsync(PgInline.PreparedPacket(_name, _types, parameters), options);
         }
     }
 
-    public long? Execute(params PgParameter[] parameters) => Query(parameters).AffectedRows;
-    public T Scalar<T>(params PgParameter[] parameters) => Query(parameters).Get<T>(0, 0);
-
-    public void Dispose()
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+    public ValueTask DisposeAsync()
     {
         lock (_gate)
         {
-            if (_disposed) return;
-            _disposed = true;
-            _owner.ClosePrepared(_name);
+            _closeTask ??= _owner.ClosePreparedAsync(_name);
+            return new ValueTask(_closeTask);
         }
     }
 }

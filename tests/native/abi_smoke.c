@@ -8,10 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 static void check(int ok, const char *message)
 {
@@ -64,6 +66,28 @@ static void check_parse_error(pginline_buffer out)
         pos += 1 + n;
     }
     check(errors == 1 && ready == 1, "Expected exactly one ErrorResponse and terminal ReadyForQuery");
+}
+
+struct stream_probe {
+    pthread_t caller;
+    size_t bytes;
+};
+static int32_t count_stream(void *context, const uint8_t *bytes, size_t count)
+{
+    struct stream_probe *probe = context;
+    check(pthread_equal(probe->caller, pthread_self()), "Callback ran on the private PostgreSQL worker");
+    check(bytes != NULL && count > 0 && count <= 64u * 1024u, "Invalid native streaming chunk");
+    probe->bytes += count;
+    return 0;
+}
+
+static void *cancel_after_delay(void *context)
+{
+    uint64_t id = *(const uint64_t *)context;
+    struct timespec delay = {0, 150000000};
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+    pginline_cancel(id);
+    return NULL;
 }
 
 static void host_handler(int signo) { (void)signo; }
@@ -277,6 +301,41 @@ int main(int argc, char **argv)
     check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Native binary Bind did not return 42");
     pginline_free(out.data);
     puts("PASS: extended-frame-validation");
+    const char large_sql[] = "SELECT repeat('x', 17 * 1024 * 1024)";
+    uint8_t stream_input[sizeof(large_sql) + 5];
+    uint32_t stream_len = sizeof(large_sql) + 4;
+    stream_input[0] = 'Q'; stream_input[1] = stream_len >> 24; stream_input[2] = stream_len >> 16;
+    stream_input[3] = stream_len >> 8; stream_input[4] = stream_len;
+    memcpy(stream_input + 5, large_sql, sizeof(large_sql));
+    struct stream_probe stream = {.caller = pthread_self()};
+    uint8_t ready = 0;
+    rc = pginline_exchange_stream(stream_input, sizeof(stream_input), 0, count_stream, &stream, &ready, &out);
+    ok(rc, out);
+    check(stream.bytes > 16u * 1024u * 1024u && ready == 'I' && !out.data && !out.length,
+          "Native stream was truncated or buffered");
+    puts("PASS: native-stream-transport");
+    const char slow_sql[] = "SELECT pg_sleep(10)";
+    uint8_t slow_input[sizeof(slow_sql) + 5];
+    uint32_t slow_len = sizeof(slow_sql) + 4;
+    slow_input[0] = 'Q'; slow_input[1] = slow_len >> 24; slow_input[2] = slow_len >> 16;
+    slow_input[3] = slow_len >> 8; slow_input[4] = slow_len;
+    memcpy(slow_input + 5, slow_sql, sizeof(slow_sql));
+    uint64_t request_id = 42;
+    pthread_t canceller;
+    check(pthread_create(&canceller, NULL, cancel_after_delay, &request_id) == 0, "Cannot create cancellation caller");
+    rc = pginline_exchange_controlled(slow_input, sizeof(slow_input), request_id, &out);
+    check(pthread_join(canceller, NULL) == 0, "Cannot join cancellation caller");
+    ok(rc, out);
+    check(out.data && memmem(out.data, out.length, "C57014", 7), "Native cancellation did not return SQLSTATE 57014");
+    pginline_free(out.data);
+    /* A late cancel of request 42 must not affect 43. */
+    pginline_cancel(request_id);
+    rc = pginline_exchange_controlled(extended, sizeof(extended), request_id + 1, &out);
+    ok(rc, out);
+    check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Late cancellation affected the next request");
+    pginline_free(out.data);
+    check_host();
+    puts("PASS: native-request-cancellation");
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();

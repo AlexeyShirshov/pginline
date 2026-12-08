@@ -7,7 +7,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 4, $"Unexpected native ABI version: {version}");
+        Require(version == 5, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)
@@ -137,6 +137,7 @@ internal static class Program
         Console.WriteLine("PASS: managed-diagnostic-lifetime");
 
         ParameterSmoke.Run(db);
+        LifecycleSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
 
         // A different managed task must continue relative I/O while the native
         // worker performs queries. The same opening thread also checks cwd.
@@ -177,9 +178,16 @@ internal static class Program
         }
 
         probe.Capture("after-query");
-        // Dispose from another caller thread; buffered results remain valid.
+        // Dispose with an outstanding reader (backpressured producer) and
+        // accepted buffered work. The native lifetime must close without hanging.
+        var accepted = db.QueryAsync("SELECT 17", CancellationToken.None);
+        var abandoned = db.OpenReader("SELECT generate_series(1, 2000000)");
+        Require(abandoned.Read(), "Expected an active reader before shutdown.");
         Task.Factory.StartNew(db.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning,
-            TaskScheduler.Default).GetAwaiter().GetResult();
+            TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult();
+        Require(accepted.GetAwaiter().GetResult().Get<int>(0, 0) == 17, "Accepted queued work was lost.");
+        abandoned.Dispose();
+        Console.WriteLine("PASS: pending-disposal");
         Require(result.Rows[0][0] == "42" && result.Get<int>(0, 0) == 42, "Buffered result lifetime was lost during disposal.");
         db.Dispose();
         ExpectFailure<ObjectDisposedException>(() => db.Query("SELECT 1"));

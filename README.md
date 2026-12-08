@@ -2,7 +2,7 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 preview (0.1.3). Not production-ready.
+**Status:** Experimental Linux x64 preview (0.1.4). Not production-ready.
 
 ## Requirements
 
@@ -52,9 +52,32 @@ catch (PgSqlException ex)
 }
 ```
 
+## Transactions and async streaming
+
+~~~csharp
+await using (var tx = await db.BeginTransactionAsync())
+{
+    await tx.SavepointAsync("before_insert");
+    await tx.ExecuteAsync("INSERT INTO example VALUES ($1) ON CONFLICT DO NOTHING",
+        default, PgParameter.Int32(43));
+    await tx.CommitAsync();
+}
+
+await using (var reader = await db.OpenReaderAsync("SELECT id FROM example ORDER BY id"))
+{
+    while (await reader.ReadAsync())
+        Console.WriteLine(reader.Get<int>(0));
+}
+
+var options = new PgCommandOptions(Timeout: TimeSpan.FromSeconds(5));
+var count = await db.ScalarAsync<long>("SELECT count(*) FROM example", options);
+~~~
+
+See [transactions, async and streaming](docs/transactions-async-streaming.md) for session ownership, cooperative cancellation, timeouts, multiple results and disposal.
+
 ## Current limitations
 
-One native engine lifetime and one shared session per process. Synchronous calls from different managed threads are serialized on a dedicated native worker; transactions belong to the shared session, not a caller thread. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, async/cancellation, streaming, binary result sets, batches and arbitrary extensions are future work. Simple queries retain their text rows; positional typed bindings and native prepared statements return buffered rows with PostgreSQL metadata and typed getters. Requests/responses are bounded to 16 MiB. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
+One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level streaming, binary result sets, COPY, ordered parameterized batches and arbitrary extensions are future work. Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
 See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
 
@@ -65,8 +88,8 @@ See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/ma
 ```bash
 bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
 bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.3 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.3
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.4 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.4
 ```
 
 ## License
