@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# A native Windows test host exercises private file ownership and real
+# PostgreSQL seed copies. initdb/postgres/pg_controldata are build/test tools
+# only; this does not assert the unfinished in-process Windows provider.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+[[ $# == 1 ]] || { echo "Usage: $0 windows-build-directory" >&2; exit 2; }
+build="$(realpath "$1")"
+app="$build/windows_port_smoke.exe"
+bin="$build/pglite-rs/native/out/install/bin"
+test -x "$app"
+export PATH="$bin:$PATH"
+export LC_ALL=C LANG=C TZ=UTC
+fixture="$(mktemp -d "$build/port-smoke.XXXXXX")"
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture"; else echo "Windows port failure evidence: $fixture" >&2; fi' EXIT
+mkdir -p "$fixture/host" "$fixture/other-host" "$fixture/engine/nested"
+win_path() { cygpath -aw "$1"; }
+(
+    cd "$fixture/host"
+    "$app" --files "$(win_path "$fixture/engine")" "$(win_path "$fixture/other-host")"
+)
+test -f "$fixture/engine/nested/after-host-cwd-change.txt"
+test -f "$fixture/engine/nested/engine-fd.bin"
+test ! -e "$fixture/host/after-host-cwd-change.txt"
+test ! -e "$fixture/other-host/after-host-cwd-change.txt"
+[[ "$(cat "$fixture/host/host-fd.bin")" == 'host!' ]]
+[[ "$(cat "$fixture/host/host-handle.bin")" == 'host!' ]]
+# The open/dup/close probe deliberately leaves a duplicate descriptor and a
+# native handle pending; cleanup must release both, not the caller's files.
+mv "$fixture/engine/nested/engine-fd.bin" "$fixture/engine/nested/engine-fd-moved.bin"
+mv "$fixture/engine/nested/after-host-cwd-change.txt" "$fixture/engine/nested/after-moved.txt"
+
+"$bin/initdb.exe" --encoding=UTF8 --locale=C --locale-provider=libc --auth=trust \
+    -U postgres -D "$(win_path "$fixture/pristine")" > "$build/initdb.log" 2>&1
+control_id() {
+    local path="$1" evidence="$2"
+    "$bin/pg_controldata.exe" "$(win_path "$path")" > "$evidence" 2>&1
+    if grep -Eiq 'warning|error|invalid CRC' "$evidence"; then cat "$evidence" >&2; return 1; fi
+    sed -n 's/^Database system identifier:[[:space:]]*//p' "$evidence" | tr -d '\r'
+}
+original="$(control_id "$fixture/pristine" "$build/original-control.log")"
+[[ "$original" =~ ^[0-9]+$ ]]
+original_hash="$(sha256sum "$fixture/pristine/global/pg_control" | awk '{print $1}')"
+for name in 'seed copy A' 'seed copy B'; do
+    cp -a "$fixture/pristine" "$fixture/$name"
+    printf '1' > "$fixture/$name/.pginline-seed-copy"
+    "$app" --prepare "$(win_path "$fixture/$name")"
+    rm "$fixture/$name/.pginline-seed-copy"
+done
+first="$(control_id "$fixture/seed copy A" "$build/first-control.log")"
+second="$(control_id "$fixture/seed copy B" "$build/second-control.log")"
+[[ "$first" =~ ^[0-9]+$ && "$second" =~ ^[0-9]+$ ]]
+[[ "$first" != "$second" && "$first" != "$original" && "$second" != "$original" ]]
+echo "PASS: windows-independent-seed-identities"
+
+# Prove the seed control/WAL rewrite is accepted by the exact matching
+# PostgreSQL standalone backend, rather than merely reading changed bytes.
+# This external executable is deliberately test-only and NOT the provider.
+printf "CREATE TABLE port_probe(id int primary key);\n\nINSERT INTO port_probe VALUES(42);\n\n" |
+    "$bin/postgres.exe" --single -j -D "$(win_path "$fixture/seed copy A")" postgres > "$build/seed-write.log" 2>&1
+# -j uses two newlines as command delimiter; issue one command in a fresh
+# standalone process below. Never interpret a SQL error as a successful test.
+printf "SELECT 'PGINLINE_PORT_SQL_RESULT_' || (id + 1)::text AS probe FROM port_probe;\n\n" |
+    "$bin/postgres.exe" --single -j -D "$(win_path "$fixture/seed copy A")" postgres > "$build/seed-read.log" 2>&1
+grep -q 'PGINLINE_PORT_SQL_RESULT_43' "$build/seed-read.log"
+if grep -Eiq '(^|[[:space:]])(ERROR|FATAL|PANIC):' "$build/seed-write.log" "$build/seed-read.log"; then
+    cat "$build/seed-write.log" "$build/seed-read.log" >&2; exit 1
+fi
+echo "PASS: windows-seed-postgresql-roundtrip"
+
+# Separately prove that the archive can execute actual PostgreSQL in the
+# native test host. This is intentionally NOT host-state-safe PgInline.Open.
+# Use the second independently prepared cluster.
+archive="$build/windows_engine_probe.exe"
+test -x "$archive"
+# PostgreSQL's native path routines accept forward-slash Windows paths.
+program="$(cygpath -am "$bin/postgres.exe")"
+data="$(cygpath -am "$fixture/seed copy B")"
+"$archive" write "$program" "$data" "$second" 2>&1 | tee "$build/archive-write.log"
+"$archive" read "$program" "$data" "$second" 2>&1 | tee "$build/archive-read.log"
+grep -Fx 'PASS: windows-native-archive-write' "$build/archive-write.log"
+grep -Fx 'PASS: windows-native-archive-reopen' "$build/archive-read.log"
+echo "PASS: windows-native-archive-sql"
+
+cp -a "$fixture/pristine" "$fixture/reject"
+"$app" --expect-rejected "$(win_path "$fixture/reject")"
+[[ "$(sha256sum "$fixture/reject/global/pg_control" | awk '{print $1}')" == "$original_hash" ]]
+printf '1' > "$fixture/reject/.pginline-seed-copy"
+printf 'not a private seed' > "$fixture/reject/postmaster.pid"
+"$app" --expect-rejected "$(win_path "$fixture/reject")"
+[[ "$(sha256sum "$fixture/reject/global/pg_control" | awk '{print $1}')" == "$original_hash" ]]
+rm "$fixture/reject/postmaster.pid"
+# Corrupt the stored control-file CRC input. The original seed remains intact.
+printf '\377\377\377\377' | dd of="$fixture/reject/global/pg_control" bs=1 count=4 conv=notrunc status=none
+bad_hash="$(sha256sum "$fixture/reject/global/pg_control" | awk '{print $1}')"
+"$app" --expect-rejected "$(win_path "$fixture/reject")"
+[[ "$(sha256sum "$fixture/reject/global/pg_control" | awk '{print $1}')" == "$bad_hash" ]]
+[[ "$(sha256sum "$fixture/pristine/global/pg_control" | awk '{print $1}')" == "$original_hash" ]]
+echo "PASS: windows-port-foundation"
