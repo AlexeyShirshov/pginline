@@ -96,6 +96,10 @@ public sealed partial class PgInline
                 }
                 catch (Exception cleanup) { cleanupError = cleanup; }
             }
+            if (atomic && !nested && boundaryStarted && !_failed &&
+                failedIndex == packets.Count && TransactionState == PgTransactionState.Idle &&
+                error is PgSqlException)
+                rollback = PgBatchRollback.RolledBack;
             if (error is OperationCanceledException && cleanupError is null &&
                 (!atomic || !boundaryStarted || rollback == PgBatchRollback.RolledBack))
                 throw;

@@ -137,6 +137,7 @@ internal static class Program
         Console.WriteLine("PASS: managed-diagnostic-lifetime");
 
         ParameterSmoke.Run(db);
+        BatchAndTypeSmoke.RunAsync(db).GetAwaiter().GetResult();
         LifecycleSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
 
         // A different managed task must continue relative I/O while the native

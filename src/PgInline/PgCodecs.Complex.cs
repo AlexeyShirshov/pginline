@@ -143,8 +143,9 @@ public static partial class PgCodecs
         reader.Finish();
         if (declared.Count != 0 && !declared.Select(static d => d.Length).SequenceEqual(dimensions))
             throw new FormatException("Array data does not match declared dimensions.");
-        return new PgArray<T>(declared.Count == 0
-            ? dimensions.Select(static length => new PgArrayDimension(length)) : declared, values);
+        IEnumerable<PgArrayDimension> shape = declared.Count == 0
+            ? dimensions.Select(static length => new PgArrayDimension(length)) : declared;
+        return new PgArray<T>(shape, values);
 
         int[] ReadLevel(int depth)
         {

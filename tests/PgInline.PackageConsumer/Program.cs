@@ -84,6 +84,19 @@ catch (TimeoutException) { }
 Require(await db.ScalarAsync<int>("SELECT 42") == 42, "Installed package did not recover after timeout.");
 Console.WriteLine("PASS: package-lifecycle-consumer");
 
+var arrayType = await db.GetTypeInfoAsync("integer[]");
+var arrayCodec = PgCodecs.Array(arrayType, PgCodecs.Int32);
+var arrayValue = PgArray<int>.Vector(3, PgValue<int>.Null, 5);
+var batch = await db.ExecuteBatchAsync(new PgBatchCommand[]
+{
+    new("SELECT $1", arrayCodec.Bind(arrayValue)),
+    new("SELECT sum(x)::bigint FROM unnest($1) AS x", arrayCodec.Bind(arrayValue))
+});
+var decodedArray = batch.Results[0].Get(0, 0, arrayCodec);
+Require(decodedArray.Rank == 1 && decodedArray.Count == 3 && !decodedArray.GetValue(2).HasValue &&
+    batch.Results[1].Get<long>(0, 0) == 8, "Installed package failed array/batch binding.");
+Console.WriteLine("PASS: package-complex-batch-consumer");
+
 if (mode == "write")
 {
     // Prove the packaged PL/pgSQL module can actually load from its relocated path.
