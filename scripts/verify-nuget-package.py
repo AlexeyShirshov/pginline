@@ -78,7 +78,10 @@ def main():
             required = {
                 native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
                 prefix + "share/postgresql/postgres.bki",
-                prefix + "lib/postgresql/plpgsql.so", "buildTransitive/PgInline.targets",
+                prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so",
+                prefix + "share/postgresql/extension/vector.control",
+                prefix + "share/postgresql/extension/vector--0.8.2.sql",
+                "notices/pgvector-LICENSE", "buildTransitive/PgInline.targets",
                 "THIRD-PARTY-NOTICES.txt", "build-info.txt",
                 "notices/upstream.lock", "notices/postgresql-COPYRIGHT",
                 "notices/pglite-rs-LICENSE", "notices/PgInline-LICENSE",

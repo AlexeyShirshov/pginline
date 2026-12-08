@@ -80,11 +80,17 @@ cmake -S "$root/native" -B "$output/bridge" -DCMAKE_BUILD_TYPE=Release \
     -DPGINLINE_ENGINE_SOURCE="$upstream/postgres-pglite" -DPGINLINE_ENGINE_BUILD="$engine/build"
 cmake --build "$output/bridge" --parallel
 
+# Compile the pinned extension against the exact configured backend headers.
+# No system pg_config, PostgreSQL installation, or host-specific -march=native.
+checkout_pinned "$PGVECTOR_REPOSITORY" "$PGVECTOR_REVISION" "$output/pgvector"
+bash "$root/scripts/build-pgvector-linux-x64.sh" "$output"
+
 # Preserve the source/patch provenance used to stage the redistributable runtime.
 mkdir "$output/notices"
 cp "$upstream/LICENSE" "$output/notices/pglite-rs-LICENSE"
 cp "$upstream/postgres-pglite/COPYRIGHT" "$output/notices/postgresql-COPYRIGHT"
 cp "$root/LICENSE" "$output/notices/PgInline-LICENSE"
+cp "$output/pgvector/LICENSE" "$output/notices/pgvector-LICENSE"
 {
     cat "$root/native/upstream.lock"
     printf '\nBuild tools:\n'
@@ -102,6 +108,8 @@ cp "$root/LICENSE" "$output/notices/PgInline-LICENSE"
     printf '\nEngine:\n'
     "$runtime/bin/postgres" --version
     sha256sum "$output/bridge/libpginline.so"
+    printf '\npgvector extension:\n'
+    sha256sum "$output/extension/vector.so"
 } > "$output/build-info.txt"
 
 bash "$root/scripts/stage-runtime-linux-x64.sh" "$output"
