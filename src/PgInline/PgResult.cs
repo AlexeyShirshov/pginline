@@ -13,12 +13,12 @@ public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<strin
 
     internal static long? ParseAffectedRows(string commandTag)
     {
-            int first = commandTag.IndexOf(' ');
-            if (first < 0) return null;
-            string operation = commandTag[..first];
-            if (operation is not ("INSERT" or "UPDATE" or "DELETE" or "MERGE" or "COPY")) return null;
-            return long.TryParse(commandTag.AsSpan(commandTag.LastIndexOf(' ') + 1),
-                NumberStyles.None, CultureInfo.InvariantCulture, out long count) ? count : null;
+        int first = commandTag.IndexOf(' ');
+        if (first < 0) return null;
+        string operation = commandTag[..first];
+        if (operation is not ("INSERT" or "UPDATE" or "DELETE" or "MERGE" or "COPY")) return null;
+        return long.TryParse(commandTag.AsSpan(commandTag.LastIndexOf(' ') + 1),
+            NumberStyles.None, CultureInfo.InvariantCulture, out long count) ? count : null;
     }
 
     public bool IsNull(int row, int ordinal) => Rows[row][ordinal] is null;

@@ -56,6 +56,34 @@ Require(db.Scalar<Guid>("SELECT $1", PgParameter.Uuid(Guid.Empty)) == Guid.Empty
         "Installed package failed binary UUID binding.");
 Console.WriteLine("PASS: package-parameterized-consumer");
 
+await using (var transaction = await db.BeginTransactionAsync())
+{
+    await transaction.SavepointAsync("package_savepoint");
+    await transaction.ExecuteAsync("INSERT INTO package_probe VALUES ($1)",
+        default, PgParameter.Int32(100));
+    await transaction.RollbackToAsync("package_savepoint");
+    await transaction.ReleaseAsync("package_savepoint");
+    await transaction.CommitAsync();
+}
+Require(await db.ScalarAsync<long>("SELECT count(*) FROM package_probe WHERE id=100") == 0,
+    "Installed package failed savepoint rollback.");
+await using (var stream = await db.OpenReaderAsync("SELECT generate_series(1, 3); SELECT 42 AS answer"))
+{
+    for (int i = 1; i <= 3; i++)
+        Require(await stream.ReadAsync() && stream.Get<int>(0) == i, "Installed package failed streaming read.");
+    Require(!await stream.ReadAsync() && await stream.NextResultAsync() &&
+        await stream.ReadAsync() && stream.Get<int>(0) == 42 &&
+        !await stream.ReadAsync() && !await stream.NextResultAsync(), "Installed package failed multiple result sets.");
+}
+try
+{
+    await db.QueryAsync("SELECT pg_sleep(20)", new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(150)));
+    throw new InvalidOperationException("Expected a native command timeout.");
+}
+catch (TimeoutException) { }
+Require(await db.ScalarAsync<int>("SELECT 42") == 42, "Installed package did not recover after timeout.");
+Console.WriteLine("PASS: package-lifecycle-consumer");
+
 if (mode == "write")
 {
     // Prove the packaged PL/pgSQL module can actually load from its relocated path.

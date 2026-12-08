@@ -93,7 +93,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             var reader = (PgRowReader)GCHandle.FromIntPtr(context).Target!;
             while (count != 0 && !reader._discardToken.IsCancellationRequested)
             {
-                int n = (int)Math.Min(count, (nuint)(64 * 1024));
+                int n = count > (nuint)(64 * 1024) ? 64 * 1024 : checked((int)count);
                 byte[] chunk = new ReadOnlySpan<byte>(bytes, n).ToArray();
                 try
                 {
@@ -281,7 +281,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     {
         if (length != 1) throw new InvalidDataException("Invalid ReadyForQuery length.");
         byte[] status = await BodyAsync(length).ConfigureAwait(false);
-        if (status[0] is not ((byte)'I' or (byte)'T' or (byte)'E'))
+        if (status[0] != (byte)'I' && status[0] != (byte)'T' && status[0] != (byte)'E')
             throw new InvalidDataException("Invalid ReadyForQuery state.");
         await FinishAsync().ConfigureAwait(false);
     }
@@ -321,10 +321,11 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
                 if (!_channel.Reader.TryRead(out _chunk)) continue;
                 _chunkOffset = 0;
             }
-            int n = Math.Min(count, _chunk.Length - _chunkOffset);
+            var chunk = _chunk!;
+            int n = Math.Min(count, chunk.Length - _chunkOffset);
             if (copy)
             {
-                _chunk.AsMemory(_chunkOffset, n).CopyTo(destination);
+                chunk.AsMemory(_chunkOffset, n).CopyTo(destination);
                 destination = destination[n..];
             }
             _chunkOffset += n;

@@ -208,7 +208,7 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_closeTask is not null && cleanup) return Task.CompletedTask;
+            if (cleanup && (_closeTask is not null || !OwnsTransaction(transaction))) return Task.CompletedTask;
             ObjectDisposedException.ThrowIf(_closeTask is not null, this);
             EnsureNoReader();
             return _dispatch.Enqueue(() =>
@@ -270,8 +270,9 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
     private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default)
     {
         options.CancellationToken.ThrowIfCancellationRequested();
-        using var control = new CommandControl(checked(++_nextRequest), options);
-        ulong requestId = _nextRequest;
+        ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
+            ? checked(++_nextRequest) : 0;
+        using var control = new CommandControl(requestId, options);
         fixed (byte* input = packet)
         {
             int rc = NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out var output);
@@ -339,26 +340,30 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
             EnsureUsable();
             if (transaction is not null) EnsureTransaction(transaction);
             reader.Token.ThrowIfCancellationRequested();
-            using var control = new CommandControl(checked(++_nextRequest),
+            var control = new CommandControl(checked(++_nextRequest),
                 options with { CancellationToken = reader.Token }, reader.StopOutput);
-            var handle = GCHandle.Alloc(reader);
             try
             {
-                fixed (byte* input = packet)
+                var handle = GCHandle.Alloc(reader);
+                try
                 {
-                    int rc = NativeMethods.ExchangeStream(input, (nuint)packet.Length, _nextRequest,
-                        &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
-                    try
+                    fixed (byte* input = packet)
                     {
-                        if (rc != 0 && rc != 1) Fail();
-                        CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
-                        SetState((PgTransactionState)ready);
-                        failure = control.CancellationError();
+                        int rc = NativeMethods.ExchangeStream(input, (nuint)packet.Length, _nextRequest,
+                            &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
+                        try
+                        {
+                            if (rc != 0 && rc != 1) Fail();
+                            CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
+                            SetState((PgTransactionState)ready);
+                        }
+                        finally { NativeMethods.Free(output.Data); }
                     }
-                    finally { NativeMethods.Free(output.Data); }
                 }
+                finally { handle.Free(); }
             }
-            finally { handle.Free(); }
+            finally { control.Dispose(); }
+            failure = control.CancellationError();
         }
         catch (Exception ex) { failure = ex; }
         finally { reader.CompleteProducer(failure); }
@@ -381,11 +386,22 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
             if (_closeTask is null)
             {
                 // A suspended consumer must not leave the producer blocked.
-                _reader?.Abort();
-                _closeTask = _dispatch.Enqueue(() => { CloseCore(); return true; });
+                var reader = _reader;
+                reader?.Abort();
+                Task close = _dispatch.Enqueue(() => { CloseCore(); return true; });
                 _dispatch.Complete();
+                _closeTask = CloseAndReleaseReaderAsync(close, reader);
             }
             return new ValueTask(_closeTask);
+        }
+    }
+
+    private static async Task CloseAndReleaseReaderAsync(Task close, PgRowReader? reader)
+    {
+        try { await close.ConfigureAwait(false); }
+        finally
+        {
+            if (reader is not null) await reader.DisposeAsync().ConfigureAwait(false);
         }
     }
 

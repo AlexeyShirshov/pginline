@@ -17,12 +17,13 @@ public sealed class PgTransaction : IDisposable, IAsyncDisposable
     public PgIsolationLevel IsolationLevel { get; }
     public bool ReadOnly { get; }
     public bool IsCompleted => !_owner.OwnsTransaction(this);
-    public PgTransactionState State => IsCompleted ? PgTransactionState.Idle : _owner.TransactionState;
+    public PgTransactionState State => IsCompleted && _owner.TransactionState != PgTransactionState.Unavailable
+        ? PgTransactionState.Idle : _owner.TransactionState;
 
     public PgResult Query(string sql, params PgParameter[] parameters) =>
         QueryAsync(sql, default, parameters).GetAwaiter().GetResult();
     public Task<PgResult> QueryAsync(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
-        _owner.TransactionQueryAsync(this, sql, options, parameters);
+        _owner.TransactionQueryAsync(this, sql, options, parameters ?? throw new ArgumentNullException(nameof(parameters)));
     public long? Execute(string sql, params PgParameter[] parameters) => Query(sql, parameters).AffectedRows;
     public async Task<long?> ExecuteAsync(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
         (await QueryAsync(sql, options, parameters).ConfigureAwait(false)).AffectedRows;

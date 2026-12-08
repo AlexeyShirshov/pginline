@@ -279,13 +279,17 @@
     },
     {
       "id": "transactions",
-      "capability": "Transaction state, isolation, commit/rollback, savepoints, lock behavior",
+      "capability": "Single shared-session transaction objects, native ReadyForQuery state, isolation, commit/rollback, savepoints and disposal",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/12"
       ],
-      "markers": [],
+      "markers": [
+        "transaction-savepoints",
+        "transaction-state",
+        "transaction-rollback"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDialect.cs",
         "src/nextorm.core/DataContext/Roles/ITransactionManager.cs"
@@ -293,28 +297,37 @@
     },
     {
       "id": "async",
-      "capability": "Async scheduling, active cancellation, timeout, disposal",
+      "capability": "FIFO sync/async dispatch, queued cancellation, request-scoped cooperative running cancellation and timeout, recovery and pending disposal (JIT)",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/30",
         "https://github.com/AlexeyShirshov/pginline/issues/13"
       ],
-      "markers": [],
+      "markers": [
+        "async-fifo-queued-cancel",
+        "active-cancel-timeout",
+        "pending-disposal"
+      ],
       "sources": [
         "src/nextorm.core/DataContext/Roles/Queries/IQueryExecutor.cs"
       ]
     },
     {
       "id": "streaming",
-      "capability": "Sequential reader, multiple results, LOB and JSON/CSV streaming",
+      "capability": "Sequential typed rows, multiple simple-query result sets, bounded native/managed transport, large text/bytea fields, drain and cancel (COPY/field-level streaming separate)",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/10",
         "https://github.com/AlexeyShirshov/pginline/issues/15"
       ],
-      "markers": [],
+      "markers": [
+        "streaming-large-results",
+        "streaming-multiple-drain",
+        "streaming-cancel",
+        "native-stream-transport"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.postgres/PostgresCopyExtensions.cs"
