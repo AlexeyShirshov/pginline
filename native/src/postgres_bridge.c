@@ -51,10 +51,58 @@ static char *backend_argv[48];
 /* Incrementally verify the streamed response's actual message boundaries.
  * No payload is accumulated in native bridge memory for the streaming path. */
 static pginline_write_callback stream_writer;
-static void *stream_context;
 static uint8_t stream_header[5], stream_ready;
 static size_t stream_header_size, stream_remaining;
 static int stream_invalid;
+
+/* The native worker must never enter managed code: its cwd/fd table and
+ * PostgreSQL interrupt state are private. Pass bytes across a fixed native
+ * ring to the synchronous interop caller, which invokes the writer. */
+#define STREAM_RING_SIZE (256u * 1024u)
+static uint8_t stream_ring[STREAM_RING_SIZE];
+static pthread_mutex_t stream_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stream_changed = PTHREAD_COND_INITIALIZER;
+static size_t ring_read, ring_count;
+static bool ring_done, ring_failed;
+
+static void reset_ring(void)
+{
+    pthread_mutex_lock(&stream_lock);
+    ring_read = ring_count = 0;
+    ring_done = ring_failed = false;
+    pthread_mutex_unlock(&stream_lock);
+}
+
+static int publish_stream(const uint8_t *bytes, size_t count)
+{
+    pthread_mutex_lock(&stream_lock);
+    while (count) {
+        while (ring_count == STREAM_RING_SIZE && !ring_failed)
+            pthread_cond_wait(&stream_changed, &stream_lock);
+        if (ring_failed) {
+            pthread_mutex_unlock(&stream_lock);
+            return -1;
+        }
+        size_t write_pos = (ring_read + ring_count) % STREAM_RING_SIZE;
+        size_t n = STREAM_RING_SIZE - ring_count;
+        if (n > STREAM_RING_SIZE - write_pos) n = STREAM_RING_SIZE - write_pos;
+        if (n > count) n = count;
+        memcpy(stream_ring + write_pos, bytes, n);
+        ring_count += n;
+        bytes += n; count -= n;
+        pthread_cond_broadcast(&stream_changed);
+    }
+    pthread_mutex_unlock(&stream_lock);
+    return 0;
+}
+
+static void finish_ring(void)
+{
+    pthread_mutex_lock(&stream_lock);
+    ring_done = true;
+    pthread_cond_broadcast(&stream_changed);
+    pthread_mutex_unlock(&stream_lock);
+}
 static int scan_stream(const uint8_t *bytes, size_t length)
 {
     while (length) {
@@ -103,7 +151,7 @@ static ssize_t send_bytes(void *buffer, size_t count)
 {
     if (stream_writer) {
         if (stream_invalid || !scan_stream(buffer, count) ||
-            stream_writer(stream_context, buffer, count)) {
+            publish_stream(buffer, count)) {
             stream_invalid = 1;
             return -1;
         }
@@ -352,16 +400,16 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
 
 static int32_t exchange_engine(const uint8_t *input, size_t length,
                                uint64_t request_id, pginline_write_callback writer,
-                               void *context, uint8_t *ready, pginline_buffer *out)
+                               uint8_t *ready, pginline_buffer *out)
 {
     pginline_clear_diagnostics();
-    stream_writer = writer; stream_context = context;
+    stream_writer = writer;
     begin_exchange(input, length);
     pginline_cancel_begin(request_id);
     int rc = pgl_native_call(query_call, 0, NULL);
     pginline_cancel_end();
     end_exchange();
-    stream_writer = NULL; stream_context = NULL;
+    stream_writer = NULL;
     if (rc == CALL_LIMIT)
         return fail(out, PGINLINE_RESPONSE_LIMIT, "PostgreSQL response exceeded the 16 MiB buffer limit");
     if (stream_invalid)
@@ -442,7 +490,8 @@ static void *worker_main(void *unused)
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
             case OP_EXCHANGE:
                 rc = exchange_engine(req.input, req.length, req.request_id,
-                                     req.writer, req.context, req.ready, req.out);
+                                     req.writer, req.ready, req.out);
+                if (req.writer) finish_ring();
                 break;
             case OP_CLOSE: rc = close_engine(req.out); break;
             case OP_STOP: break;
@@ -466,6 +515,52 @@ static int32_t submit(struct request req)
     int32_t result = slot.result;
     pthread_mutex_unlock(&work_lock); return result;
 }
+/* api_lock is held by the interop caller throughout. There is only one
+ * producer (engine worker) and one consumer (this calling thread). */
+static int32_t submit_stream(struct request req)
+{
+    reset_ring();
+    pthread_mutex_lock(&work_lock);
+    slot = req; finished = false; pending = true;
+    pthread_cond_broadcast(&work_changed);
+    pthread_mutex_unlock(&work_lock);
+
+    uint8_t chunk[64u * 1024u];
+    bool callback_failed = false;
+    pthread_mutex_lock(&stream_lock);
+    for (;;) {
+        while (!ring_count && !ring_done)
+            pthread_cond_wait(&stream_changed, &stream_lock);
+        if (!ring_count && ring_done) break;
+        size_t n = ring_count;
+        if (n > sizeof(chunk)) n = sizeof(chunk);
+        if (n > STREAM_RING_SIZE - ring_read) n = STREAM_RING_SIZE - ring_read;
+        memcpy(chunk, stream_ring + ring_read, n);
+        ring_read = (ring_read + n) % STREAM_RING_SIZE;
+        ring_count -= n;
+        pthread_cond_broadcast(&stream_changed);
+        pthread_mutex_unlock(&stream_lock);
+        int rc = req.writer(req.context, chunk, n);
+        pthread_mutex_lock(&stream_lock);
+        if (rc) {
+            callback_failed = true;
+            ring_failed = true;
+            ring_count = 0;
+            pthread_cond_broadcast(&stream_changed);
+            while (!ring_done) pthread_cond_wait(&stream_changed, &stream_lock);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&stream_lock);
+    pthread_mutex_lock(&work_lock);
+    while (!finished) pthread_cond_wait(&work_changed, &work_lock);
+    int32_t result = slot.result;
+    pthread_mutex_unlock(&work_lock);
+    if (callback_failed && result == PGINLINE_OK)
+        return fail(req.out, PGINLINE_ENGINE_FAILED, "Streaming consumer rejected response bytes");
+    return result;
+}
+
 static void join_worker(void) { pthread_join(worker, NULL); worker_created = false; }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir,
@@ -604,8 +699,9 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
     else {
-        rc = submit((struct request){.op = OP_EXCHANGE, .input = input, .length = length,
-            .request_id = request_id, .writer = writer, .context = context, .ready = ready, .out = out});
+        struct request req = {.op = OP_EXCHANGE, .input = input, .length = length,
+            .request_id = request_id, .writer = writer, .context = context, .ready = ready, .out = out};
+        rc = writer ? submit_stream(req) : submit(req);
         if (rc != PGINLINE_OK) state = 2;
     }
     pthread_mutex_unlock(&api_lock); return rc;

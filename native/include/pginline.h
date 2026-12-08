@@ -66,10 +66,11 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
 /* Controlled exchanges use a monotonically increasing, nonzero request ID.
  * Cancel is lock-free and may be called before/during that exact request;
  * it is cooperative, not proof that SQL did not commit. ID 0 disables it.
- * A stream callback runs synchronously on the engine worker, borrows bytes
+ * A stream callback runs synchronously on the interop calling thread, borrows bytes
  * only during invocation, and must not reenter PgInline or throw/unwind.
  * Return 0 after consuming (or deliberately discarding) bytes; nonzero
- * poisons the lifetime. Successful streaming returns ReadyForQuery status
+ * poisons the lifetime. A bounded native ring isolates the engine worker.
+ * Successful streaming returns ReadyForQuery status
  * separately and has no whole-result buffer. Diagnostic ownership is unchanged. */
 typedef int32_t (PGINLINE_CALL *pginline_write_callback)(void *context,
                                                         const uint8_t *bytes, size_t length);
