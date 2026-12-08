@@ -4,21 +4,27 @@ using PgInline.Interop;
 
 namespace PgInline;
 
-/// <summary>Experimental embedded PostgreSQL session. All synchronous operations
-/// are serialized onto one private native worker, regardless of calling thread.</summary>
-/// <remarks>Linux x64/glibc, one engine lifetime and one session per process.
-/// A transaction belongs to this shared session, not a calling thread. Native
-/// faults and unreviewed extensions remain unsafe. Do not use in production.</remarks>
-public sealed class PgInline : IDisposable
+/// <summary>One embedded PostgreSQL session. Sync and async callers share a
+/// FIFO dispatcher, which submits work to the single private native worker.</summary>
+/// <remarks>Transactions belong to the shared session. A streaming reader
+/// exclusively owns the session until consumed or disposed.</remarks>
+public sealed class PgInline : IDisposable, IAsyncDisposable
 {
     private static readonly object s_openGate = new();
     private static bool s_started;
     private readonly object _gate = new();
-    private bool _disposed;
-    private bool _failed;
+    private readonly DispatchQueue _dispatch = new();
+    private Task? _closeTask;
+    private bool _failed; // dispatcher-owned
     private long _nextStatement;
+    private ulong _nextRequest;
+    private int _transactionState = (int)PgTransactionState.Idle;
+    private PgTransaction? _transaction;
+    private PgRowReader? _reader; // reserved under _gate, including queued starts
 
     private PgInline() { }
+
+    public PgTransactionState TransactionState => (PgTransactionState)Volatile.Read(ref _transactionState);
 
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
     {
@@ -43,7 +49,6 @@ public sealed class PgInline : IDisposable
             // Argument/preparation failures do not consume the native lifetime.
             // Once native startup is attempted, stale backend globals cannot be reused.
             s_started = true;
-            var db = new PgInline();
             int rc = NativeMethods.Open(dataPath, runtimePath, out var output);
             try
             {
@@ -53,151 +58,343 @@ public sealed class PgInline : IDisposable
             {
                 NativeMethods.Free(output.Data);
             }
-            return db;
-        }
-    }
-
-    public void Execute(string sql) => _ = Query(sql);
-
-    public void Execute(string sql, params PgParameter[] parameters) => _ = Query(sql, parameters);
-
-    /// <summary>One simple-query exchange; preserves the original text-row API.</summary>
-    public PgResult Query(string sql)
-    {
-        lock (_gate)
-        {
-            EnsureUsable();
-            return Exchange(WireRequest.Simple(sql), ReplyKind.Query).Result;
-        }
-    }
-
-    /// <summary>Parse, bind, describe and execute one statement using native positional parameters.</summary>
-    public PgResult Query(string sql, params PgParameter[] parameters)
-    {
-        lock (_gate)
-        {
-            EnsureUsable();
-            return Exchange(WireRequest.Query(sql, parameters), ReplyKind.Query).Result;
-        }
-    }
-
-    /// <summary>Return the affected-row count for a DML command, or null if not supplied.</summary>
-    public long? ExecuteNonQuery(string sql, params PgParameter[] parameters) =>
-        Query(sql, parameters).AffectedRows;
-
-    public T Scalar<T>(string sql, params PgParameter[] parameters) =>
-        Query(sql, parameters).Get<T>(0, 0);
-
-    /// <summary>Prepare a named, session-owned PostgreSQL statement. Empty types
-    /// let PostgreSQL infer all parameter types; Unknown (OID 0) allows individual inference.</summary>
-    public PgPreparedStatement Prepare(string sql, params PgType[] parameterTypes)
-    {
-        ArgumentNullException.ThrowIfNull(parameterTypes);
-        return PrepareWithOids(sql, Array.ConvertAll(parameterTypes, static t => (uint)t));
-    }
-
-    public PgPreparedStatement PrepareWithOids(string sql, params uint[] parameterTypeOids)
-    {
-        lock (_gate)
-        {
-            EnsureUsable();
-            string name = "pginline_" + checked(++_nextStatement).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            try
+            try { return new PgInline(); }
+            catch
             {
-                var reply = Exchange(WireRequest.Prepare(name, sql, parameterTypeOids), ReplyKind.Prepare);
-                return new PgPreparedStatement(this, name, reply.ParameterOids!);
-            }
-            catch (PgSqlException)
-            {
-                // Parse might have registered a name before Describe failed.
-                // PostgreSQL Close of a missing statement is also harmless.
-                _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+                _ = NativeMethods.Close(out var close);
+                NativeMethods.Free(close.Data);
                 throw;
             }
         }
     }
 
-    internal PgResult ExecutePrepared(string name, uint[] types, PgParameter[] parameters)
+    public void Execute(string sql) => _ = Query(sql);
+    public void Execute(string sql, params PgParameter[] parameters) => _ = Query(sql, parameters);
+    public PgResult Query(string sql) => QueryAsync(sql).GetAwaiter().GetResult();
+    public PgResult Query(string sql, params PgParameter[] parameters) => QueryAsync(sql, parameters).GetAwaiter().GetResult();
+    public PgResult Query(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
+        QueryAsync(sql, options, parameters).GetAwaiter().GetResult();
+
+    public Task<PgResult> QueryAsync(string sql, CancellationToken cancellationToken = default) =>
+        SubmitQuery(WireRequest.Simple(sql), new PgCommandOptions(cancellationToken));
+    public Task<PgResult> QueryAsync(string sql, params PgParameter[] parameters) =>
+        QueryAsync(sql, default(PgCommandOptions), parameters);
+    public Task<PgResult> QueryAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
+        SubmitQuery(WireRequest.Query(sql, parameters), options);
+
+    public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default) =>
+        _ = await QueryAsync(sql, cancellationToken).ConfigureAwait(false);
+    public async Task ExecuteAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
+        _ = await QueryAsync(sql, options, parameters).ConfigureAwait(false);
+
+    public long? ExecuteNonQuery(string sql, params PgParameter[] parameters) => Query(sql, parameters).AffectedRows;
+    public T Scalar<T>(string sql, params PgParameter[] parameters) => Query(sql, parameters).Get<T>(0, 0);
+    public async Task<long?> ExecuteNonQueryAsync(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
+        (await QueryAsync(sql, options, parameters).ConfigureAwait(false)).AffectedRows;
+    public async Task<T> ScalarAsync<T>(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
+        (await QueryAsync(sql, options, parameters).ConfigureAwait(false)).Get<T>(0, 0);
+
+    private Task<PgResult> SubmitQuery(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
+    {
+        options.Validate();
+        return Enqueue(() =>
+        {
+            EnsureUsable();
+            if (transaction is not null) EnsureTransaction(transaction);
+            return Exchange(packet, ReplyKind.Query, options).Result;
+        }, options.CancellationToken);
+    }
+
+    public PgPreparedStatement Prepare(string sql, params PgType[] parameterTypes) =>
+        PrepareAsync(sql, default, parameterTypes).GetAwaiter().GetResult();
+
+    public Task<PgPreparedStatement> PrepareAsync(string sql, CancellationToken cancellationToken = default, params PgType[] parameterTypes)
+    {
+        ArgumentNullException.ThrowIfNull(parameterTypes);
+        return PrepareWithOidsAsync(sql, cancellationToken, Array.ConvertAll(parameterTypes, static t => (uint)t));
+    }
+
+    public PgPreparedStatement PrepareWithOids(string sql, params uint[] parameterTypeOids) =>
+        PrepareWithOidsAsync(sql, default, parameterTypeOids).GetAwaiter().GetResult();
+
+    public Task<PgPreparedStatement> PrepareWithOidsAsync(string sql, CancellationToken cancellationToken = default, params uint[] parameterTypeOids)
+    {
+        ArgumentNullException.ThrowIfNull(parameterTypeOids);
+        var types = (uint[])parameterTypeOids.Clone();
+        return Enqueue(() =>
+        {
+            EnsureUsable();
+            string name = "pginline_" + checked(++_nextStatement).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            try
+            {
+                var reply = Exchange(WireRequest.Prepare(name, sql, types), ReplyKind.Prepare,
+                    new PgCommandOptions(cancellationToken));
+                return new PgPreparedStatement(this, name, reply.ParameterOids!);
+            }
+            catch (Exception ex) when (ex is PgSqlException or OperationCanceledException or TimeoutException)
+            {
+                if (!_failed) _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+                throw;
+            }
+        }, cancellationToken);
+    }
+
+    internal Task<PgResult> ExecutePreparedAsync(string name, uint[] types, PgParameter[] parameters, PgCommandOptions options) =>
+        SubmitQuery(PreparedPacket(name, types, parameters), options);
+
+    internal static byte[] PreparedPacket(string name, uint[] types, PgParameter[] parameters)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        if (types.Length != parameters.Length)
+            throw new ArgumentException("Incorrect prepared parameter count.", nameof(parameters));
+        for (int i = 0; i < parameters.Length; ++i)
+        {
+            ArgumentNullException.ThrowIfNull(parameters[i]);
+            if (parameters[i].TypeOid != 0 && parameters[i].TypeOid != types[i])
+                throw new ArgumentException($"Parameter {i + 1} expects PostgreSQL OID {types[i]}.", nameof(parameters));
+        }
+        return WireRequest.Bind(name, parameters);
+    }
+
+    internal Task ClosePreparedAsync(string name)
     {
         lock (_gate)
         {
-            EnsureUsable();
-            ArgumentNullException.ThrowIfNull(parameters);
-            if (types.Length != parameters.Length)
-                throw new ArgumentException("Incorrect prepared parameter count.", nameof(parameters));
-            for (int i = 0; i < parameters.Length; ++i)
+            if (_closeTask is not null) return Task.CompletedTask;
+            EnsureNoReader();
+            return _dispatch.Enqueue(() =>
             {
-                ArgumentNullException.ThrowIfNull(parameters[i]);
-                if (parameters[i].TypeOid != 0 && parameters[i].TypeOid != types[i])
-                    throw new ArgumentException($"Parameter {i + 1} expects PostgreSQL OID {types[i]}.", nameof(parameters));
-            }
-            return Exchange(WireRequest.Bind(name, parameters), ReplyKind.Query).Result;
+                if (!_failed) _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+                return true;
+            });
         }
     }
 
-    internal void ClosePrepared(string name)
+    public PgTransaction BeginTransaction(PgIsolationLevel isolation = PgIsolationLevel.ReadCommitted, bool readOnly = false) =>
+        BeginTransactionAsync(isolation, readOnly).GetAwaiter().GetResult();
+
+    public Task<PgTransaction> BeginTransactionAsync(PgIsolationLevel isolation = PgIsolationLevel.ReadCommitted,
+        bool readOnly = false, CancellationToken cancellationToken = default)
+    {
+        string level = isolation switch
+        {
+            PgIsolationLevel.ReadUncommitted => "READ UNCOMMITTED",
+            PgIsolationLevel.ReadCommitted => "READ COMMITTED",
+            PgIsolationLevel.RepeatableRead => "REPEATABLE READ",
+            PgIsolationLevel.Serializable => "SERIALIZABLE",
+            _ => throw new ArgumentOutOfRangeException(nameof(isolation))
+        };
+        return Enqueue(() =>
+        {
+            EnsureUsable();
+            if (TransactionState != PgTransactionState.Idle)
+                throw new InvalidOperationException("The shared session already has a transaction.");
+            // Transaction boundary commands accept queued cancellation only.
+            _ = Exchange(WireRequest.Simple("BEGIN ISOLATION LEVEL " + level + (readOnly ? " READ ONLY" : " READ WRITE")), ReplyKind.Query);
+            if (TransactionState != PgTransactionState.Active)
+                throw new InvalidOperationException("PostgreSQL did not begin a transaction.");
+            var transaction = new PgTransaction(this, isolation, readOnly);
+            Volatile.Write(ref _transaction, transaction);
+            return transaction;
+        }, cancellationToken);
+    }
+
+    internal bool OwnsTransaction(PgTransaction transaction) => ReferenceEquals(Volatile.Read(ref _transaction), transaction);
+    internal Task<PgResult> TransactionQueryAsync(PgTransaction transaction, string sql, PgCommandOptions options, PgParameter[] parameters) =>
+        SubmitQuery(parameters.Length == 0 ? WireRequest.Simple(sql) : WireRequest.Query(sql, parameters), options, transaction);
+
+    internal Task TransactionCommandAsync(PgTransaction transaction, string sql, bool commit, bool cleanup,
+        CancellationToken cancellationToken = default)
     {
         lock (_gate)
         {
-            // Disposing a statement after its owning session is safe.
-            if (!_disposed && !_failed)
-                _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+            if (_closeTask is not null && cleanup) return Task.CompletedTask;
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            EnsureNoReader();
+            return _dispatch.Enqueue(() =>
+            {
+                if (cleanup && (!OwnsTransaction(transaction) || _failed)) return true;
+                EnsureUsable();
+                EnsureTransaction(transaction);
+                if (commit && TransactionState == PgTransactionState.Failed)
+                    throw new InvalidOperationException("Transaction is aborted; roll back before committing.");
+                var result = Exchange(WireRequest.Simple(sql), ReplyKind.Query).Result;
+                if (commit && (result.CommandTag != "COMMIT" || TransactionState != PgTransactionState.Idle))
+                    throw new InvalidOperationException("PostgreSQL did not commit the transaction.");
+                return true;
+            }, cancellationToken);
         }
+    }
+
+    private void EnsureTransaction(PgTransaction transaction)
+    {
+        if (!OwnsTransaction(transaction))
+            throw new InvalidOperationException("This transaction is no longer active.");
+    }
+
+    private void SetState(PgTransactionState state)
+    {
+        Volatile.Write(ref _transactionState, (int)state);
+        if (state is PgTransactionState.Idle or PgTransactionState.Unavailable)
+            Volatile.Write(ref _transaction, null);
+    }
+
+    private void Fail()
+    {
+        _failed = true;
+        SetState(PgTransactionState.Unavailable);
+    }
+
+    private Task<T> Enqueue<T>(Func<T> action, CancellationToken token = default)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            EnsureNoReader();
+            return _dispatch.Enqueue(action, token);
+        }
+    }
+
+    private void EnsureNoReader()
+    {
+        if (_reader is not null)
+            throw new InvalidOperationException("Consume or dispose the active streaming reader before issuing another command.");
     }
 
     private void EnsureUsable()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_failed)
             throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
     }
 
-    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind)
+    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default)
     {
+        options.CancellationToken.ThrowIfCancellationRequested();
+        using var control = new CommandControl(checked(++_nextRequest), options);
+        ulong requestId = _nextRequest;
         fixed (byte* input = packet)
         {
-            int rc = NativeMethods.Exchange(input, (nuint)packet.Length, out var output);
+            int rc = NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out var output);
             try
             {
-                if (rc != 0 && rc != 1)
-                    _failed = true;
+                if (rc != 0 && rc != 1) Fail();
                 CheckStatus(rc, output, "Native PostgreSQL request failed");
+                WireReply reply;
                 try
                 {
-                    return WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
+                    reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
                 }
-                catch (InvalidDataException)
+                catch (InvalidDataException) { Fail(); throw; }
+                catch (NotSupportedException)
                 {
-                    _failed = true;
+                    // The native boundary is valid even if the buffered API
+                    // cannot materialize the result shape (e.g. multiple sets).
+                    var bytes = new ReadOnlySpan<byte>(output.Data, checked((int)output.Length));
+                    if (bytes.Length >= 6) SetState((PgTransactionState)bytes[^1]);
                     throw;
                 }
+                SetState(reply.State);
+                if (reply.Error is { } error) throw control.Translate(error);
+                return reply;
             }
-            finally
-            {
-                NativeMethods.Free(output.Data);
-            }
+            finally { NativeMethods.Free(output.Data); }
         }
     }
 
-    /// <summary>Wait for an executing request and close the one native lifetime.
-    /// Queued callers that arrive after disposal receive ObjectDisposedException.</summary>
-    public unsafe void Dispose()
+    public PgRowReader OpenReader(string sql) => OpenReaderAsync(sql).GetAwaiter().GetResult();
+    public PgRowReader OpenReader(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
+        OpenReaderAsync(sql, options, parameters).GetAwaiter().GetResult();
+    public Task<PgRowReader> OpenReaderAsync(string sql, CancellationToken cancellationToken = default) =>
+        StartReaderAsync(WireRequest.Simple(sql), new PgCommandOptions(cancellationToken));
+    public Task<PgRowReader> OpenReaderAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
+        StartReaderAsync(WireRequest.Query(sql, parameters), options);
+
+    internal Task<PgRowReader> StartReaderAsync(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
+    {
+        options.Validate();
+        options.CancellationToken.ThrowIfCancellationRequested();
+        PgRowReader reader;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            EnsureNoReader();
+            reader = new PgRowReader(this, options.CancellationToken);
+            _reader = reader;
+            // Do not skip the producer job on queued cancellation: it must
+            // always complete the reader and release its reservation on failure.
+            _ = _dispatch.Enqueue(() =>
+            {
+                RunStream(reader, packet, options, transaction);
+                return true;
+            });
+        }
+        return reader.InitializeAsync();
+    }
+
+    private unsafe void RunStream(PgRowReader reader, byte[] packet, PgCommandOptions options, PgTransaction? transaction)
+    {
+        Exception? failure = null;
+        try
+        {
+            EnsureUsable();
+            if (transaction is not null) EnsureTransaction(transaction);
+            reader.Token.ThrowIfCancellationRequested();
+            using var control = new CommandControl(checked(++_nextRequest),
+                options with { CancellationToken = reader.Token }, reader.StopOutput);
+            var handle = GCHandle.Alloc(reader);
+            try
+            {
+                fixed (byte* input = packet)
+                {
+                    int rc = NativeMethods.ExchangeStream(input, (nuint)packet.Length, _nextRequest,
+                        &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
+                    try
+                    {
+                        if (rc != 0 && rc != 1) Fail();
+                        CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
+                        SetState((PgTransactionState)ready);
+                        failure = control.CancellationError();
+                    }
+                    finally { NativeMethods.Free(output.Data); }
+                }
+            }
+            finally { handle.Free(); }
+        }
+        catch (Exception ex) { failure = ex; }
+        finally { reader.CompleteProducer(failure); }
+    }
+
+    internal void ReleaseReader(PgRowReader reader)
     {
         lock (_gate)
         {
-            if (_disposed)
-                return;
-            _disposed = true;
-            int rc = NativeMethods.Close(out var output);
-            try
-            {
-                CheckStatus(rc, output, "Native PostgreSQL shutdown failed");
-            }
-            finally
-            {
-                NativeMethods.Free(output.Data);
-            }
+            if (ReferenceEquals(_reader, reader)) _reader = null;
         }
+    }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_closeTask is null)
+            {
+                // A suspended consumer must not leave the producer blocked.
+                _reader?.Abort();
+                _closeTask = _dispatch.Enqueue(() => { CloseCore(); return true; });
+                _dispatch.Complete();
+            }
+            return new ValueTask(_closeTask);
+        }
+    }
+
+    private unsafe void CloseCore()
+    {
+        SetState(PgTransactionState.Unavailable);
+        int rc = NativeMethods.Close(out var output);
+        try { CheckStatus(rc, output, "Native PostgreSQL shutdown failed"); }
+        finally { NativeMethods.Free(output.Data); }
     }
 
     internal static unsafe void CheckStatus(int status, NativeBuffer output, string fallback)

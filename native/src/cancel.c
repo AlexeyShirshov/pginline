@@ -24,7 +24,7 @@ PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id)
 
 static void poll_cancel(void)
 {
-    if (!worker_id || delivered || !pginline_command_active || DoingCommandRead ||
+    if (!worker_id || delivered || !pginline_command_active ||
         InterruptHoldoffCount || QueryCancelHoldoffCount || CritSectionCount)
         return;
     if (atomic_load_explicit(&cancelled_id, memory_order_acquire) != worker_id)

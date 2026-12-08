@@ -4,7 +4,7 @@ using System.Text;
 namespace PgInline.Interop;
 
 internal enum ReplyKind { Query, Prepare, Close }
-internal sealed record WireReply(PgResult Result, uint[]? ParameterOids);
+internal sealed record WireReply(PgResult Result, uint[]? ParameterOids, PgTransactionState State, PgSqlException? Error);
 
 internal static class WireResult
 {
@@ -16,6 +16,7 @@ internal static class WireResult
         uint[]? parameterOids = null;
         string commandTag = "";
         bool completed = false, ready = false, parsed = false, closed = false;
+        PgTransactionState state = PgTransactionState.Unavailable;
         int offset = 0;
         while (offset < response.Length)
         {
@@ -33,39 +34,12 @@ internal static class WireResult
                 case 'T':
                     if (fields is not null)
                         throw new NotSupportedException("Multiple row sets are not supported.");
-                    fields = new List<PgField>();
-                    int count = ReadUInt16(body, ref pos);
-                    for (int i = 0; i < count; ++i)
-                    {
-                        string name = ReadCString(body, ref pos);
-                        uint table = unchecked((uint)ReadInt32(body, ref pos));
-                        short attribute = unchecked((short)ReadUInt16(body, ref pos));
-                        uint oid = unchecked((uint)ReadInt32(body, ref pos));
-                        short size = unchecked((short)ReadUInt16(body, ref pos));
-                        int modifier = ReadInt32(body, ref pos);
-                        var format = (PgFormat)ReadUInt16(body, ref pos);
-                        if (format != PgFormat.Text)
-                            throw new InvalidDataException("Unexpected binary result format.");
-                        fields.Add(new PgField(name, oid, table, attribute, size, modifier, format));
-                    }
-                    End(body, pos);
+                    fields = new List<PgField>(ReadFields(body));
                     break;
                 case 'D':
-                    int n = ReadUInt16(body, ref pos);
-                    if (fields is null || fields.Count != n)
-                        throw new InvalidDataException("DataRow does not match RowDescription.");
-                    var values = new string?[n];
-                    for (int i = 0; i < n; ++i)
-                    {
-                        int size = ReadInt32(body, ref pos);
-                        if (size == -1) continue;
-                        if (size < 0 || size > body.Length - pos)
-                            throw new InvalidDataException("Invalid field length.");
-                        values[i] = Encoding.UTF8.GetString(body.Slice(pos, size));
-                        pos += size;
-                    }
-                    End(body, pos);
-                    rows.Add(values);
+                    if (fields is null)
+                        throw new InvalidDataException("DataRow without RowDescription.");
+                    rows.Add(ReadRow(body, fields.Count));
                     break;
                 case 't':
                     if (parameterOids is not null)
@@ -103,22 +77,71 @@ internal static class WireResult
                     if (body.Length != 1 || (body[0] != (byte)'I' && body[0] != (byte)'T' && body[0] != (byte)'E'))
                         throw new InvalidDataException("Invalid ReadyForQuery message.");
                     ready = true;
+                    state = (PgTransactionState)body[0];
                     break;
             }
         }
 
         if (!ready) throw new InvalidDataException("The PostgreSQL response did not reach ReadyForQuery.");
-        if (error is not null) throw error;
-        if (expected == ReplyKind.Query && !completed ||
+        if (error is null && (expected == ReplyKind.Query && !completed ||
             expected == ReplyKind.Prepare && (!parsed || parameterOids is null) ||
-            expected == ReplyKind.Close && !closed)
+            expected == ReplyKind.Close && !closed))
             throw new InvalidDataException("The PostgreSQL response is incomplete.");
         var metadata = fields?.ToArray() ?? Array.Empty<PgField>();
         return new WireReply(new PgResult(Array.ConvertAll(metadata, static f => f.Name), rows)
         {
             Fields = metadata,
             CommandTag = commandTag
-        }, parameterOids);
+        }, parameterOids, state, error);
+    }
+
+    internal static PgField[] ReadFields(ReadOnlySpan<byte> body)
+    {
+        int pos = 0;
+        var fields = new PgField[ReadUInt16(body, ref pos)];
+        for (int i = 0; i < fields.Length; ++i)
+        {
+            string name = ReadCString(body, ref pos);
+            uint table = unchecked((uint)ReadInt32(body, ref pos));
+            short attribute = unchecked((short)ReadUInt16(body, ref pos));
+            uint oid = unchecked((uint)ReadInt32(body, ref pos));
+            short size = unchecked((short)ReadUInt16(body, ref pos));
+            int modifier = ReadInt32(body, ref pos);
+            var format = (PgFormat)ReadUInt16(body, ref pos);
+            if (format != PgFormat.Text)
+                throw new InvalidDataException("Unexpected binary result format.");
+            fields[i] = new PgField(name, oid, table, attribute, size, modifier, format);
+        }
+        End(body, pos);
+        return fields;
+    }
+
+    internal static string?[] ReadRow(ReadOnlySpan<byte> body, int fieldCount)
+    {
+        int pos = 0;
+        int n = ReadUInt16(body, ref pos);
+        if (fieldCount != n)
+            throw new InvalidDataException("DataRow does not match RowDescription.");
+        var values = new string?[n];
+        for (int i = 0; i < n; ++i)
+        {
+            int size = ReadInt32(body, ref pos);
+            if (size == -1) continue;
+            if (size < 0 || size > body.Length - pos)
+                throw new InvalidDataException("Invalid field length.");
+            values[i] = Encoding.UTF8.GetString(body.Slice(pos, size));
+            pos += size;
+        }
+        End(body, pos);
+        return values;
+    }
+
+    internal static string ReadCommandTag(ReadOnlySpan<byte> body)
+    {
+        int pos = 0;
+        string tag = ReadCString(body, ref pos);
+        End(body, pos);
+        return tag;
     }
 
     private static void End(ReadOnlySpan<byte> body, int pos)
@@ -126,7 +149,7 @@ internal static class WireResult
         if (body.Length != pos) throw new InvalidDataException("Unexpected trailing PostgreSQL message bytes.");
     }
 
-    private static PgSqlException ReadError(ReadOnlySpan<byte> body)
+    internal static PgSqlException ReadError(ReadOnlySpan<byte> body)
     {
         var fields = new Dictionary<char, string>();
         int pos = 0;
