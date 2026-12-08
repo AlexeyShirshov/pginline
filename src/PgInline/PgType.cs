@@ -10,6 +10,8 @@ public enum PgType : uint
     Int16 = 21,
     Int32 = 23,
     Text = 25,
+    Json = 114,
+    Jsonb = 3802,
     Oid = 26,
     Tid = 27,
     Xid = 28,

@@ -21,6 +21,7 @@ internal static partial class PgScalarCodec
             PgType.Float64 => double.Parse(value, NumberStyles.Float, s_invariant),
             PgType.Numeric => DecodeNumeric(value),
             PgType.Text or PgType.Char or PgType.Varchar => value,
+            PgType.Json or PgType.Jsonb => PgCodecs.ParseJson(value),
             PgType.Bytea => DecodeBytea(value),
             PgType.Uuid => Guid.ParseExact(value, "D"),
             PgType.Date => DateOnly.ParseExact(value, "yyyy-MM-dd", s_invariant),
