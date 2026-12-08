@@ -97,6 +97,33 @@ Require(decodedArray.Rank == 1 && decodedArray.Count == 3 && !decodedArray.GetVa
     batch.Results[1].Get<long>(0, 0) == 8, "Installed package failed array/batch binding.");
 Console.WriteLine("PASS: package-complex-batch-consumer");
 
+Require((await db.GetExtensionsAsync()).Any(e => e.Name == "vector" && e.DefaultVersion == "0.8.2" && e.Reviewed),
+    "Installed package lacks reviewed pgvector resources.");
+if (mode == "write")
+{
+    db.Execute("CREATE EXTENSION vector");
+    db.Execute("CREATE TABLE package_vectors(id int PRIMARY KEY, embedding vector(3))");
+    var codec = PgCodecs.Vector(db.GetTypeInfo("vector"));
+    var copied = await db.CopyBinaryAsync("COPY package_vectors FROM STDIN (FORMAT binary)",
+        new uint[] { 23, codec.TypeOid }, new PgParameter[][]
+        {
+            [PgParameter.Int32(1), codec.Bind([1f, 2f, 3f])],
+            [PgParameter.Int32(2), codec.Bind([4f, 5f, 6f])]
+        });
+    Require(copied.Rows == 2, "Installed package binary COPY failed.");
+    db.Execute("CREATE INDEX package_vector_idx ON package_vectors USING hnsw(embedding vector_l2_ops)");
+}
+var vectorCodec = PgCodecs.Vector(db.GetTypeInfo("vector"));
+Require(db.Query("SELECT id FROM package_vectors ORDER BY embedding <-> $1 LIMIT 1", vectorCodec.Bind([1f, 2f, 3f])).Get<int>(0, 0) == 1,
+    "Relocated pgvector module/index query failed.");
+using (var exported = new MemoryStream())
+{
+    var exportedCopy = await db.CopyToAsync("COPY (SELECT id FROM package_vectors ORDER BY id) TO STDOUT", exported);
+    Require(exportedCopy.Rows == 2 && System.Text.Encoding.UTF8.GetString(exported.ToArray()) == "1\n2\n", "Installed package COPY TO failed.");
+}
+Require(!NativeLibrary.TryGetExport(host, "vector_in", out _), "pgvector symbols escaped into the host global scope.");
+Console.WriteLine("PASS: package-copy-vector-consumer");
+
 if (mode == "write")
 {
     // Prove the packaged PL/pgSQL module can actually load from its relocated path.
