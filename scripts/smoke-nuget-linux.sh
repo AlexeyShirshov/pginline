@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the EXACT .nupkg from a local-only feed into a fresh consumer.
+# Install the EXACT local PgInline .nupkg; allow Microsoft runtime packs only from NuGet.org.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/scripts/linux-rid.sh"
@@ -26,6 +26,14 @@ config = ET.Element("configuration")
 sources = ET.SubElement(config, "packageSources")
 ET.SubElement(sources, "clear")
 ET.SubElement(sources, "add", key="local-only", value=source)
+ET.SubElement(sources, "add", key="dotnet-runtime", value="https://api.nuget.org/v3/index.json")
+mapping = ET.SubElement(config, "packageSourceMapping")
+local = ET.SubElement(mapping, "packageSource", key="local-only")
+ET.SubElement(local, "package", pattern="PgInline")
+runtime = ET.SubElement(mapping, "packageSource", key="dotnet-runtime")
+for pattern in ("Microsoft.NETCore.App.Runtime.*", "Microsoft.AspNetCore.App.Runtime.*", "Microsoft.NETCore.App.Host.*"):
+    ET.SubElement(runtime, "package", pattern=pattern)
+
 ET.ElementTree(config).write(root / "NuGet.Config", encoding="utf-8", xml_declaration=True)
 project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
 props = ET.SubElement(project, "PropertyGroup")
