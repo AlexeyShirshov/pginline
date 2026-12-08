@@ -8,7 +8,7 @@ namespace PgInline;
 /// FIFO dispatcher, which submits work to the single private native worker.</summary>
 /// <remarks>Transactions belong to the shared session. A streaming reader
 /// exclusively owns the session until consumed or disposed.</remarks>
-public sealed class PgInline : IDisposable, IAsyncDisposable
+public sealed partial class PgInline : IDisposable, IAsyncDisposable
 {
     private static readonly object s_openGate = new();
     private static bool s_started;
@@ -267,7 +267,7 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
             throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
     }
 
-    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default)
+    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default, bool batchMember = false)
     {
         options.CancellationToken.ThrowIfCancellationRequested();
         ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
@@ -275,7 +275,10 @@ public sealed class PgInline : IDisposable, IAsyncDisposable
         using var control = new CommandControl(requestId, options);
         fixed (byte* input = packet)
         {
-            int rc = NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out var output);
+            NativeBuffer output;
+            int rc = batchMember
+                ? NativeMethods.ExchangeBatch(input, (nuint)packet.Length, requestId, out output)
+                : NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out output);
             try
             {
                 if (rc != 0 && rc != 1) Fail();

@@ -1,0 +1,31 @@
+diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -1491,6 +1491,11 @@
+  *
+  * Execute a "Parse" protocol message.
+  */
++#if defined(__PGLITE__) && !defined(WIN32)
++/* Set only by the embedding worker for one guarded batch exchange. */
++bool pginline_batch_guard = false;
++#endif
++
+ static void
+ exec_parse_message(const char *query_string,	/* string to execute */
+ 				   const char *stmt_name,	/* name for prepared stmt */
+@@ -1584,6 +1589,15 @@
+ 		bool		snapshot_set = false;
+ 
+ 		raw_parse_tree = linitial_node(RawStmt, parsetree_list);
++#if defined(__PGLITE__) && !defined(WIN32)
++		/* Inspect the native parse tree, not SQL prefixes. */
++		if (pginline_batch_guard &&
++			(IsA(raw_parse_tree->stmt, TransactionStmt) ||
++			 IsA(raw_parse_tree->stmt, CopyStmt)))
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("transaction control and COPY are not batch members")));
++#endif
+ 
+ 		/*
+ 		 * If we are in an aborted transaction, reject all commands except

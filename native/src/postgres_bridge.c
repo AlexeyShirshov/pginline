@@ -35,6 +35,7 @@ extern void PostgresMainLongJmp(void);
 /* Defined by the pinned postgres-pglite pglitec.c. Only the engine worker accesses these. */
 extern volatile bool ignore_till_sync;
 extern volatile bool send_ready_for_query;
+extern bool pginline_batch_guard;
 extern void PostgresSendReadyForQueryIfNecessary(void);
 extern void pgl_run_atexit_funcs(void);
 extern void pgl_native_reset(void);
@@ -399,15 +400,17 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
 }
 
 static int32_t exchange_engine(const uint8_t *input, size_t length,
-                               uint64_t request_id, pginline_write_callback writer,
+                               uint64_t request_id, bool batch_guard, pginline_write_callback writer,
                                uint8_t *ready, pginline_buffer *out)
 {
     pginline_clear_diagnostics();
     stream_writer = writer;
     begin_exchange(input, length);
+    pginline_batch_guard = batch_guard;
     pginline_cancel_begin(request_id);
     int rc = pgl_native_call(query_call, 0, NULL);
     pginline_cancel_end();
+    pginline_batch_guard = false;
     end_exchange();
     stream_writer = NULL;
     if (rc == CALL_LIMIT)
@@ -446,6 +449,7 @@ struct request {
     const uint8_t *input;
     size_t length;
     uint64_t request_id;
+    bool batch_guard;
     pginline_write_callback writer;
     void *context;
     uint8_t *ready;
@@ -489,7 +493,7 @@ static void *worker_main(void *unused)
         switch (req.op) {
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
             case OP_EXCHANGE:
-                rc = exchange_engine(req.input, req.length, req.request_id,
+                rc = exchange_engine(req.input, req.length, req.request_id, req.batch_guard,
                                      req.writer, req.ready, req.out);
                 if (req.writer) finish_ring();
                 break;
@@ -683,7 +687,7 @@ static int valid_request(const uint8_t *input, size_t length)
 }
 
 static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t request_id,
-                                pginline_write_callback writer, void *context,
+                                bool batch_guard, pginline_write_callback writer, void *context,
                                 uint8_t *ready, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
@@ -695,12 +699,25 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request size");
     if (!valid_request(input, length))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid or unsupported PostgreSQL request sequence");
+    if (batch_guard) {
+        const uint8_t expected[] = {'P', 'B', 'D', 'E', 'S'};
+        size_t pos = 0;
+        for (size_t i = 0; i < sizeof(expected); ++i) {
+            if (pos >= length || input[pos] != expected[i] ||
+                (i == 0 && input[pos + 5] != 0) ||
+                (i == 1 && (input[pos + 5] != 0 || input[pos + 6] != 0)))
+                return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid guarded batch member");
+            pos += 1 + read_u32(input + pos + 1);
+        }
+        if (pos != length)
+            return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid guarded batch member");
+    }
     pthread_mutex_lock(&api_lock);
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
     else {
         struct request req = {.op = OP_EXCHANGE, .input = input, .length = length,
-            .request_id = request_id, .writer = writer, .context = context, .ready = ready, .out = out};
+            .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context, .ready = ready, .out = out};
         rc = writer ? submit_stream(req) : submit(req);
         if (rc != PGINLINE_OK) state = 2;
     }
@@ -708,13 +725,19 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
 }
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
 {
-    return exchange_request(input, length, 0, NULL, NULL, NULL, out);
+    return exchange_request(input, length, 0, false, NULL, NULL, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, NULL, NULL, NULL, out);
+    return exchange_request(input, length, request_id, false, NULL, NULL, NULL, out);
+}
+
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
+    const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
+{
+    return exchange_request(input, length, request_id, true, NULL, NULL, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
@@ -725,7 +748,7 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
         if (!out) return PGINLINE_INVALID_ARGUMENT;
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Streaming requires a callback and status output");
     }
-    return exchange_request(input, length, request_id, writer, context, ready, out);
+    return exchange_request(input, length, request_id, false, writer, context, ready, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
