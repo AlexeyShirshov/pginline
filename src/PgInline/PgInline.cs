@@ -29,9 +29,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
     {
-        if (!OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException("PgInline currently targets Linux x64 and ARM64 with glibc.");
-        _ = RuntimePackage.CurrentRid; // validate architecture and libc before native startup
+        _ = RuntimePackage.CurrentRid; // reject unsupported OS/architecture before native startup
 
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         if (dataDirectory.Contains('\0'))
@@ -47,11 +45,23 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 throw new InvalidOperationException($"Incompatible PgInline native ABI; version {RuntimePackage.Abi} is required.");
 
             var runtimePath = RuntimePackage.Resolve(runtimeDirectory);
-            ClusterBootstrap.EnsureInitialized(dataPath, runtimePath);
+            if (OperatingSystem.IsLinux())
+                ClusterBootstrap.EnsureInitialized(dataPath, runtimePath);
+#if PGINLINE_EXPERIMENTAL_WINDOWS
+            else if (OperatingSystem.IsWindows())
+                ClusterBootstrapWindows.EnsureInitialized(dataPath, runtimePath);
+#endif
+            else
+                throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
             // Argument/preparation failures do not consume the native lifetime.
             // Once native startup is attempted, stale backend globals cannot be reused.
             s_started = true;
-            int rc = NativeMethods.Open(dataPath, runtimePath, out var output);
+            // PostgreSQL's native Windows path routines expect forward-slash
+            // local-drive paths; the Win32 adapter converts to UTF-16.
+            int rc = NativeMethods.Open(
+                OperatingSystem.IsWindows() ? dataPath.Replace('\\', '/') : dataPath,
+                OperatingSystem.IsWindows() ? runtimePath.Replace('\\', '/') : runtimePath,
+                out var output);
             try
             {
                 CheckStatus(rc, output, "Native PostgreSQL startup failed");

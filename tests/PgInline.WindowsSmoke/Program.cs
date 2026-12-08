@@ -1,0 +1,119 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using PgInline.Smoke;
+
+namespace PgInline.WindowsSmoke;
+
+internal static partial class Program
+{
+    private static async Task Main(string[] args)
+    {
+        Require(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64,
+            "Expected actual Windows x64 runtime.");
+        bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
+        Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
+        Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
+        Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 8, "Incorrect native ABI/RID.");
+        Require(args.Length == 2 && args[0] is "write" or "write-empty" or "read" or "bad-startup", "Expected mode and data path.");
+        string mode = args[0], data = Path.GetFullPath(args[1]);
+        if (mode == "bad-startup")
+        {
+            try { using var bad = PgInline.Open(data); }
+            catch (PgNativeException error) when (error.Status == 4)
+            {
+                Console.WriteLine("PASS: windows-dll-startup-error-contained");
+                return;
+            }
+            throw new InvalidOperationException("Bad configuration did not produce a startup diagnostic.");
+        }
+        bool writing = mode != "read";
+        if (writing)
+        {
+            string invalid = data + "-nonempty";
+            Directory.CreateDirectory(invalid);
+            File.WriteAllText(Path.Combine(invalid, "keep.txt"), "preserve");
+            Expect<IOException>(() => PgInline.Open(invalid));
+            Require(File.ReadAllText(Path.Combine(invalid, "keep.txt")) == "preserve", "Bootstrap modified unrelated files.");
+            Directory.Delete(invalid, true);
+            Require(mode == "write-empty" ? Directory.Exists(data) && !Directory.EnumerateFileSystemEntries(data).Any() :
+                !Directory.Exists(data), "Unexpected fresh bootstrap fixture.");
+        }
+
+        string host = Directory.GetCurrentDirectory();
+        const string sentinel = "managed-host-sentinel.txt";
+        File.WriteAllText(sentinel, "H");
+        using var held = new FileStream(sentinel, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Environment.SetEnvironmentVariable("PGUSER", "managed-host-user");
+        uint errorMode = GetErrorMode();
+        int observations = 0;
+        using var monitorStop = new CancellationTokenSource();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task monitor = Task.Factory.StartNew(() =>
+        {
+            ready.SetResult();
+            while (!monitorStop.IsCancellationRequested)
+            {
+                Require(Directory.GetCurrentDirectory() == host && File.ReadAllText(sentinel) == "H",
+                    "Native engine changed managed host cwd or relative I/O.");
+                Require(Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user" && GetErrorMode() == errorMode,
+                    "Native engine modified host environment/error mode.");
+                Interlocked.Increment(ref observations);
+                Thread.Sleep(1);
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        await ready.Task;
+        string identity;
+        try
+        {
+            using var db = PgInline.Open(data);
+            Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId, "Backend is not in the CLR process.");
+            Require(db.Scalar<int>("SELECT current_setting('server_version_num')::int") == 170005, "Wrong PostgreSQL version.");
+            identity = db.Scalar<string>("SELECT system_identifier::text FROM pg_control_system()");
+            Require(File.Exists(Path.Combine(data, "PG_VERSION")) &&
+                !File.Exists(Path.Combine(data, ".pginline-seed-copy")), "Incomplete bootstrap.");
+            if (writing)
+            {
+                db.Execute("CREATE TABLE windows_durable(id int PRIMARY KEY)");
+                db.Execute("INSERT INTO windows_durable VALUES($1)", PgParameter.Int32(42));
+            }
+            Require(db.Scalar<int>("SELECT id FROM windows_durable") == 42, "Persistence/parameter binding failed.");
+            Require(db.Scalar<string>("SELECT current_user::text") == "postgres", "Wrong private engine user.");
+            db.Execute("DO $$ BEGIN IF 1 <> 1 THEN RAISE EXCEPTION 'unexpected'; END IF; END $$");
+            ParameterSmoke.Run(db);
+            await BatchAndTypeSmoke.RunAsync(db);
+            await LifecycleSmoke.RunAsync(db, writing);
+            await CopyVectorSmoke.CopyAsync(db);
+            Expect<InvalidOperationException>(() => PgInline.Open(data + "-second"));
+            Require(!Directory.Exists(data + "-second"), "Second engine attempt changed filesystem.");
+            Console.WriteLine("PASS: windows-dll-managed-regressions");
+        }
+        finally
+        {
+            monitorStop.Cancel();
+            await monitor;
+        }
+        Require(observations > 1 && held.ReadByte() == 'H', "Host file resource not usable after engine shutdown.");
+        Require(Directory.GetCurrentDirectory() == host && GetErrorMode() == errorMode &&
+            Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user", "Host state changed after disposal.");
+        Expect<InvalidOperationException>(() => PgInline.Open(data));
+        Console.WriteLine("SYSTEM_ID=" + identity);
+        Console.WriteLine(writing ? "PASS: windows-dll-in-process-bootstrap" : "PASS: windows-dll-persisted-reopen");
+        Console.WriteLine("PASS: windows-dll-managed-host-isolation");
+        Console.WriteLine("PASS: windows-dll-shutdown");
+    }
+
+    private static void Expect<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
+    }
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetErrorMode();
+}

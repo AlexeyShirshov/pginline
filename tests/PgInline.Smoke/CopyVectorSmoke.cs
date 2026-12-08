@@ -12,7 +12,7 @@ internal static class CopyVectorSmoke
         await VectorAsync(db, writing);
     }
 
-    private static async Task CopyAsync(PgInline db)
+    internal static async Task CopyAsync(PgInline db)
     {
         db.Execute("""
             CREATE TEMP TABLE copy_probe(id int PRIMARY KEY, label text, flag bool, small int2,

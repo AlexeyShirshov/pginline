@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/PgInline/PgInline.csproj" />
+    <Compile Include="../PgInline.Smoke/ParameterSmoke.cs" Link="ParameterSmoke.cs" />
+    <Compile Include="../PgInline.Smoke/BatchAndTypeSmoke.cs" Link="BatchAndTypeSmoke.cs" />
+    <Compile Include="../PgInline.Smoke/LifecycleSmoke.cs" Link="LifecycleSmoke.cs" />
+    <Compile Include="../PgInline.Smoke/CopyVectorSmoke.cs" Link="CopyVectorSmoke.cs" />
+  </ItemGroup>
+</Project>

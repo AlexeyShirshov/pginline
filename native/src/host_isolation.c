@@ -162,8 +162,9 @@ void *__wrap_dlopen(const char *filename, int flags)
     return __real_dlopen(filename, (flags & ~RTLD_GLOBAL) | RTLD_LOCAL);
 }
 
-int pginline_worker_isolate(void)
+int pginline_worker_isolate(const char *data_dir)
 {
+    (void)data_dir;
     /* Never use a chdir/restore fallback: host threads must keep their cwd.
      * Fail before PG startup if the sandbox does not permit CLONE_FS. */
     if (unshare(CLONE_FS | CLONE_FILES) != 0) return errno;
@@ -178,7 +179,7 @@ int pginline_worker_isolate(void)
     return 0;
 }
 
-void pginline_worker_release(void)
+int pginline_worker_release(void)
 {
     while (environment) {
         struct entry *e = environment;
@@ -192,4 +193,5 @@ void pginline_worker_release(void)
         freelocale(worker_locale);
         worker_locale = (locale_t)0;
     }
+    return 0;
 }

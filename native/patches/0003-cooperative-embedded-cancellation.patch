@@ -8,7 +8,7 @@ diff --git a/src/include/miscadmin.h b/src/include/miscadmin.h
 -extern void ProcessInterrupts(void);
 +extern void ProcessInterrupts(void);
 +
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +/* Optional embedded-worker hook; NULL in the standalone executable. */
 +extern PGDLLIMPORT void (*pginline_interrupt_hook)(void);
 +extern PGDLLIMPORT bool pginline_command_active;
@@ -43,7 +43,7 @@ diff --git a/src/backend/utils/init/globals.c b/src/backend/utils/init/globals.c
  volatile sig_atomic_t InterruptPending = false;
 -volatile sig_atomic_t QueryCancelPending = false;
 +volatile sig_atomic_t QueryCancelPending = false;
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +void (*pginline_interrupt_hook)(void) = NULL;
 +bool pginline_command_active = false;
 +#endif
@@ -65,7 +65,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
 +
 +		int			firstchar;
 +		StringInfoData input_message;
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		pginline_command_active = false;
 +#endif
  
@@ -82,7 +82,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
 +		if (ignore_till_sync && firstchar != EOF)
 +			return;
 +
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		/* Do not cancel idle input, Sync/commit cleanup or Close. */
 +		pginline_command_active = firstchar == PqMsg_Query ||
 +			firstchar == PqMsg_Parse || firstchar == PqMsg_Bind ||
@@ -103,13 +103,13 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
 -
 -void PostgresMainLongJmp() {
 +		}
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		pginline_command_active = false;
 +#endif
 +}
 +
 +void PostgresMainLongJmp() {
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		pginline_command_active = false;
 +#endif
  		/*
@@ -128,7 +128,7 @@ diff --git a/src/backend/storage/ipc/latch.c b/src/backend/storage/ipc/latch.c
 +	while (returned_events == 0)
 +	{
 +		int			rc;
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		bool pginline_slice;
 +		/* Poll only our worker's own latch. SetLatch is called by the
 +		 * worker, not by the requesting host thread. Preserve real deadlines. */
@@ -149,7 +149,7 @@ diff --git a/src/backend/storage/ipc/latch.c b/src/backend/storage/ipc/latch.c
  		 */
 -		rc = WaitEventSetWaitBlock(set, cur_timeout,
 -								   occurred_events, nevents - returned_events);
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		pginline_slice = pginline_interrupt_hook && pginline_command_active &&
 +			set->latch && set->latch == MyLatch &&
 +			(cur_timeout < 0 || cur_timeout > 50);

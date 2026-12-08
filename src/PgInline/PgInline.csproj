@@ -13,6 +13,9 @@
     <RepositoryUrl>https://github.com/AlexeyShirshov/pginline</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(PgInlineExperimentalWindows)' == 'true'">
+    <DefineConstants>$(DefineConstants);PGINLINE_EXPERIMENTAL_WINDOWS</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
@@ -33,6 +36,7 @@
     <None Include="../../buildTransitive/PgInline.targets" Pack="true" PackagePath="buildTransitive/PgInline.targets" />
   </ItemGroup>
   <Target Name="RequirePgInlineNativePayload" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(PgInlineExperimentalWindows)' == 'true'" Text="The experimental Windows development build must not be packed or published." />
     <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build both matching Linux native runtimes and use scripts/pack-linux.sh. Managed-only packages are not supported." />
     <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-x64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-x64/build-info.txt')" Text="The PgInline linux-x64 staging directory is incomplete." />
     <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-arm64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/build-info.txt')" Text="The PgInline linux-arm64 staging directory is incomplete." />
