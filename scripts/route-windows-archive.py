@@ -55,6 +55,11 @@ def main():
                   ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("closedir",), ("getenv",)):
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
+    for group in (("CreateEventA",), ("CreateSemaphoreA",),
+                  ("SetErrorMode",), ("SetUnhandledExceptionFilter",),
+                  ("CreateProcessA",), ("TerminateProcess",), ("system",)):
+        if not has(*group):
+            raise SystemExit(f"Required Windows kernel/host-state redirect missing: {group}")
     if not selected:
         raise SystemExit("No Windows path references selected")
     args.mapping.write_text("".join(f"{old} {new}\n" for old, new in selected.items()), encoding="ascii")

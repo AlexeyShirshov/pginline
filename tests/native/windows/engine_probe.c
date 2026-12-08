@@ -399,6 +399,10 @@ int main(int argc, char **argv)
         GetErrorMode() == host_error_mode && SetEvent(host_event) &&
         WaitForSingleObject(host_event,0) == WAIT_OBJECT_0 && CloseHandle(host_event),
         "host error mode, exception filter or event changed");
+    printf("Windows archive kernel handles: opened=%llu closed=%llu rejected-untracked=%llu blocked-host-state=%llu\n",
+        (unsigned long long)stats.kernel_opened, (unsigned long long)stats.kernel_closed,
+        (unsigned long long)stats.untracked_nonfile_closes,
+        (unsigned long long)stats.host_state_calls_blocked);
     puts("PASS: windows-engine-owned-kernel-handles");
     puts("PASS: windows-engine-host-process-state");
     require(stats.handle_to_fd > 0 && stats.fd_to_stream > 0 &&

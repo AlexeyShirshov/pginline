@@ -211,7 +211,7 @@ bool pginline_win_signals_shutdown(void);
 bool pginline_win_signals_shutdown(void)
 {
     if (timer_initialized) {
-        if (!SetEvent(timer_stop) || WaitForSingleObject(timer_thread,INFINITE) != WAIT_OBJECT_0)
+        if (!SetEvent(timer_stop) || WaitForSingleObject(timer_thread,10000) != WAIT_OBJECT_0)
             return false;
         DWORD code;
         bool ok = GetExitCodeThread(timer_thread,&code) && code == 0;

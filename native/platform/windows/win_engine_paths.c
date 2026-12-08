@@ -4,9 +4,9 @@
  *
  * We intercept pathname-taking OS/CRT calls below PG's own port layer, so
  * pgwin32_open_handle's share flags, retry logic and open mode remain intact.
- * File handles, CRT descriptors, FILE streams and directory iterators are
- * tracked with explicit ownership transfers. Other kernel handles remain
- * under review; no consumer DLL is produced.
+ * File handles, CRT descriptors, streams, directory iterators and reviewed
+ * kernel handle creators share one registry. Other callback and I/O paths
+ * remain under review; no consumer DLL is produced.
  */
 #include "win_files.h"
 #include "win_engine_paths.h"
@@ -875,6 +875,21 @@ static int scoped_fflush(FILE *file)
     }
     return fflush(file);
 }
+static int scoped_system(const char *command)
+{
+    (void)command;
+    denied_global(); return -1;
+}
+static FILE *scoped_popen(const char *command, const char *mode)
+{
+    (void)command; (void)mode;
+    denied_global(); return NULL;
+}
+static int scoped_pclose(FILE *file)
+{
+    (void)file;
+    denied_global(); return -1;
+}
 static FILE *scoped_freopen(const char *path,const char *mode,FILE *file)
 {
     /* No host stream rebinding, even on failure. The reviewed embedded
@@ -1065,3 +1080,7 @@ REDIRECT(int, __cdecl, setvbuf, scoped_setvbuf,(FILE *f,char *b,int m,size_t s),
 REDIRECT(int, __cdecl, _setmode, scoped_setmode,(int f,int m),(f,m));
 REDIRECT(int, __cdecl, fflush, scoped_fflush,(FILE *f),(f));
 REDIRECT(FILE *, __cdecl, freopen, scoped_freopen,(const char *p,const char *m,FILE *f),(p,m,f));
+
+REDIRECT(int, __cdecl, system, scoped_system, (const char *p), (p));
+REDIRECT(FILE *, __cdecl, _popen, scoped_popen, (const char *p,const char *m), (p,m));
+REDIRECT(int, __cdecl, _pclose, scoped_pclose, (FILE *f), (f));
