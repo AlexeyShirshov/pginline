@@ -26,6 +26,7 @@ public enum PgType : uint
     Interval = 1186,
     TimeTz = 1266,
     Numeric = 1700,
+    Record = 2249,
     Uuid = 2950,
     Xid8 = 5069
 }

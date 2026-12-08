@@ -64,8 +64,13 @@ public static partial class PgCodecs
         ArgumentNullException.ThrowIfNull(typeInfo);
         return new((uint)(jsonb ? PgType.Jsonb : PgType.Json),
             value => JsonSerializer.Serialize(value, typeInfo),
-            text => JsonSerializer.Deserialize(text, typeInfo) ??
-                throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec."));
+            text =>
+            {
+                T? value = JsonSerializer.Deserialize(text, typeInfo);
+                return value is null
+                    ? throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec.")
+                    : value;
+            });
     }
 
     public static PgCodec<string> EnumLabel(PgTypeInfo type)
