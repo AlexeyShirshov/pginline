@@ -6,7 +6,7 @@
     <PackageId>PgInline</PackageId>
     <Authors>Alexey Shirshov</Authors>
     <Description>Native in-process PostgreSQL for .NET.</Description>
-    <PackageTags>postgresql;embedded;database;dotnet;linux-x64</PackageTags>
+    <PackageTags>postgresql;embedded;database;dotnet;linux-x64;linux-arm64</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/AlexeyShirshov/pginline</PackageProjectUrl>
@@ -20,17 +20,22 @@
   <!-- Full release packages always use a staged native source build.
        Do not publish a managed-only shell package. -->
   <ItemGroup Condition="'$(PgInlinePackageRoot)' != ''">
-    <None Include="$(PgInlinePackageRoot)/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-x64/native/libpginline.so" />
-    <!-- NuGet appends RecursiveDir itself for directory targets. Keep only the
-         destination root, preserving nested paths and extensionless files. -->
-    <None Include="$(PgInlinePackageRoot)/runtime/**/*" Pack="true" PackagePath="pginline-runtime/" />
-    <None Include="$(PgInlinePackageRoot)/notices/**/*" Pack="true" PackagePath="notices/" />
+    <None Include="$(PgInlinePackageRoot)/linux-x64/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-x64/native/libpginline.so" />
+    <None Include="$(PgInlinePackageRoot)/linux-x64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/linux-x64/" />
+    <None Include="$(PgInlinePackageRoot)/linux-x64/notices/**/*" Pack="true" PackagePath="notices/linux-x64/" />
+    <None Include="$(PgInlinePackageRoot)/linux-x64/build-info.txt" Pack="true" PackagePath="notices/linux-x64/build-info.txt" />
+    <None Include="$(PgInlinePackageRoot)/linux-arm64/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-arm64/native/libpginline.so" />
+    <None Include="$(PgInlinePackageRoot)/linux-arm64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/linux-arm64/" />
+    <None Include="$(PgInlinePackageRoot)/linux-arm64/notices/**/*" Pack="true" PackagePath="notices/linux-arm64/" />
+    <None Include="$(PgInlinePackageRoot)/linux-arm64/build-info.txt" Pack="true" PackagePath="notices/linux-arm64/build-info.txt" />
     <None Include="$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />
     <None Include="$(PgInlinePackageRoot)/build-info.txt" Pack="true" PackagePath="/" />
     <None Include="../../buildTransitive/PgInline.targets" Pack="true" PackagePath="buildTransitive/PgInline.targets" />
   </ItemGroup>
   <Target Name="RequirePgInlineNativePayload" BeforeTargets="GenerateNuspec">
-    <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build the matching Linux x64 native runtime and use scripts/pack-linux-x64.sh. Managed-only packages are not supported." />
-    <Error Condition="!Exists('$(PgInlinePackageRoot)/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt')" Text="The PgInline native package staging directory is incomplete." />
+    <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build both matching Linux native runtimes and use scripts/pack-linux.sh. Managed-only packages are not supported." />
+    <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-x64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-x64/build-info.txt')" Text="The PgInline linux-x64 staging directory is incomplete." />
+    <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-arm64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/build-info.txt')" Text="The PgInline linux-arm64 staging directory is incomplete." />
+    <Error Condition="!Exists('$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt') Or !Exists('$(PgInlinePackageRoot)/build-info.txt')" Text="Missing combined package notices or build provenance." />
   </Target>
 </Project>
