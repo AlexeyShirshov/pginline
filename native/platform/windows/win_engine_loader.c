@@ -7,6 +7,14 @@
 extern void *pgl_ext_dlopen(const char *file);
 extern void *pgl_ext_dlsym(void *handle,const char *symbol);
 extern int pgl_ext_dlclose(void *handle);
+
+/* The pinned PL/pgSQL objects were compiled as a PostgreSQL DLL module.
+ * CHECK_FOR_INTERRUPTS therefore references a PE import slot for the new
+ * embedded interrupt hook. Bind that slot to the actual backend's function
+ * pointer variable, as upstream does for the other imported PG globals.
+ * Do not copy the hook value: cancel_begin/end change it for each request. */
+extern void (*pginline_interrupt_hook)(void);
+void (**__imp_pginline_interrupt_hook)(void) = &pginline_interrupt_hook;
 static char error_text[256];
 
 char *dlerror(void) { return error_text[0] ? error_text : NULL; }
