@@ -241,6 +241,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang zlib1g-dev strace binutils
       - name: Publish and run full Native AOT installed-package smoke
+        env:
+          PGINLINE_REFERENCE_PARITY: ${{ matrix.rid == 'linux-x64' && '1' || '0' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -254,4 +256,5 @@ jobs:
             ${{ runner.temp }}/aot-consumer.log
             ${{ runner.temp }}/pginline-aot.*/**/*.log
             ${{ runner.temp }}/pginline-aot.*/**/*.trace
+            ${{ runner.temp }}/pginline-aot.*/reference.jsonl
           if-no-files-found: warn

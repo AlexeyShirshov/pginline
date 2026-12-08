@@ -14,7 +14,7 @@ COMMON = {
     "active-cancel-timeout", "streaming-large-results", "streaming-multiple-drain",
     "streaming-cancel", "cross-thread-serialization", "pending-disposal",
     "single-lifetime", "host-state-probes", "host-isolation", "shutdown",
-    "no-child-process",
+    "no-child-process", "pg17-version-gates",
 }
 
 
@@ -30,7 +30,7 @@ def check(directory, mode, markers):
 def main():
     directory = Path(sys.argv[1])
     check(directory, "control", {"native-aot-execution", "abi-probe", "warmed-host-control", "no-child-process"})
-    check(directory, "write", COMMON | {"bootstrap-rejections", "bootstrap-in-process", "create-insert-select"})
+    check(directory, "write", COMMON | {"bootstrap-rejections", "bootstrap-in-process", "create-insert-select", "performance-baseline"})
     check(directory, "read", COMMON | {"persisted-row", "transaction-rollback"})
     check(directory, "bad-startup", {"native-aot-execution", "abi-probe", "startup-error-contained", "no-child-process"})
     print("PASS: native-aot-full-regression")

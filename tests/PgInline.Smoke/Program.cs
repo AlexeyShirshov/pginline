@@ -19,6 +19,14 @@ internal static class Program
         if (args.Length == 0)
             return;
 
+        // Differential SQL mode is a separate disposable host, not a second
+        // engine lifetime inside an ordinary regression process.
+        if (args.Length == 3 && args[0] == "--reference-parity")
+        {
+            RegressionSmoke.ReferenceParity(args[1], args[2]);
+            return;
+        }
+
         // Preserve the original single-directory smoke invocation.
         var mode = args.Length == 1 ? "--write" : args[0];
         Require(args.Length is 1 or 2 && mode is "--write" or "--read" or "--bad-startup" or "--control",
@@ -146,6 +154,9 @@ internal static class Program
         BatchAndTypeSmoke.RunAsync(db).GetAwaiter().GetResult();
         CopyVectorSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
         LifecycleSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
+        RegressionSmoke.VersionGates(db);
+        // Benchmark only once per execution mode/architecture, after warming.
+        if (mode == "--write") RegressionSmoke.Measure(db, aot ? "native-aot" : "jit");
 
         // A different managed task must continue relative I/O while the native
         // worker performs queries. The same opening thread also checks cwd.

@@ -9,7 +9,7 @@ packages="$(realpath "$1")"
 version="$2"
 python3 "$root/scripts/verify-nuget-package.py" "$packages" "$version" --release
 fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pginline-aot.XXXXXX")"
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/bad-startup" "$fixture/consumer" "$fixture/published" "$fixture/nuget-cache" "$fixture/dotnet-home" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/host-bad-startup"; else echo "Native AOT failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/bad-startup" "$fixture/consumer" "$fixture/published" "$fixture/nuget-cache" "$fixture/dotnet-home" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/host-bad-startup" "$fixture/parity-data" "$fixture/parity-host"; else echo "Native AOT failure evidence: $fixture" >&2; fi' EXIT
 unset PGINLINE_NATIVE_PATH PGINLINE_RUNTIME_PATH
 export PGINLINE_EXPECT_RID="$PGINLINE_RID"
 export PGINLINE_EXPECT_AOT=1
@@ -57,6 +57,11 @@ cp "$root/tests/PgInline.Smoke/"*.cs "$fixture/consumer/"
 cd "$fixture/consumer"
 dotnet restore --configfile "$fixture/NuGet.Config" --packages "$NUGET_PACKAGES"
 dotnet publish --no-restore -c Release -o "$fixture/published" 2>&1 | tee "$fixture/publish.log"
+# Also reject linker warnings that a future SDK might not promote via MSBuild.
+if grep -Eiq 'warning[[:space:]]+IL[0-9]+' "$fixture/publish.log"; then
+    echo "Native AOT or trimming warning is not permitted." >&2
+    exit 1
+fi
 app="$fixture/published/PgInlineAotSmoke"
 test -x "$app"
 test -f "$fixture/published/libpginline.so"
@@ -88,3 +93,6 @@ printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/bad-startup/postgr
 run_host bad-startup "$fixture/bad-startup" | tee "$fixture/bad-startup.log"
 python3 "$root/scripts/verify-aot-smoke.py" "$fixture"
 echo "PASS: native-aot-installed-$PGINLINE_RID"
+if [[ "${PGINLINE_REFERENCE_PARITY:-0}" == 1 ]]; then
+    bash "$root/scripts/smoke-reference-postgres.sh" "$app" "$fixture"
+fi
