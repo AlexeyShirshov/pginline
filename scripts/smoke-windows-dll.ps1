@@ -29,6 +29,16 @@ function Run-Host([string]$Mode,[string]$Kind,[string]$Data,[string]$Label) {
         } else {
             dotnet "$fixture/jit/PgInline.WindowsSmoke.dll" $Mode $Data 2>&1 | Tee-Object -FilePath "$build/managed-$Label.log"
         }
+    } catch {
+        # Do not turn a native crash into a passing smoke test. Preserve
+        # Windows' faulting module and offset, if WER already recorded it,
+        # alongside the link map and vector phase markers.
+        try {
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-Date).AddMinutes(-5)} -MaxEvents 10 |
+                Format-List TimeCreated, Message | Out-String |
+                Tee-Object -FilePath "$build/managed-$Label-faults.log" | Write-Host
+        } catch { Write-Host "No Windows Application Error entry available: $_" }
+        throw
     } finally { Pop-Location }
     $lines = Get-Content "$build/managed-$Label.log"
     if ($Mode -eq 'bad-startup') {
