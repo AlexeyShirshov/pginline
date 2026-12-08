@@ -28,6 +28,9 @@ char *pginline_win_getcwd(pginline_win_files *files); /* free with free() */
 /* Return an allocated absolute extended-length Win32 path. Never resolve a
  * drive-relative or rooted-without-drive path using process-global state. */
 wchar_t *pginline_win_path(pginline_win_files *files, const char *path);
+/* Normal absolute path, UTF-8, for PostgreSQL's own path bookkeeping. */
+char *pginline_win_absolute_utf8(pginline_win_files *files, const char *path);
+wchar_t *pginline_win_absolute_wide(pginline_win_files *files, const char *path);
 /* The handle opener always rejects a final-component reparse point. */
 HANDLE pginline_win_open(pginline_win_files *files, const char *path,
     DWORD access, DWORD share, DWORD creation, bool directory);

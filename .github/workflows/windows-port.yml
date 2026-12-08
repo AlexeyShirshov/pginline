@@ -7,6 +7,7 @@ on:
       - 'tests/native/windows/**'
       - 'scripts/build-native-windows-port.sh'
       - 'scripts/smoke-windows-port.sh'
+      - 'scripts/route-windows-archive.py'
       - '.github/workflows/windows-port.yml'
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - 'tests/native/windows/**'
       - 'scripts/build-native-windows-port.sh'
       - 'scripts/smoke-windows-port.sh'
+      - 'scripts/route-windows-archive.py'
       - '.github/workflows/windows-port.yml'
   workflow_dispatch:
 
@@ -36,7 +38,7 @@ jobs:
           msystem: UCRT64
           path-type: inherit
           pacboy: toolchain:p zlib:p
-          install: bison flex make perl git diffutils
+          install: bison flex make perl git diffutils python
       - name: Build exact native PostgreSQL and Windows port components
         shell: msys2 {0}
         run: |

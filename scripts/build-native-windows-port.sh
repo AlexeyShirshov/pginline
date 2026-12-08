@@ -73,16 +73,23 @@ grep -q 'file format pei-x86-64' "$output/pe-architecture.log"
     sha256sum "$engine/libpglite.a" "$output/windows_port_smoke.exe"
 } > "$output/build-info.txt"
 echo "PASS: windows-port-component-build"
+# Compile and route only the experimental archive. The upstream initdb,
+# standalone postgres and original libpglite.a remain unchanged.
+gcc -std=c11 -O2 -Wall -Wextra -I"$platform" \
+    -c "$platform/win_engine_paths.c" -o "$output/win_engine_paths.o"
+python3 "$root/scripts/route-windows-archive.py" "$engine/libpglite.a" \
+    "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
+cat "$output/redirected-symbols.log"
 # The upstream static archive has a native Windows compatibility path. Link
 # it into a disposable executable, never a library that consumers can load.
 # The same archive is used by the pinned upstream's Windows Rust linkage,
 # but this probe itself is C and has no Rust/ADO.NET dependency.
-gcc -std=c11 -O2 -Wall -Wextra -I"$upstream/native" \
-    "$root/tests/native/windows/engine_probe.c" \
-    -Wl,--stack,4194304 -Wl,--whole-archive "$engine/libpglite.a" -Wl,--no-whole-archive \
+gcc -std=c11 -O2 -Wall -Wextra -I"$upstream/native" -I"$platform" \
+    "$root/tests/native/windows/engine_probe.c" "$output/win_engine_paths.o" "$output/win_files.o" \
+    -Wl,--stack,4194304 -Wl,--whole-archive "$output/libpglite-scoped.a" -Wl,--no-whole-archive \
     -lz -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lbcrypt -ldbghelp -lm \
     -o "$output/windows_engine_probe.exe"
 objdump -f "$output/windows_engine_probe.exe" | tee "$output/engine-pe-architecture.log"
 grep -q 'file format pei-x86-64' "$output/engine-pe-architecture.log"
-sha256sum "$output/windows_engine_probe.exe" >> "$output/build-info.txt"
+sha256sum "$output/libpglite-scoped.a" "$output/windows_engine_probe.exe" >> "$output/build-info.txt"
 echo "PASS: windows-native-archive-link"
