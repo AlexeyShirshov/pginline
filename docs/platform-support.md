@@ -1,0 +1,11 @@
+# Platform support — 0.1.7
+
+The release candidate targets real Linux x64 and ARM64 hosts, little-endian ELF64, glibc >= 2.39 and Linux >= 5.9 with unshare/close_range available to the isolated worker. Ubuntu 24.04 and ubuntu-24.04-arm are the CI references. musl, Windows, macOS, 32-bit and other architectures are rejected. CI must pass before these new targets are declared validated.
+
+Each target builds PostgreSQL 17.5, PL/pgSQL and pgvector from the same pinned revisions on its own architecture, runs all existing JIT and native tests, and produces its own seed and manifest. One NuGet package contains both native RID assets and separate resource trees. Portable builds retain both resource trees; RID-specific builds select the matching tree. The loader checks process architecture, libc, ABI, native hash and runtime manifest. Cross-architecture data-directory portability is not promised. Use logical export/import instead.
+
+The release gate independently executes the same installed package on both runners before allowing publication. No emulation or ABI-only probe counts as a working native engine.
+
+## Remaining ports
+
+Windows and macOS do not offer the Linux private descriptor table and working-directory isolation contract used by the current engine. Porting the CMake link flags or enabling the managed OS check alone would be insufficient. Each port needs a reviewed replacement for filesystem path resolution, descriptor ownership, CRT/libc state, signals/timers and extension loading, followed by actual same-process SQL, persistence, bootstrap, COPY, pgvector and host-state regression tests. No separate server or WASM fallback is accepted. Track Windows in #17 and macOS in #18; neither is implemented by this Linux increment.

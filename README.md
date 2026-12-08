@@ -2,13 +2,13 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 preview (0.1.6). Not production-ready.
+**Status:** Experimental Linux x64 and ARM64 preview (0.1.7). Not production-ready.
 
 ## Requirements
 
-- Linux x64 with glibc 2.39 (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
+- Linux x64 or ARM64 with glibc 2.39 or later (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
 - .NET 10, regular JIT execution. Install the system zlib shared library (`zlib1g` on Ubuntu).
-- Run as an unprivileged user with a writable data directory. Windows, macOS, Linux ARM64, musl, Native AOT, arbitrary extensions and single-file packaging are not validated.
+- Run as an unprivileged user with a writable data directory. Windows, macOS, musl, Native AOT, arbitrary extensions and single-file packaging are not validated.
 
 ## Install
 
@@ -18,7 +18,7 @@ Once the package is published on [NuGet](https://www.nuget.org/packages/PgInline
 dotnet add package PgInline
 ```
 
-See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes the native Linux x64 engine, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
+See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes both native Linux x64 and ARM64 engines, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
 
 ## Quick start
 
@@ -124,10 +124,12 @@ See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/bl
 See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-source-build.md). The CI path builds pinned PostgreSQL and native C embedding patches, prepares the template at build time, verifies SQL and host isolation, packs the native assets and tests installation in a separate clean .NET consumer.
 
 ```bash
-bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
-bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.6 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.6
+bash scripts/build-native-linux.sh artifacts/native-local
+bash scripts/smoke-linux.sh artifacts/native-local
+# On a packaging host, collect the tested package/ directory from each real RID runner
+# under artifacts/combined/linux-x64 and artifacts/combined/linux-arm64.
+bash scripts/pack-linux.sh artifacts/combined 0.1.7 artifacts/nupkgs
+bash scripts/smoke-nuget-linux.sh artifacts/nupkgs 0.1.7
 ```
 
 ## License
