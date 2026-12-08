@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 5u
+#define PGINLINE_ABI_VERSION 6u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -75,6 +75,10 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
 typedef int32_t (PGINLINE_CALL *pginline_write_callback)(void *context,
                                                         const uint8_t *bytes, size_t length);
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
+/* One extended-protocol batch member. Native parsing rejects transaction
+ * control and COPY before execution. Otherwise identical to controlled exchange. */
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
     const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
     const uint8_t *input, size_t input_len, uint64_t request_id,

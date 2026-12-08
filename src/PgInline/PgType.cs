@@ -10,6 +10,8 @@ public enum PgType : uint
     Int16 = 21,
     Int32 = 23,
     Text = 25,
+    Json = 114,
+    Jsonb = 3802,
     Oid = 26,
     Tid = 27,
     Xid = 28,
@@ -24,6 +26,7 @@ public enum PgType : uint
     Interval = 1186,
     TimeTz = 1266,
     Numeric = 1700,
+    Record = 2249,
     Uuid = 2950,
     Xid8 = 5069
 }

@@ -30,6 +30,12 @@ public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<strin
         return PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid, value);
     }
 
+    public T Get<T>(int row, int ordinal, PgCodec<T> codec) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, Rows[row][ordinal]).Value;
+
+    public PgValue<T> GetValue<T>(int row, int ordinal, PgCodec<T> codec) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, Rows[row][ordinal]);
+
     public T? GetNullable<T>(int row, int ordinal) where T : struct =>
         IsNull(row, ordinal) ? null : Get<T>(row, ordinal);
 }

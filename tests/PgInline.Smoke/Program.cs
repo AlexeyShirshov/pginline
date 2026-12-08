@@ -7,7 +7,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 5, $"Unexpected native ABI version: {version}");
+        Require(version == 6, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)
@@ -137,6 +137,7 @@ internal static class Program
         Console.WriteLine("PASS: managed-diagnostic-lifetime");
 
         ParameterSmoke.Run(db);
+        BatchAndTypeSmoke.RunAsync(db).GetAwaiter().GetResult();
         LifecycleSmoke.RunAsync(db, mode == "--write").GetAwaiter().GetResult();
 
         // A different managed task must continue relative I/O while the native

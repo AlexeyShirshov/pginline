@@ -54,6 +54,10 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial int ExchangeControlled(byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
 
+    [LibraryImport(LibraryName, EntryPoint = "pginline_exchange_batch")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int ExchangeBatch(byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
+
     [LibraryImport(LibraryName, EntryPoint = "pginline_exchange_stream")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial int ExchangeStream(byte* input, nuint inputLength, ulong requestId,

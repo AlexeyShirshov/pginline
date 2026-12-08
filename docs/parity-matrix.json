@@ -264,13 +264,18 @@
     },
     {
       "id": "complex-types",
-      "capability": "Arrays, range/multirange, composite rows, JSON/JSONB, conversions, custom codecs",
+      "capability": "Catalog-discovered type identities, composable JSON/JSONB, enum/domain, multidimensional arrays, range/multirange, composite/record and custom text/binary-bind codecs (JIT text results)",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/11"
       ],
-      "markers": [],
+      "markers": [
+        "catalog-codecs",
+        "complex-array-range",
+        "complex-json-composite",
+        "custom-codecs"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.postgres/PostgresRange.cs",
@@ -336,14 +341,19 @@
     },
     {
       "id": "batch-procedure",
-      "capability": "Ordered batches, DML capture, temp tables, raw SQL, CALL/OUT, TVP array/JSON lowering",
+      "capability": "Ordered guarded parameterized batches (atomic transaction/savepoint or sequential), mixed results/counts, native CALL OUT/INOUT, functions and array/JSON TVP primitives",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/31",
         "https://github.com/AlexeyShirshov/pginline/issues/14"
       ],
-      "markers": [],
+      "markers": [
+        "ordered-batch",
+        "batch-rollback",
+        "batch-guard-cancel",
+        "procedure-results"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.core/DataContext/Roles/IBatchExecutor.cs",

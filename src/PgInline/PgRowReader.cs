@@ -59,6 +59,12 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     public string? GetText(int ordinal) => CurrentRow[ordinal];
     public T Get<T>(int ordinal) => PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid,
         CurrentRow[ordinal] ?? throw new InvalidOperationException("The PostgreSQL field is NULL."));
+    public T Get<T>(int ordinal, PgCodec<T> codec) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]).Value;
+
+    public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
+
     public T? GetNullable<T>(int ordinal) where T : struct => IsNull(ordinal) ? null : Get<T>(ordinal);
 
     /// <summary>Request cooperative cancellation and stop delivering rows.

@@ -149,8 +149,8 @@ internal static class ParameterSmoke
         Require(wide.GetText(0, 0) == "0.123456789012345678901234567891", "Exact numeric text was lost.");
         Expect<ArgumentException>(() => PgParameter.Timestamp(DateTime.UtcNow));
         Expect<ArgumentException>(() => PgParameter.Time(new TimeOnly(1)));
-        var unknown = db.Query("SELECT '{}'::jsonb");
-        Require(unknown.GetText(0, 0) == "{}", "Unknown type raw text was lost.");
+        var unknown = db.Query("SELECT point(1,2)");
+        Require(unknown.GetText(0, 0) == "(1,2)", "Unknown type raw text was lost.");
         Expect<NotSupportedException>(() => unknown.Get<string>(0, 0));
         Console.WriteLine("PASS: scalar-codecs");
     }

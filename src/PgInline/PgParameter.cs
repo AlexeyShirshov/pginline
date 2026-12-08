@@ -44,6 +44,17 @@ public sealed class PgParameter
         return new(typeOid, PgFormat.Binary, value.ToArray());
     }
 
+    public static PgParameter From<T>(PgCodec<T> codec, T value) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).Bind(value);
+    public static PgParameter FromValue<T>(PgCodec<T> codec, PgValue<T> value) =>
+        (codec ?? throw new ArgumentNullException(nameof(codec))).BindValue(value);
+
+    /// <summary>A null CLR nullable element is SQL NULL; JSON null is a JsonElement of kind Null.</summary>
+    public static PgParameter Json(System.Text.Json.JsonElement? value) =>
+        value.HasValue ? PgCodecs.Json.Bind(value.Value) : Null(PgType.Json);
+    public static PgParameter Jsonb(System.Text.Json.JsonElement? value) =>
+        value.HasValue ? PgCodecs.Jsonb.Bind(value.Value) : Null(PgType.Jsonb);
+
     public static PgParameter Text(string? value) => FromText(PgType.Text, value);
     public static PgParameter Bytea(byte[]? value) =>
         value is null ? Null(PgType.Bytea) : FromBinary(PgType.Bytea, value);
