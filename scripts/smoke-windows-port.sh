@@ -68,6 +68,20 @@ if grep -Eiq '(^|[[:space:]])(ERROR|FATAL|PANIC):' "$build/seed-write.log" "$bui
 fi
 echo "PASS: windows-seed-postgresql-roundtrip"
 
+# Separately prove that the archive can execute actual PostgreSQL in the
+# native test host. This is intentionally NOT host-state-safe PgInline.Open.
+# Use the second independently prepared cluster.
+archive="$build/windows_engine_probe.exe"
+test -x "$archive"
+# PostgreSQL's native path routines accept forward-slash Windows paths.
+program="$(cygpath -am "$bin/postgres.exe")"
+data="$(cygpath -am "$fixture/seed copy B")"
+"$archive" write "$program" "$data" "$second" 2>&1 | tee "$build/archive-write.log"
+"$archive" read "$program" "$data" "$second" 2>&1 | tee "$build/archive-read.log"
+grep -Fx 'PASS: windows-native-archive-write' "$build/archive-write.log"
+grep -Fx 'PASS: windows-native-archive-reopen' "$build/archive-read.log"
+echo "PASS: windows-native-archive-sql"
+
 cp -a "$fixture/pristine" "$fixture/reject"
 "$app" --expect-rejected "$(win_path "$fixture/reject")"
 [[ "$(sha256sum "$fixture/reject/global/pg_control" | awk '{print $1}')" == "$original_hash" ]]

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <process.h>
 
 static void check(bool result, const char *description)
 {
@@ -38,7 +39,7 @@ typedef struct probe {
     pginline_win_files *foreign;
 } probe;
 
-static DWORD WINAPI worker(LPVOID context)
+static unsigned __stdcall worker(void *context)
 {
     probe *p = context;
     pginline_win_files files;
@@ -111,7 +112,7 @@ static void file_probe(const wchar_t *engine, const wchar_t *other_host)
     probe p = {utf8(engine), host_handle, host_fd,
         CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), &foreign};
     check(p.ready && p.resume, "create synchronization events");
-    HANDLE thread = CreateThread(NULL, 0, worker, &p, 0, NULL);
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, worker, &p, 0, NULL);
     check(thread != NULL, "create native worker");
     check(WaitForSingleObject(p.ready, 15000) == WAIT_OBJECT_0, "worker ready");
     check(GetCurrentDirectoryW(32768, current) > 0 && !wcscmp(current, cwd),
@@ -125,7 +126,7 @@ static void file_probe(const wchar_t *engine, const wchar_t *other_host)
     check(WaitForSingleObject(thread, 15000) == WAIT_OBJECT_0, "worker finished");
     DWORD code;
     check(GetExitCodeThread(thread, &code) && code == 0, "worker succeeded");
-    check(GetCurrentDirectoryW(32768, current) > 0 && !wcscmp(current, other_host),
+    check(GetCurrentDirectoryW(32768, current) > 0 && !_wcsicmp(current, other_host),
         "worker overwrote changed host cwd");
     check(WriteFile(host_handle, "!", 1, &n, NULL) && n == 1, "host handle lost at worker cleanup");
     check(_write(host_fd, "!", 1) == 1, "host fd lost at worker cleanup");
