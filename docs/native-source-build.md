@@ -38,19 +38,23 @@ The build-time staging step creates a pristine template using the matching initd
 
 Review the upstream source commit, its native patches and licenses. Update both revisions and expected version in `native/upstream.lock`, update the parity matrix engine version and smoke version assertion together, and run a clean source-build regression suite. Record intentional PgInline patches separately, never modify the pinned upstream tree by hand. If patches no longer apply, fail the build and review the change. Rebuild extension modules/runtime resources against the selected engine; do not mix release assets from different revisions.
 
+## pgvector module
+
+The lock pins pgvector 0.8.2 at commit cab9da72c04353f143bb06b42ab70a403daac64a. The build checks out this exact commit, compiles the explicit upstream Makefile's C source inventory with matching configured PostgreSQL headers, portable CPU flags (no -march=native), PIC, and links vector.so against libpginline.so with unresolved symbols forbidden. No system pg_config or installed PostgreSQL is used. The runtime contains vector.so, vector.control, exact-version installation SQL, upgrade scripts and its original license. The build checks the ELF dependency and loads the module with RTLD_LOCAL, verifying it resolves the same PostgreSQL symbol address without promoting symbols to the process global scope. Native smoke and a clean NuGet consumer exercise CREATE EXTENSION and index queries. The seed remains unmodified; callers explicitly CREATE EXTENSION in each database.
+
 ## Licenses
 
-PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `native/licenses/pglite-rs-LICENSE`); PostgreSQL source carries the PostgreSQL license (see `native/licenses/postgresql-COPYRIGHT`). Preserve upstream file notices. The build copies the original notices from the exact pinned checkouts. System zlib/libc and other platform libraries are not bundled by this milestone. The 0.1.2 package stage includes the original PostgreSQL and pglite-rs copyright texts, regex copyright, notice-bearing getopt/crypto/CRC/timezone sources, upstream revision and patch provenance, and records actual OS-provided dynamic dependencies. Further platform/extension redistribution audits remain #21.
+PgInline's own source is MIT. The native pglite-rs recipe/patches are MIT (see `native/licenses/pglite-rs-LICENSE`); PostgreSQL source carries the PostgreSQL license (see `native/licenses/postgresql-COPYRIGHT`). pgvector retains its original PostgreSQL-style license. Preserve upstream file notices. The build copies the original notices from the exact pinned checkouts. System zlib/libc and other platform libraries are not bundled by this milestone. The 0.1.2 package stage includes the original PostgreSQL and pglite-rs copyright texts, regex copyright, notice-bearing getopt/crypto/CRC/timezone sources, upstream revision and patch provenance, and records actual OS-provided dynamic dependencies. Further platform/extension redistribution audits remain #21.
 
 ## PgInline-specific patches
 
-The source build applies all checked-in `native/patches/*.patch` before upstream native patches, including the private embedded startup, synthetic relocatable runtime-path anchor ABI v5 cooperative interrupt/latch polling hook and ABI v6 batch parse-tree guard. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
+The source build applies all checked-in `native/patches/*.patch` before upstream native patches, including the private embedded startup, synthetic relocatable runtime-path anchor ABI v5 cooperative interrupt/latch polling hook and ABI v6 batch parse-tree guard and ABI v7 COPY transport guard. CMake receives matching PostgreSQL source and configured-build headers to compile the diagnostics adapter and private PostgreSQL getopt sources. The build provenance includes the local patch checksum. See [native ABI](native-abi.md) for the Linux/glibc host-isolation contract.
 
 ## Pack and test the actual NuGet artifact
 
 ```bash
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.5 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.5
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.6 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.6
 ```
 
 The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.

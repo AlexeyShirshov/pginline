@@ -10,7 +10,7 @@ source "$root/native/upstream.lock"
     echo "This build currently targets Linux x64." >&2; exit 1;
 }
 
-for tool in git gcc make ar bison flex cmake sha256sum; do
+for tool in git gcc make ar bison flex cmake sha256sum readelf; do
     command -v "$tool" >/dev/null || {
         echo "Missing build dependency: $tool" >&2; exit 1;
     }
