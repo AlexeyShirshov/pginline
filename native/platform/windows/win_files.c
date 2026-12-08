@@ -150,6 +150,11 @@ wchar_t *pginline_win_path(pginline_win_files *files, const char *path)
     return result;
 }
 
+wchar_t *pginline_win_absolute_wide(pginline_win_files *files, const char *path)
+{
+    return resolve(files, path, false);
+}
+
 char *pginline_win_absolute_utf8(pginline_win_files *files, const char *path)
 {
     wchar_t *full = resolve(files, path, false);

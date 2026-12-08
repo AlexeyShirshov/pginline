@@ -22,6 +22,9 @@
 #include <sys/stat.h>
 #include <sys/utime.h>
 
+/* Same declaration as PostgreSQL port/win32_port.h. */
+extern void _dosmaperr(unsigned long);
+
 static _Thread_local pginline_win_files scope;
 static _Thread_local bool active;
 static _Thread_local pginline_win_path_counts counts;
@@ -372,7 +375,9 @@ static int scoped_open(const char *name, int flags, int mode)
  * Unicode directory enumeration is a separate port requirement. */
 static DIR *scoped_opendir(const char *name)
 {
-    wchar_t *path = wide_path(name);
+    /* MinGW's narrow dirent layer may internally append a search pattern
+     * and canonicalize its argument. Give it a normal absolute path. */
+    wchar_t *path = in_scope(name) ? pginline_win_absolute_wide(&scope, name) : NULL;
     if (!path) { dos_error(); return NULL; }
     BOOL substituted = FALSE;
     UINT cp = GetACP();

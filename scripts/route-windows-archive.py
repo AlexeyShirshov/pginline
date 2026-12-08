@@ -51,6 +51,13 @@ def main():
     after = symbols(args.destination, "--undefined-only")
     if selected.keys() & after or not set(selected.values()) <= after:
         raise SystemExit("Archive path redirect symbol audit failed")
+    # Keep the unhandled path-looking imports as review evidence. They are
+    # not a claim of coverage; later ports must account for all of them.
+    import re
+    review = sorted(name for name in undefined - defined - selected.keys()
+                    if re.search(r"file|directory|dirent|cwd|chdir|findfirst|findnext|path|stat|unlink|rename|fopen|mkdir|rmdir|utime", name, re.I))
+    args.mapping.with_name("unreviewed-path-symbols.log").write_text(
+        "".join(name + "\n" for name in review), encoding="ascii", errors="backslashreplace")
     print(f"Routed {len(selected)} actual archive external path references.")
     print("PASS: windows-archive-path-routing")
 

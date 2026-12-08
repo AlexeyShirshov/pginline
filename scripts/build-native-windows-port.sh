@@ -79,6 +79,7 @@ gcc -std=c11 -O2 -Wall -Wextra -I"$platform" \
     -c "$platform/win_engine_paths.c" -o "$output/win_engine_paths.o"
 python3 "$root/scripts/route-windows-archive.py" "$engine/libpglite.a" \
     "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
+cat "$output/redirected-symbols.log"
 # The upstream static archive has a native Windows compatibility path. Link
 # it into a disposable executable, never a library that consumers can load.
 # The same archive is used by the pinned upstream's Windows Rust linkage,

@@ -1,6 +1,7 @@
 /* Disposable Windows port feasibility probe. Uses real pinned PostgreSQL
  * source through the upstream native archive, not the public PgInline ABI.
- * The upstream backend still changes process-global state; this executable
+ * Apart from the private pathname scope, the upstream backend still changes
+ * process-global state; this executable
  * must NEVER be loaded into a consumer process. initdb is run by the test
  * setup, not by this host. No managed-runtime/isolation claim follows.
  */
@@ -261,7 +262,7 @@ int main(int argc, char **argv)
         query("INSERT INTO native_port_probe VALUES(42)", NULL);
     }
     query("SELECT id::text FROM native_port_probe", "42");
-    query("SELECT pg_read_file('PG_VERSION')", "17\n");
+    query("SELECT btrim(pg_read_file('PG_VERSION'), chr(13) || chr(10))", "17");
     query("SELECT (count(*) >= 3)::text FROM pg_ls_dir('base') AS x(name) WHERE name ~ '^[0-9]+$'", "true");
     reset(5);
     input[0] = 'X'; put32(input + 1, 4);
