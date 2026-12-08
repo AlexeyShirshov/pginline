@@ -49,8 +49,8 @@ The source build applies all checked-in `native/patches/*.patch` before upstream
 ## Pack and test the actual NuGet artifact
 
 ```bash
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.2 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.2
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.3 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.3
 ```
 
 The test restores a fresh .NET project from the local package only, runs ordinary build and publish outputs and verifies that no runtime PostgreSQL executable, compiler, environment override or child server is required. The source-built runtime targets Ubuntu 24.04/glibc 2.39, Linux x64 JIT, Linux 5.9+ private descriptor tables, and system zlib; other platforms are not claimed.

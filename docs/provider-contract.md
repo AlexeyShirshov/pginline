@@ -34,7 +34,7 @@ while (rows.Read())
 tx.Commit();
 ```
 
-The example is a target API, not compilable against the current PoC. The current methods are `PgInline.Open`, `Execute(string)`, `Query(string)` and `Dispose`, with buffered string results.
+The example is a target API: the database/session split, transaction object and sequential reader are not implemented. 0.1.3 provides `PgInline.Open`, simple and positional-parameter `Query`/`Execute`, `Prepare` with native statement ownership, buffered metadata/typed getters and `Dispose`. See [parameters and typed results](parameters-and-results.md) for the concrete API.
 
 | Capability | Proposed provider-native contract |
 |---|---|
@@ -82,4 +82,4 @@ Default ordinary .NET JIT, optional Native AOT with identical managed API and na
 
 ## Acceptance and release discipline
 
-The provider contract is the design baseline for #6–#22. This milestone establishes a source-built Linux x64 JIT path and baseline evidence; it does not implement the future API above. Build artifacts are not distributable NuGet packages until #21 resolves matching resources, license notices and consumer tests. See [native source build](native-source-build.md), [host-state audit](host-state-audit.md), and [parity matrix](parity-matrix.json).
+The provider contract is the design baseline for #6–#22. The Linux x64 JIT package and scalar binding/result baseline are implemented incrementally in 0.1.x; the full target API above remains a roadmap. Broader distribution and platform coverage remain in #21. See [native source build](native-source-build.md), [host-state audit](host-state-audit.md), and [parity matrix](parity-matrix.json).

@@ -31,6 +31,9 @@ extern void pgl_pq_flush(void);
 extern ssize_t pq_buffer_remaining_data(void);
 extern int pgl_native_pump(void);
 extern void PostgresMainLongJmp(void);
+/* Defined by the pinned postgres-pglite pglitec.c. Only the engine worker accesses these. */
+extern volatile bool ignore_till_sync;
+extern volatile bool send_ready_for_query;
 extern void PostgresSendReadyForQueryIfNecessary(void);
 extern void pgl_run_atexit_funcs(void);
 extern void pgl_native_reset(void);
@@ -119,13 +122,37 @@ static int contains_message(uint8_t type)
     return 0;
 }
 
+/* Every synchronous exchange has exactly one terminal ReadyForQuery.
+ * Reject a premature/duplicate boundary before exposing the response. */
+static int response_ready_at_end(void)
+{
+    size_t pos = 0;
+    while (response_size - pos >= 5) {
+        const uint8_t *p = response + pos + 1;
+        uint32_t n = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+                   | ((uint32_t)p[2] << 8) | p[3];
+        if (n < 4 || n > response_size - pos - 1)
+            return 0;
+        if (response[pos] == 'Z')
+            return n == 5 && response_size - pos == 6 &&
+                   (p[4] == 'I' || p[4] == 'T' || p[4] == 'E');
+        pos += 1 + n;
+    }
+    return 0;
+}
+
 static int pump(int closing)
 {
     while (input_offset < input_size || pq_buffer_remaining_data() > 0) {
         int rc = pgl_native_pump();
-        if (rc == 100)
+        if (rc == 100) {
             PostgresMainLongJmp();
-        else if (rc != -1) {
+            /* pgl_longjmp sets send_ready_for_query before recovery sets
+             * ignore_till_sync. Match the regular PostgreSQL main loop:
+             * recompute readiness AFTER recovery; an extended-protocol ERROR
+             * must discard messages up to Sync, without an early ReadyForQuery. */
+            send_ready_for_query = !ignore_till_sync;
+        } else if (rc != -1) {
             /* postgres-pglite returns PGLITE_EXIT_ALIVE (99) on
              * Terminate while embedding is active; the native trampoline
              * catches that exit without terminating the host process. */
@@ -238,6 +265,8 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         "-c", "search_path=public", "-c", "exit_on_error=false",
         "-c", "log_checkpoints=false", "-c", "log_min_messages=error",
         "-c", "timezone=UTC", "-c", "log_timezone=UTC",
+        "-c", "datestyle=ISO, YMD", "-c", "intervalstyle=iso_8601",
+        "-c", "bytea_output=hex", "-c", "extra_float_digits=3",
         "-c", "update_process_title=off", "-c", "max_worker_processes=0",
         "-c", "max_parallel_workers=0", "-c", "max_parallel_workers_per_gather=0",
         "-c", "max_parallel_maintenance_workers=0", "-D", data_dir, "postgres"
@@ -278,8 +307,8 @@ static int32_t exchange_engine(const uint8_t *input, size_t length, pginline_buf
         return fail(out, PGINLINE_RESPONSE_LIMIT, "PostgreSQL response exceeded the 16 MiB buffer limit");
     if (rc != CALL_OK)
         return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL engine failed during request execution");
-    if (!contains_message('Z'))
-        return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL did not reach ReadyForQuery");
+    if (!response_ready_at_end() || ignore_till_sync)
+        return fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL response lacks a single terminal ReadyForQuery or remains out of sync");
     return buffer_copy(out, response, response_size);
 }
 
@@ -388,21 +417,110 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const cha
     }
     pthread_mutex_unlock(&api_lock); return rc;
 }
+/* Validate the complete bounded request BEFORE touching the engine. A
+ * frontend exchange must end at one Sync (or be one simple Query).
+ * Restrict portals to unnamed, Execute to all rows, and result format to text.
+ * PostgreSQL validates SQL, parameter types/counts and actual Bind contents. */
+static uint32_t read_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int take_cstring(const uint8_t **p, const uint8_t *end)
+{
+    const uint8_t *z = memchr(*p, 0, (size_t)(end - *p));
+    if (!z) return 0;
+    *p = z + 1;
+    return 1;
+}
+
+static int take_u16(const uint8_t **p, const uint8_t *end, uint16_t *value)
+{
+    if (end - *p < 2) return 0;
+    *value = (uint16_t)(((uint16_t)(*p)[0] << 8) | (*p)[1]);
+    *p += 2;
+    return 1;
+}
+
+static int valid_body(uint8_t kind, const uint8_t *p, const uint8_t *end)
+{
+    uint16_t n, formats, code;
+    switch (kind) {
+        case 'P':
+            if (!take_cstring(&p, end) || !take_cstring(&p, end) ||
+                !take_u16(&p, end, &n)) return 0;
+            return (size_t)(end - p) == (size_t)n * 4;
+        case 'B':
+            if (p == end || *p++ != 0 || !take_cstring(&p, end) ||
+                !take_u16(&p, end, &formats)) return 0;
+            for (uint32_t i = 0; i < formats; ++i)
+                if (!take_u16(&p, end, &code) || code > 1) return 0;
+            if (!take_u16(&p, end, &n) ||
+                (formats != 0 && formats != 1 && formats != n)) return 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (end - p < 4) return 0;
+                uint32_t size = read_u32(p);
+                p += 4;
+                if (size == UINT32_MAX) continue; /* SQL NULL */
+                if (size > (size_t)(end - p)) return 0;
+                p += size;
+            }
+            return take_u16(&p, end, &n) && n == 0 && p == end;
+        case 'D':
+            if (p == end) return 0;
+            code = *p++;
+            if (code == 'P')
+                return end - p == 1 && *p == 0;
+            return code == 'S' && take_cstring(&p, end) && p == end;
+        case 'E':
+            return end - p == 5 && *p == 0 && read_u32(p + 1) == 0;
+        case 'C':
+            return end - p >= 3 && *p++ == 'S' && *p != 0 &&
+                   take_cstring(&p, end) && p == end;
+        case 'S':
+            return p == end;
+        default:
+            return 0;
+    }
+}
+
+static int valid_request(const uint8_t *input, size_t length)
+{
+    if (input[0] == 'Q' || input[0] == '?') {
+        if (read_u32(input + 1) != length - 1) return 0;
+        if (input[0] == '?') return length == 5; /* isolated FATAL probe */
+        return length >= 6 && input[length - 1] == 0 &&
+               !memchr(input + 5, 0, length - 6);
+    }
+    char kinds[6] = {0};
+    size_t count = 0, pos = 0;
+    while (pos < length) {
+        if (count == sizeof(kinds) - 1 || length - pos < 5) return 0;
+        uint8_t kind = input[pos];
+        uint32_t size = read_u32(input + pos + 1);
+        if (size < 4 || size > length - pos - 1) return 0;
+        const uint8_t *body = input + pos + 5;
+        if (!valid_body(kind, body, input + pos + 1 + size)) return 0;
+        /* Statement Describe is valid only for Prepare; portal Describe
+         * is valid only for an Execute exchange. */
+        if (kind == 'D' && *body != (count == 1 && kinds[0] == 'P' ? 'S' : 'P'))
+            return 0;
+        kinds[count++] = (char)kind;
+        pos += 1 + size;
+    }
+    return !strcmp(kinds, "PBDES") || !strcmp(kinds, "PDS") ||
+           !strcmp(kinds, "BDES") || !strcmp(kinds, "CS");
+}
+
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
     if (!input || length < 5 || length > 16u * 1024u * 1024u)
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request size");
-    uint32_t declared = ((uint32_t)input[1] << 24) | ((uint32_t)input[2] << 16) |
-                        ((uint32_t)input[3] << 8) | input[4];
-    if (declared != length - 1 ||
-        (input[0] == 'Q' && (length < 6 || input[length - 1] != 0 || memchr(input + 5, 0, length - 6))))
-        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid PostgreSQL request frame");
-    /* Reserve a complete invalid type for the isolated FATAL protocol test;
-     * extended protocol, COPY messages and external Terminate are not supported. */
-    if (input[0] != 'Q' && input[0] != '?')
-        return fail(out, PGINLINE_INVALID_ARGUMENT, "Only simple query requests are supported");
+    if (!valid_request(input, length))
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid or unsupported PostgreSQL request sequence");
     pthread_mutex_lock(&api_lock);
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");

@@ -38,6 +38,34 @@ static pginline_buffer query(const char *sql)
     free(input); ok(rc, out);
     return out;
 }
+/* Inspect frames, not a byte substring: ErrorResponse must precede one
+ * terminal ReadyForQuery, and no skipped command may run after Parse fails. */
+static void check_parse_error(pginline_buffer out)
+{
+    size_t pos = 0;
+    int errors = 0, ready = 0;
+    while (pos < out.length) {
+        check(out.length - pos >= 5, "Truncated error response frame");
+        const uint8_t *p = out.data + pos;
+        uint32_t n = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |
+                     ((uint32_t)p[3] << 8) | p[4];
+        check(n >= 4 && n <= out.length - pos - 1, "Invalid error response length");
+        check(!ready, "Response continued after ReadyForQuery");
+        if (p[0] == 'E') {
+            check(memmem(p + 5, n - 4, "C42601", 7) != NULL, "Parse error lacked SQLSTATE 42601");
+            errors++;
+        } else if (p[0] == 'Z') {
+            check(n == 5 && p[5] == 'I', "Incorrect ReadyForQuery transaction state");
+            ready++;
+        } else {
+            check(p[0] != '1' && p[0] != '2' && p[0] != 'T' && p[0] != 'D' &&
+                  p[0] != 'C', "Failed Parse unexpectedly executed a skipped message");
+        }
+        pos += 1 + n;
+    }
+    check(errors == 1 && ready == 1, "Expected exactly one ErrorResponse and terminal ReadyForQuery");
+}
+
 static void host_handler(int signo) { (void)signo; }
 static void check_host(void)
 {
@@ -218,6 +246,37 @@ int main(int argc, char **argv)
     rc = pginline_exchange(invalid, sizeof(invalid), &out);
     check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Invalid-frame error missing");
     pginline_free(out.data);
+    const uint8_t extended[] = {
+        80, 0, 0, 0, 26, 0, 83, 69, 76, 69, 67, 84, 32, 36, 49, 58, 58, 105, 110, 116, 0, 0, 1, 0, 0, 0, 23,
+        66, 0, 0, 0, 22, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 4, 0, 0, 0, 42, 0, 0,
+        68, 0, 0, 0, 6, 80, 0,
+        69, 0, 0, 0, 9, 0, 0, 0, 0, 0,
+        83, 0, 0, 0, 4
+    };
+    rc = pginline_exchange(extended, sizeof(extended) - 5, &out);
+    check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Missing Sync was accepted");
+    pginline_free(out.data);
+    uint8_t malformed[sizeof(extended)];
+    memcpy(malformed, extended, sizeof(extended));
+    malformed[28] = 0xff; /* impossible Bind frame length */
+    rc = pginline_exchange(malformed, sizeof(malformed), &out);
+    check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Malformed Bind frame was accepted");
+    pginline_free(out.data);
+    /* Same valid frame sequence, intentionally invalid SQL in Parse. This
+     * reproduces the upstream premature ReadyForQuery ordering bug. */
+    memcpy(malformed, extended, sizeof(extended));
+    malformed[6] = 'X'; /* XELECT $1::int */
+    rc = pginline_exchange(malformed, sizeof(malformed), &out);
+    ok(rc, out);
+    check_parse_error(out);
+    pginline_free(out.data);
+    /* The next complete extended request must work without reconnecting. */
+    rc = pginline_exchange(extended, sizeof(extended), &out);
+    ok(rc, out);
+    const uint8_t row[] = {'D',0,0,0,12,0,1,0,0,0,2,'4','2'};
+    check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Native binary Bind did not return 42");
+    pginline_free(out.data);
+    puts("PASS: extended-frame-validation");
     pginline_buffer recovered = query("SELECT 1");
     pginline_free(recovered.data);
     check_host();

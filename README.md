@@ -2,7 +2,7 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 preview (0.1.2). Not production-ready.
+**Status:** Experimental Linux x64 preview (0.1.3). Not production-ready.
 
 ## Requirements
 
@@ -23,13 +23,15 @@ See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) f
 ## Quick start
 
 ```csharp
+using PgInline;
 using Engine = PgInline.PgInline;
 
 using var db = Engine.Open("./data");
 db.Execute("CREATE TABLE IF NOT EXISTS example (id int PRIMARY KEY)");
-db.Execute("INSERT INTO example VALUES (42) ON CONFLICT DO NOTHING");
-var result = db.Query("SELECT id FROM example");
-Console.WriteLine(result.Rows[0][0]); // 42
+db.Execute("INSERT INTO example VALUES ($1) ON CONFLICT DO NOTHING", PgParameter.Int32(42));
+using var statement = db.Prepare("SELECT id FROM example WHERE id=$1", PgType.Int32);
+var result = statement.Query(PgParameter.Int32(42));
+Console.WriteLine(result.Get<int>(0, 0)); // 42
 ```
 
 `PgInline.Open` initializes a missing or empty data directory inside the application by copying the packaged, matching clean catalog template and assigning an independent cluster identity. No runtime initdb or postgres executable is launched. Existing compatible clusters are not reinitialized. Package runtime resources resolve automatically from the application output; no environment variables are required.
@@ -52,7 +54,7 @@ catch (PgSqlException ex)
 
 ## Current limitations
 
-One native engine lifetime and one shared session per process. Synchronous calls from different managed threads are serialized on a dedicated native worker; transactions belong to the shared session, not a caller thread. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, async/cancellation, parameter binding, streaming and arbitrary extensions are future work. Results are buffered strings; requests/responses are bounded. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
+One native engine lifetime and one shared session per process. Synchronous calls from different managed threads are serialized on a dedicated native worker; transactions belong to the shared session, not a caller thread. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, async/cancellation, streaming, binary result sets, batches and arbitrary extensions are future work. Simple queries retain their text rows; positional typed bindings and native prepared statements return buffered rows with PostgreSQL metadata and typed getters. Requests/responses are bounded to 16 MiB. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
 See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
 
@@ -63,8 +65,8 @@ See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/ma
 ```bash
 bash scripts/build-native-linux-x64.sh artifacts/native-linux-x64
 bash scripts/smoke-linux-x64.sh artifacts/native-linux-x64
-bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.2 artifacts/nupkgs
-bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.2
+bash scripts/pack-linux-x64.sh artifacts/native-linux-x64 0.1.3 artifacts/nupkgs
+bash scripts/smoke-nuget-linux-x64.sh artifacts/nupkgs 0.1.3
 ```
 
 ## License

@@ -3,19 +3,24 @@ using System.Text;
 
 namespace PgInline.Interop;
 
+internal enum ReplyKind { Query, Prepare, Close }
+internal sealed record WireReply(PgResult Result, uint[]? ParameterOids);
+
 internal static class WireResult
 {
-    internal static PgResult Parse(ReadOnlySpan<byte> response)
+    internal static WireReply Parse(ReadOnlySpan<byte> response, ReplyKind expected)
     {
-        List<string>? columns = null;
+        List<PgField>? fields = null;
         var rows = new List<string?[]>();
         PgSqlException? error = null;
-        bool completed = false, ready = false;
+        uint[]? parameterOids = null;
+        string commandTag = "";
+        bool completed = false, ready = false, parsed = false, closed = false;
         int offset = 0;
         while (offset < response.Length)
         {
-            if (response.Length - offset < 5)
-                throw new InvalidDataException("Truncated PostgreSQL message.");
+            if (ready || response.Length - offset < 5)
+                throw new InvalidDataException("Unexpected or truncated PostgreSQL message.");
             byte kind = response[offset];
             int length = BinaryPrimitives.ReadInt32BigEndian(response.Slice(offset + 1, 4));
             if (length < 4 || length > response.Length - offset - 1)
@@ -26,42 +31,72 @@ internal static class WireResult
             switch ((char)kind)
             {
                 case 'T':
-                    if (columns is not null)
+                    if (fields is not null)
                         throw new NotSupportedException("Multiple row sets are not supported.");
-                    columns = new List<string>();
+                    fields = new List<PgField>();
                     int count = ReadUInt16(body, ref pos);
                     for (int i = 0; i < count; ++i)
                     {
-                        columns.Add(ReadCString(body, ref pos));
-                        // Remaining RowDescription metadata: table, attribute,
-                        // type OID, size, modifier and format.
-                        if (body.Length - pos < 18)
-                            throw new InvalidDataException("Truncated column metadata.");
-                        pos += 18;
+                        string name = ReadCString(body, ref pos);
+                        uint table = unchecked((uint)ReadInt32(body, ref pos));
+                        short attribute = unchecked((short)ReadUInt16(body, ref pos));
+                        uint oid = unchecked((uint)ReadInt32(body, ref pos));
+                        short size = unchecked((short)ReadUInt16(body, ref pos));
+                        int modifier = ReadInt32(body, ref pos);
+                        var format = (PgFormat)ReadUInt16(body, ref pos);
+                        if (format != PgFormat.Text)
+                            throw new InvalidDataException("Unexpected binary result format.");
+                        fields.Add(new PgField(name, oid, table, attribute, size, modifier, format));
                     }
+                    End(body, pos);
                     break;
                 case 'D':
                     int n = ReadUInt16(body, ref pos);
-                    if (columns is null || columns.Count != n)
+                    if (fields is null || fields.Count != n)
                         throw new InvalidDataException("DataRow does not match RowDescription.");
                     var values = new string?[n];
                     for (int i = 0; i < n; ++i)
                     {
                         int size = ReadInt32(body, ref pos);
-                        if (size == -1)
-                            continue;
+                        if (size == -1) continue;
                         if (size < 0 || size > body.Length - pos)
                             throw new InvalidDataException("Invalid field length.");
                         values[i] = Encoding.UTF8.GetString(body.Slice(pos, size));
                         pos += size;
                     }
+                    End(body, pos);
                     rows.Add(values);
+                    break;
+                case 't':
+                    if (parameterOids is not null)
+                        throw new InvalidDataException("Duplicate ParameterDescription.");
+                    parameterOids = new uint[ReadUInt16(body, ref pos)];
+                    for (int i = 0; i < parameterOids.Length; ++i)
+                        parameterOids[i] = unchecked((uint)ReadInt32(body, ref pos));
+                    End(body, pos);
+                    break;
+                case '1':
+                    End(body, 0);
+                    parsed = true;
+                    break;
+                case '3':
+                    End(body, 0);
+                    closed = true;
+                    break;
+                case '2':
+                case 'n':
+                    End(body, 0);
                     break;
                 case 'E':
                     error = ReadError(body);
                     break;
                 case 'C':
+                    commandTag = ReadCString(body, ref pos);
+                    End(body, pos);
+                    completed = true;
+                    break;
                 case 'I':
+                    End(body, 0);
                     completed = true;
                     break;
                 case 'Z':
@@ -72,13 +107,23 @@ internal static class WireResult
             }
         }
 
-        if (!ready)
-            throw new InvalidDataException("The PostgreSQL response did not reach ReadyForQuery.");
-        if (error is not null)
-            throw error;
-        if (!completed)
+        if (!ready) throw new InvalidDataException("The PostgreSQL response did not reach ReadyForQuery.");
+        if (error is not null) throw error;
+        if (expected == ReplyKind.Query && !completed ||
+            expected == ReplyKind.Prepare && (!parsed || parameterOids is null) ||
+            expected == ReplyKind.Close && !closed)
             throw new InvalidDataException("The PostgreSQL response is incomplete.");
-        return new PgResult(columns is null ? Array.Empty<string>() : columns, rows);
+        var metadata = fields?.ToArray() ?? Array.Empty<PgField>();
+        return new WireReply(new PgResult(Array.ConvertAll(metadata, static f => f.Name), rows)
+        {
+            Fields = metadata,
+            CommandTag = commandTag
+        }, parameterOids);
+    }
+
+    private static void End(ReadOnlySpan<byte> body, int pos)
+    {
+        if (body.Length != pos) throw new InvalidDataException("Unexpected trailing PostgreSQL message bytes.");
     }
 
     private static PgSqlException ReadError(ReadOnlySpan<byte> body)
@@ -98,8 +143,7 @@ internal static class WireResult
     private static string ReadCString(ReadOnlySpan<byte> body, ref int pos)
     {
         int end = body[pos..].IndexOf((byte)0);
-        if (end < 0)
-            throw new InvalidDataException("Unterminated PostgreSQL string.");
+        if (end < 0) throw new InvalidDataException("Unterminated PostgreSQL string.");
         var result = Encoding.UTF8.GetString(body.Slice(pos, end));
         pos += end + 1;
         return result;
@@ -107,8 +151,7 @@ internal static class WireResult
 
     private static ushort ReadUInt16(ReadOnlySpan<byte> body, ref int pos)
     {
-        if (body.Length - pos < 2)
-            throw new InvalidDataException("Truncated PostgreSQL integer.");
+        if (body.Length - pos < 2) throw new InvalidDataException("Truncated PostgreSQL integer.");
         ushort result = BinaryPrimitives.ReadUInt16BigEndian(body[pos..]);
         pos += 2;
         return result;
@@ -116,8 +159,7 @@ internal static class WireResult
 
     private static int ReadInt32(ReadOnlySpan<byte> body, ref int pos)
     {
-        if (body.Length - pos < 4)
-            throw new InvalidDataException("Truncated PostgreSQL integer.");
+        if (body.Length - pos < 4) throw new InvalidDataException("Truncated PostgreSQL integer.");
         int result = BinaryPrimitives.ReadInt32BigEndian(body[pos..]);
         pos += 4;
         return result;

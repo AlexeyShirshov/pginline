@@ -19,7 +19,7 @@ Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
     "Unexpected PostgreSQL symbol in the host before opening the engine.");
 
 using var db = Engine.Open(path);
-Require(PgInlineRuntime.AbiVersion == 3, "Unexpected ABI.");
+Require(PgInlineRuntime.AbiVersion == 4, "Unexpected ABI.");
 Require(db.Query("SELECT pg_backend_pid()").Rows[0][0] == Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
     "PostgreSQL did not execute in the consumer process.");
 Require(db.Query("SELECT current_setting('server_version_num')").Rows[0][0] == "170005", "Wrong PostgreSQL version.");
@@ -43,6 +43,18 @@ catch (PgSqlException ex)
     Require(ex.SqlState == "23505", "Incorrect SQLSTATE.");
 }
 Require(db.Query("SELECT count(*) FROM package_probe").Rows[0][0] == "1", "Recovery failed.");
+using (var statement = db.Prepare("SELECT id, $2::text AS label FROM package_probe WHERE id=$1",
+           PgType.Int32, PgType.Text))
+{
+    var bound = statement.Query(PgParameter.Int32(42), PgParameter.Text("Привет ' ; --"));
+    Require(bound.Get<int>(0, 0) == 42 && bound.Get<string>(0, 1) == "Привет ' ; --" &&
+            bound.Fields[0].TypeOid == 23, "Installed package failed native prepared binding/typed result.");
+    Require(statement.Query(PgParameter.Int32(-1), PgParameter.Text(null)).Rows.Count == 0,
+            "Installed package failed rebind.");
+}
+Require(db.Scalar<Guid>("SELECT $1", PgParameter.Uuid(Guid.Empty)) == Guid.Empty,
+        "Installed package failed binary UUID binding.");
+Console.WriteLine("PASS: package-parameterized-consumer");
 
 if (mode == "write")
 {

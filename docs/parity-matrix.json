@@ -210,14 +210,20 @@
     },
     {
       "id": "parameters",
-      "capability": "Typed bind, positional placeholders, null/type inference, preparation/rebind/cache invalidation",
+      "capability": "Native extended query positional bind, UTF-8/binary/NULL/inferred types, named prepare/rebind/release, schema invalidation and recovery",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/27",
         "https://github.com/AlexeyShirshov/pginline/issues/9"
       ],
-      "markers": [],
+      "markers": [
+        "extended-bind",
+        "prepared-reuse",
+        "prepared-invalidation",
+        "extended-transaction-recovery",
+        "extended-frame-validation"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.postgres/PostgresDialect.cs"
@@ -225,28 +231,32 @@
     },
     {
       "id": "typed-results",
-      "capability": "Column metadata, typed access, counts, scalar/nonquery/RETURNING",
+      "capability": "Buffered text-mode rows with column OID/origin metadata, typed access, DML command tag/count and RETURNING (streaming separate)",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/28",
         "https://github.com/AlexeyShirshov/pginline/issues/10"
       ],
-      "markers": [],
+      "markers": [
+        "typed-buffered-results"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs"
       ]
     },
     {
       "id": "scalar-types",
-      "capability": "Numeric, text, bytea, UUID, date/time, interval, tid/xid, enum mapping",
+      "capability": "Scalar bool/integer/float/numeric/text/bytea/UUID/date/time/timestamp/timestamptz/interval/timetz/tid/xid/OID codecs with raw-text fallback and explicit precision checks",
       "owner": "driver",
-      "status": "planned",
+      "status": "baseline",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/29",
         "https://github.com/AlexeyShirshov/pginline/issues/11"
       ],
-      "markers": [],
+      "markers": [
+        "scalar-codecs"
+      ],
       "sources": [
         "src/nextorm.postgres/PostgresDataContext.cs",
         "src/nextorm.postgres/PostgresIntervalReader.cs"

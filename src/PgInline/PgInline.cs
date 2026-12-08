@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using PgInline.Interop;
@@ -17,6 +16,7 @@ public sealed class PgInline : IDisposable
     private readonly object _gate = new();
     private bool _disposed;
     private bool _failed;
+    private long _nextStatement;
 
     private PgInline() { }
 
@@ -59,39 +59,122 @@ public sealed class PgInline : IDisposable
 
     public void Execute(string sql) => _ = Query(sql);
 
-    public unsafe PgResult Query(string sql)
+    public void Execute(string sql, params PgParameter[] parameters) => _ = Query(sql, parameters);
+
+    /// <summary>One simple-query exchange; preserves the original text-row API.</summary>
+    public PgResult Query(string sql)
     {
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_failed)
-                throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
-            ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-            if (sql.Contains('\0'))
-                throw new ArgumentException("SQL must not contain NUL characters.", nameof(sql));
+            EnsureUsable();
+            return Exchange(WireRequest.Simple(sql), ReplyKind.Query).Result;
+        }
+    }
 
-            int byteCount = Encoding.UTF8.GetByteCount(sql);
-            if (byteCount > 16 * 1024 * 1024 - 6)
-                throw new ArgumentException("SQL request exceeds the native 16 MiB limit.", nameof(sql));
-            var packet = new byte[checked(byteCount + 6)];
-            packet[0] = (byte)'Q';
-            BinaryPrimitives.WriteInt32BigEndian(packet.AsSpan(1), packet.Length - 1);
-            Encoding.UTF8.GetBytes(sql.AsSpan(), packet.AsSpan(5));
+    /// <summary>Parse, bind, describe and execute one statement using native positional parameters.</summary>
+    public PgResult Query(string sql, params PgParameter[] parameters)
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            return Exchange(WireRequest.Query(sql, parameters), ReplyKind.Query).Result;
+        }
+    }
 
-            fixed (byte* input = packet)
+    /// <summary>Return the affected-row count for a DML command, or null if not supplied.</summary>
+    public long? ExecuteNonQuery(string sql, params PgParameter[] parameters) =>
+        Query(sql, parameters).AffectedRows;
+
+    public T Scalar<T>(string sql, params PgParameter[] parameters) =>
+        Query(sql, parameters).Get<T>(0, 0);
+
+    /// <summary>Prepare a named, session-owned PostgreSQL statement. Empty types
+    /// let PostgreSQL infer all parameter types; Unknown (OID 0) allows individual inference.</summary>
+    public PgPreparedStatement Prepare(string sql, params PgType[] parameterTypes)
+    {
+        ArgumentNullException.ThrowIfNull(parameterTypes);
+        return PrepareWithOids(sql, Array.ConvertAll(parameterTypes, static t => (uint)t));
+    }
+
+    public PgPreparedStatement PrepareWithOids(string sql, params uint[] parameterTypeOids)
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            string name = "pginline_" + checked(++_nextStatement).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            try
             {
-                int rc = NativeMethods.Exchange(input, (nuint)packet.Length, out var output);
+                var reply = Exchange(WireRequest.Prepare(name, sql, parameterTypeOids), ReplyKind.Prepare);
+                return new PgPreparedStatement(this, name, reply.ParameterOids!);
+            }
+            catch (PgSqlException)
+            {
+                // Parse might have registered a name before Describe failed.
+                // PostgreSQL Close of a missing statement is also harmless.
+                _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+                throw;
+            }
+        }
+    }
+
+    internal PgResult ExecutePrepared(string name, uint[] types, PgParameter[] parameters)
+    {
+        lock (_gate)
+        {
+            EnsureUsable();
+            ArgumentNullException.ThrowIfNull(parameters);
+            if (types.Length != parameters.Length)
+                throw new ArgumentException("Incorrect prepared parameter count.", nameof(parameters));
+            for (int i = 0; i < parameters.Length; ++i)
+            {
+                ArgumentNullException.ThrowIfNull(parameters[i]);
+                if (parameters[i].TypeOid != 0 && parameters[i].TypeOid != types[i])
+                    throw new ArgumentException($"Parameter {i + 1} expects PostgreSQL OID {types[i]}.", nameof(parameters));
+            }
+            return Exchange(WireRequest.Bind(name, parameters), ReplyKind.Query).Result;
+        }
+    }
+
+    internal void ClosePrepared(string name)
+    {
+        lock (_gate)
+        {
+            // Disposing a statement after its owning session is safe.
+            if (!_disposed && !_failed)
+                _ = Exchange(WireRequest.Close(name), ReplyKind.Close);
+        }
+    }
+
+    private void EnsureUsable()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_failed)
+            throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
+    }
+
+    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind)
+    {
+        fixed (byte* input = packet)
+        {
+            int rc = NativeMethods.Exchange(input, (nuint)packet.Length, out var output);
+            try
+            {
+                if (rc != 0 && rc != 1)
+                    _failed = true;
+                CheckStatus(rc, output, "Native PostgreSQL request failed");
                 try
                 {
-                    if (rc != 0 && rc != 1)
-                        _failed = true;
-                    CheckStatus(rc, output, "Native PostgreSQL request failed");
-                    return WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)));
+                    return WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
                 }
-                finally
+                catch (InvalidDataException)
                 {
-                    NativeMethods.Free(output.Data);
+                    _failed = true;
+                    throw;
                 }
+            }
+            finally
+            {
+                NativeMethods.Free(output.Data);
             }
         }
     }

@@ -1,5 +1,36 @@
+using System.Globalization;
+
 namespace PgInline;
 
-/// <summary>One simple-query result. Values use PostgreSQL's text representation;
-/// SQL NULL is represented as null. Type conversion is not part of this experiment.</summary>
-public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<string?[]> Rows);
+/// <summary>Buffered, managed-owned text rows plus PostgreSQL metadata. Unknown
+/// types remain available as raw text. Results survive statement/session disposal.</summary>
+public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<string?[]> Rows)
+{
+    public IReadOnlyList<PgField> Fields { get; init; } = Array.Empty<PgField>();
+    public string CommandTag { get; init; } = "";
+    /// <summary>DML affected rows; null for commands without a DML count.</summary>
+    public long? AffectedRows
+    {
+        get
+        {
+            int first = CommandTag.IndexOf(' ');
+            if (first < 0) return null;
+            string operation = CommandTag[..first];
+            if (operation is not ("INSERT" or "UPDATE" or "DELETE" or "MERGE" or "COPY")) return null;
+            return long.TryParse(CommandTag.AsSpan(CommandTag.LastIndexOf(' ') + 1),
+                NumberStyles.None, CultureInfo.InvariantCulture, out long count) ? count : null;
+        }
+    }
+
+    public bool IsNull(int row, int ordinal) => Rows[row][ordinal] is null;
+    public string? GetText(int row, int ordinal) => Rows[row][ordinal];
+
+    public T Get<T>(int row, int ordinal)
+    {
+        string value = Rows[row][ordinal] ?? throw new InvalidOperationException("The PostgreSQL field is NULL.");
+        return PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid, value);
+    }
+
+    public T? GetNullable<T>(int row, int ordinal) where T : struct =>
+        IsNull(row, ordinal) ? null : Get<T>(row, ordinal);
+}
