@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <limits.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,10 +111,138 @@ static bool cleanup_resources(void)
     return ok;
 }
 
+
+/* The normal PG win32env object calls SetEnvironmentVariable and loads
+ * multiple CRTs to update their environment caches. It is excluded only
+ * from the private archive; these three PG entry points replace it. */
+typedef struct env_entry {
+    char *name, *value;
+    struct env_entry *next;
+} env_entry;
+static _Thread_local env_entry *environment;
+static _Thread_local char *saved_locale;
+static _Thread_local int saved_locale_mode;
+
+static bool valid_name(const char *name)
+{
+    return name && *name && !strchr(name, '=');
+}
+static char *private_getenv(const char *name)
+{
+    if (!active || !valid_name(name)) return NULL;
+    ++counts.environment_reads;
+    for (env_entry *p = environment; p; p = p->next)
+        if (!_stricmp(p->name, name)) return p->value;
+    return NULL;
+}
+int pgwin32_setenv(const char *name, const char *value, int overwrite)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!valid_name(name) || !value) { errno = EINVAL; return -1; }
+    for (env_entry *p = environment; p; p = p->next) {
+        if (_stricmp(p->name, name)) continue;
+        if (!overwrite) return 0;
+        char *copy = _strdup(value);
+        if (!copy) { errno = ENOMEM; return -1; }
+        free(p->value); p->value = copy; ++counts.environment_writes;
+        return 0;
+    }
+    env_entry *p = calloc(1, sizeof(*p));
+    if (!p) { errno = ENOMEM; return -1; }
+    p->name = _strdup(name); p->value = _strdup(value);
+    if (!p->name || !p->value) {
+        free(p->name); free(p->value); free(p); errno = ENOMEM; return -1;
+    }
+    p->next = environment; environment = p; ++counts.environment_writes;
+    return 0;
+}
+int pgwin32_unsetenv(const char *name)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!valid_name(name)) { errno = EINVAL; return -1; }
+    env_entry **link = &environment;
+    while (*link) {
+        env_entry *p = *link;
+        if (!_stricmp(p->name, name)) {
+            *link = p->next;
+            free(p->name); free(p->value); free(p);
+            ++counts.environment_writes;
+            break;
+        }
+        link = &p->next;
+    }
+    return 0;
+}
+int pgwin32_putenv(const char *assignment)
+{
+    if (!active) { errno = EPERM; return -1; }
+    if (!assignment) { errno = EINVAL; return -1; }
+    const char *equals = strchr(assignment, '=');
+    if (!equals || equals == assignment) { errno = EINVAL; return -1; }
+    size_t n = (size_t)(equals - assignment);
+    char *name = malloc(n + 1);
+    if (!name) { errno = ENOMEM; return -1; }
+    memcpy(name, assignment, n); name[n] = 0;
+    int result = equals[1] ? pgwin32_setenv(name, equals + 1, 1) : pgwin32_unsetenv(name);
+    free(name);
+    return result;
+}
+bool pginline_win_engine_env_set(const char *name, const char *value)
+{
+    return pgwin32_setenv(name, value, 1) == 0;
+}
+static int private_putenv_s(const char *name, const char *value)
+{
+    if (!value) return EINVAL;
+    if (!*value) return pgwin32_unsetenv(name) == 0 ? 0 : errno;
+    return pgwin32_setenv(name, value, 1) == 0 ? 0 : errno;
+}
+static void release_environment(void)
+{
+    while (environment) {
+        env_entry *p = environment; environment = p->next;
+        free(p->name); free(p->value); free(p);
+    }
+}
+
+/* UCRT locale changes are per-thread after enabling this mode. Do not
+ * change global locale or restore it with a process-wide setlocale call.
+ * PostgreSQL's win32setlocale compatibility routine still performs its
+ * normal name validation and mapping on the isolated engine thread. */
+static bool begin_locale(void)
+{
+    const char *current = setlocale(LC_ALL, NULL);
+    saved_locale = current ? _strdup(current) : NULL;
+    if (!saved_locale) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    saved_locale_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    if (saved_locale_mode == -1) {
+        free(saved_locale); saved_locale = NULL;
+        SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+    if (!setlocale(LC_ALL, "C")) {
+        _configthreadlocale(saved_locale_mode);
+        free(saved_locale); saved_locale = NULL;
+        SetLastError(ERROR_INVALID_PARAMETER); return false;
+    }
+    return true;
+}
+static bool end_locale(void)
+{
+    bool ok = setlocale(LC_ALL, saved_locale) != NULL;
+    if (_configthreadlocale(saved_locale_mode) == -1) ok = false;
+    free(saved_locale); saved_locale = NULL;
+    return ok;
+}
+
 bool pginline_win_engine_paths_begin(const char *absolute)
 {
     if (active) { SetLastError(ERROR_ALREADY_INITIALIZED); return false; }
     if (!pginline_win_files_init(&scope, absolute)) return false;
+    if (!begin_locale()) {
+        DWORD error = GetLastError();
+        pginline_win_files_release(&scope);
+        SetLastError(error); return false;
+    }
     memset(&counts, 0, sizeof(counts));
     active = true;
     return true;
@@ -125,7 +254,9 @@ bool pginline_win_engine_paths_end(pginline_win_path_counts *result)
     *result = counts;
     active = false;
     bool scope_ok = pginline_win_files_release(&scope);
-    return resources_ok && scope_ok;
+    release_environment();
+    bool locale_ok = end_locale();
+    return resources_ok && scope_ok && locale_ok;
 }
 
 static bool relative_path(const char *path)
@@ -675,3 +806,10 @@ REDIRECT(int, __cdecl, fclose, scoped_fclose, (FILE *f), (f));
 REDIRECT(struct dirent *, __cdecl, readdir, scoped_readdir, (DIR *d), (d));
 REDIRECT(int, __cdecl, closedir, scoped_closedir, (DIR *d), (d));
 
+
+REDIRECT(char *, __cdecl, getenv, private_getenv, (const char *n), (n));
+REDIRECT(int, __cdecl, putenv, pgwin32_putenv, (const char *a), (a));
+REDIRECT(int, __cdecl, _putenv, pgwin32_putenv, (const char *a), (a));
+REDIRECT(int, __cdecl, setenv, pgwin32_setenv, (const char *n,const char *v,int o), (n,v,o));
+REDIRECT(int, __cdecl, unsetenv, pgwin32_unsetenv, (const char *n), (n));
+REDIRECT(int, __cdecl, _putenv_s, private_putenv_s, (const char *n,const char *v), (n,v));

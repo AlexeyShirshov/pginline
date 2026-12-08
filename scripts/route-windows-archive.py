@@ -29,6 +29,12 @@ def main():
     defined = symbols(args.archive, "--defined-only")
     undefined = symbols(args.archive, "--undefined-only")
     adapter = symbols(args.adapter, "--defined-only")
+    # The private archive must not contain PostgreSQL's process-global
+    # environment setter implementation. The adapter provides the exact
+    # three replacements as ordinary C symbols.
+    env_names = {"pgwin32_putenv", "pgwin32_setenv", "pgwin32_unsetenv"}
+    if env_names & defined or not env_names <= adapter:
+        raise SystemExit("Unsafe Windows environment object or missing private replacements")
     # The C adapter's explicitly exported replacements are the allowlist.
     prefix = "pginline_redirect_"
     replacements = {name.removeprefix(prefix): name for name in adapter if name.startswith(prefix)}
@@ -42,7 +48,7 @@ def main():
                   ("CreateFileA",),
                   ("GetFileAttributesA", "GetFileAttributesExA"),
                   ("CloseHandle",), ("_open_osfhandle",), ("close", "_close"),
-                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("closedir",)):
+                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("closedir",), ("getenv",)):
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
     if not selected:

@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <errno.h>
+#include <locale.h>
 
 #define CAP (1024u * 1024u)
 static unsigned char input[CAP], output[CAP];
@@ -30,6 +31,11 @@ static HANDLE host_file = INVALID_HANDLE_VALUE;
 static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
+static char *host_locale;
+extern char *pginline_redirect_getenv(const char *);
+extern int pgwin32_setenv(const char *, const char *, int);
+extern int pgwin32_unsetenv(const char *);
+extern int pgwin32_putenv(const char *);
 extern BOOL WINAPI pginline_redirect_CloseHandle(HANDLE);
 extern int pginline_redirect_close(int);
 extern FILE *pginline_redirect__fdopen(int, const char *);
@@ -67,13 +73,21 @@ static bool host_intact(void)
         ok = GetHandleInformation(host_file, &flags) &&
             _get_osfhandle(host_fd) != -1 && host_stream && _fileno(host_stream) >= 0;
     }
+    char variable[128];
+    const char *crt_user = getenv("PGUSER");
+    if (host_locale)
+        ok = ok && crt_user && !strcmp(crt_user, "pginline-host-user") &&
+            GetEnvironmentVariableA("PGUSER", variable, sizeof(variable)) > 0 &&
+            !strcmp(variable, "pginline-host-user");
     return ok;
 }
 static unsigned __stdcall host_monitor(void *unused)
 {
     (void)unused;
     do {
-        if (!host_intact()) InterlockedExchange(&host_bad, 1);
+        const char *locale = setlocale(LC_CTYPE, NULL);
+        if (!host_intact() || !locale || strcmp(locale, host_locale))
+            InterlockedExchange(&host_bad, 1);
         InterlockedIncrement(&host_reads);
         SetEvent(host_started);
     } while (WaitForSingleObject(host_stop, 1) == WAIT_TIMEOUT);
@@ -223,7 +237,7 @@ static void query(const char *sql, const char *scalar)
 
 static void environment(const char *name, const char *value)
 {
-    require(_putenv_s(name, value) == 0, "disposable test host environment");
+    require(pginline_win_engine_env_set(name, value), "initialize private engine environment");
 }
 
 int main(int argc, char **argv)
@@ -236,6 +250,15 @@ int main(int argc, char **argv)
     require(strlen(argv[2]) < 1024, "runtime anchor length");
     /* The actual archive now uses private pathname routing. Other upstream
      * process-global startup/teardown semantics remain experimental. */
+    /* Set a different HOST environment/locale before scope startup.
+     * The engine must not mutate either during the native SQL session. */
+    require(_putenv_s("PGUSER", "pginline-host-user") == 0 &&
+        SetEnvironmentVariableA("PGUSER", "pginline-host-user"),
+        "initialize host environment sentinel");
+    const char *locale = setlocale(LC_CTYPE, ".UTF8");
+    require(locale && strcmp(locale, "C"), "establish distinct host locale");
+    host_locale = _strdup(locale);
+    require(host_locale != NULL, "capture host locale");
     require(GetCurrentDirectoryW(32768, host_cwd) > 0, "capture host cwd");
     require(host_intact(), "host sentinel before startup");
     host_file = CreateFileW(L"host-relative.txt", GENERIC_READ,
@@ -266,6 +289,16 @@ int main(int argc, char **argv)
     environment("PGTZ", "UTC");
     environment("PGCLIENTENCODING", "UTF8");
     environment("LANG", "C");
+    require(!strcmp(pginline_redirect_getenv("pguser"), "postgres"),
+        "engine environment is not case-insensitive/private");
+    require(pgwin32_setenv("PGUSER", "ignored", 0) == 0 &&
+        !strcmp(pginline_redirect_getenv("PGUSER"), "postgres"),
+        "private environment overwrite flag");
+    require(pgwin32_putenv("PGINLINE_SCOPE_TEST=value") == 0 &&
+        !strcmp(pginline_redirect_getenv("pginline_scope_test"), "value") &&
+        !getenv("PGINLINE_SCOPE_TEST"), "private putenv leaked");
+    require(pgwin32_unsetenv("PGINLINE_SCOPE_TEST") == 0 &&
+        !pginline_redirect_getenv("PGINLINE_SCOPE_TEST"), "private unsetenv");
     char *args[] = {
         argv[2], "--single", "-O", "-j",
         "-c", "search_path=public",
@@ -311,6 +344,11 @@ int main(int argc, char **argv)
     require(InterlockedCompareExchange(&host_bad,0,0) == 0 && host_intact() &&
         InterlockedCompareExchange(&host_reads,0,0) > 1, "host pathname isolation failed");
     CloseHandle(monitor); CloseHandle(host_stop); CloseHandle(host_started);
+    require(stats.environment_reads > 0 && stats.environment_writes >= 8 &&
+        setlocale(LC_CTYPE, NULL) && !strcmp(setlocale(LC_CTYPE, NULL), host_locale),
+        "private environment/locale evidence missing or host locale changed");
+    free(host_locale); host_locale = NULL;
+    puts("PASS: windows-engine-private-environment-locale");
     require(stats.handle_to_fd > 0 && stats.fd_to_stream > 0 &&
         stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 5,
         "actual archive resource ownership evidence missing or unbalanced");
