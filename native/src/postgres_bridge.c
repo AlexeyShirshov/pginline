@@ -31,6 +31,9 @@ extern void pgl_pq_flush(void);
 extern ssize_t pq_buffer_remaining_data(void);
 extern int pgl_native_pump(void);
 extern void PostgresMainLongJmp(void);
+/* Defined by the pinned postgres-pglite pglitec.c. Only the engine worker accesses these. */
+extern volatile bool ignore_till_sync;
+extern volatile bool send_ready_for_query;
 extern void PostgresSendReadyForQueryIfNecessary(void);
 extern void pgl_run_atexit_funcs(void);
 extern void pgl_native_reset(void);
@@ -119,13 +122,37 @@ static int contains_message(uint8_t type)
     return 0;
 }
 
+/* Every synchronous exchange has exactly one terminal ReadyForQuery.
+ * Reject a premature/duplicate boundary before exposing the response. */
+static int response_ready_at_end(void)
+{
+    size_t pos = 0;
+    while (response_size - pos >= 5) {
+        const uint8_t *p = response + pos + 1;
+        uint32_t n = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+                   | ((uint32_t)p[2] << 8) | p[3];
+        if (n < 4 || n > response_size - pos - 1)
+            return 0;
+        if (response[pos] == 'Z')
+            return n == 5 && response_size - pos == 6 &&
+                   (p[4] == 'I' || p[4] == 'T' || p[4] == 'E');
+        pos += 1 + n;
+    }
+    return 0;
+}
+
 static int pump(int closing)
 {
     while (input_offset < input_size || pq_buffer_remaining_data() > 0) {
         int rc = pgl_native_pump();
-        if (rc == 100)
+        if (rc == 100) {
             PostgresMainLongJmp();
-        else if (rc != -1) {
+            /* pgl_longjmp sets send_ready_for_query before recovery sets
+             * ignore_till_sync. Match the regular PostgreSQL main loop:
+             * recompute readiness AFTER recovery; an extended-protocol ERROR
+             * must discard messages up to Sync, without an early ReadyForQuery. */
+            send_ready_for_query = !ignore_till_sync;
+        } else if (rc != -1) {
             /* postgres-pglite returns PGLITE_EXIT_ALIVE (99) on
              * Terminate while embedding is active; the native trampoline
              * catches that exit without terminating the host process. */
@@ -280,8 +307,8 @@ static int32_t exchange_engine(const uint8_t *input, size_t length, pginline_buf
         return fail(out, PGINLINE_RESPONSE_LIMIT, "PostgreSQL response exceeded the 16 MiB buffer limit");
     if (rc != CALL_OK)
         return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL engine failed during request execution");
-    if (!contains_message('Z'))
-        return engine_fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL did not reach ReadyForQuery");
+    if (!response_ready_at_end() || ignore_till_sync)
+        return fail(out, PGINLINE_ENGINE_FAILED, "PostgreSQL response lacks a single terminal ReadyForQuery or remains out of sync");
     return buffer_copy(out, response, response_size);
 }
 
