@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace PgInline.Smoke;
 
-/// <summary>Linux x64 host-state and actual descriptor-inventory probes.</summary>
+/// <summary>Linux x64/ARM64 host-state and actual descriptor-inventory probes.</summary>
 internal sealed partial class HostStateProbe
 {
     private static readonly string[] Variables =
@@ -146,7 +146,7 @@ internal sealed partial class HostStateProbe
     [LibraryImport("libc", EntryPoint = "getenv", StringMarshalling = StringMarshalling.Utf8)]
     private static partial nint GetEnv(string name);
 
-    // Linux x64 struct itimerval consists of two timeval values, each with
+    // Linux LP64 struct itimerval consists of two timeval values, each with
     // 64-bit time_t and suseconds_t. This is diagnostic, not a public ABI.
     [StructLayout(LayoutKind.Sequential)]
     private struct IntervalTimer

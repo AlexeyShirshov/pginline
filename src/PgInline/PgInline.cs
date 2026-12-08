@@ -29,8 +29,9 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
     {
-        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            throw new PlatformNotSupportedException("PgInline currently targets Linux x64/glibc.");
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("PgInline currently targets Linux x64 and ARM64 with glibc.");
+        _ = RuntimePackage.CurrentRid; // validate architecture and libc before native startup
 
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         if (dataDirectory.Contains('\0'))

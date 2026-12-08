@@ -3,6 +3,9 @@ import hashlib
 import json
 from pathlib import Path
 import stat
+import subprocess
+import re
+import platform
 import sys
 import zipfile
 
@@ -27,7 +30,8 @@ def sha(path):
 
 def main():
     stage, seed = map(Path, sys.argv[1:3])
-    pg_version = sys.argv[3]
+    pg_version, rid = sys.argv[3:5]
+    require(rid == {"x86_64": "linux-x64", "aarch64": "linux-arm64"}.get(platform.machine()), "Runtime RID does not match native build host")
     runtime = stage / "runtime"
     require((seed / "PG_VERSION").read_text().strip() == pg_version.split(".")[0], "Seed version mismatch")
     require((seed / "global/pg_control").is_file(), "Missing seed control file")
@@ -52,10 +56,30 @@ def main():
                 out.writestr(info, b"")
             else:
                 out.write(path, relative)
+    # Catch accidental cross-architecture payloads and toolchain drift before
+    # packaging. ELF64 little-endian ET_DYN with exact machine, and no glibc
+    # version requirement newer than the supported Ubuntu 24.04 baseline.
+    machine = {"linux-x64": 62, "linux-arm64": 183}[rid]
+    for binary in (stage / "native/libpginline.so",
+                   runtime / "lib/postgresql/plpgsql.so",
+                   runtime / "lib/postgresql/vector.so"):
+        with binary.open("rb") as stream:
+            header = stream.read(20)
+        require(len(header) == 20 and header[:6] == b"\x7fELF\x02\x01"
+                and int.from_bytes(header[16:18], "little") == 3
+                and int.from_bytes(header[18:20], "little") == machine,
+                f"Wrong ELF architecture or file type: {binary}")
+        versions = subprocess.check_output(["readelf", "--version-info", "--wide", str(binary)], text=True)
+        require("GLIBC_PRIVATE" not in versions, f"Private glibc ABI used by {binary}")
+        for version in re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", versions):
+            require(tuple(map(int, version.split("."))) <= (2, 39, 0),
+                    f"glibc requirement {version} exceeds 2.39: {binary}")
+    print("PASS: linux-elf-libc-baseline")
     manifest = {
         "schema": 1,
-        "rid": "linux-x64",
-        "abi": 7,
+        "rid": rid,
+        "abi": 8,
+        "glibc_min": "2.39",
         "postgresql": pg_version,
         "native_sha256": sha(stage / "native/libpginline.so"),
         "files": {p.relative_to(runtime).as_posix(): sha(p) for p in regular_files(runtime)},

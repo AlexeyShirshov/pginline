@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 7u
+#define PGINLINE_ABI_VERSION 8u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -43,6 +43,9 @@ PGINLINE_API void PGINLINE_CALL pginline_free(void *data);
  * template, before pginline_open. Never call on an existing user cluster.
  * Updates pg_control CRC, nonce and WAL long page headers; on failure the
  * caller must discard the entire staging copy. Same owned diagnostic ABI. */
+/* Sync a directory using target libc's real O_DIRECTORY/O_CLOEXEC values.
+ * Returns zero or the positive errno, before any engine worker is started. */
+PGINLINE_API int32_t PGINLINE_CALL pginline_sync_directory(const char *path);
 PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *staging_dir,
                                                        pginline_buffer *output);
 

@@ -149,16 +149,11 @@ internal static partial class ClusterBootstrap
 
     private static void SyncDirectory(string path)
     {
-        int fd = OpenDirectory(path, 0x10000 | 0x80000 /* O_DIRECTORY | O_CLOEXEC */);
-        if (fd < 0) throw IoError("Cannot open PostgreSQL directory for fsync");
-        try
-        {
-            if (Fsync(fd) != 0) throw IoError("Cannot synchronize PostgreSQL directory");
-        }
-        finally
-        {
-            _ = CloseFd(fd);
-        }
+        // O_DIRECTORY is not the same numeric constant on x64 and ARM64.
+        // Let the matching native library use the platform headers.
+        int error = NativeMethods.SyncDirectory(path);
+        if (error != 0)
+            throw new IOException($"Cannot synchronize PostgreSQL directory (Linux errno {error}).");
     }
 
     private static IOException IoError(string message) =>
@@ -170,10 +165,4 @@ internal static partial class ClusterBootstrap
     private static partial int Rmdir(string path);
     [LibraryImport("libc", EntryPoint = "renameat2", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
     private static partial int RenameNoReplace(int oldDir, string oldPath, int newDir, string newPath, uint flags);
-    [LibraryImport("libc", EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
-    private static partial int OpenDirectory(string path, int flags);
-    [LibraryImport("libc", EntryPoint = "fsync", SetLastError = true)]
-    private static partial int Fsync(int fd);
-    [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
-    private static partial int CloseFd(int fd);
 }

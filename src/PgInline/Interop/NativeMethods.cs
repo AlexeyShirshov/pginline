@@ -22,8 +22,7 @@ internal static unsafe partial class NativeMethods
                 if (name != LibraryName)
                     return IntPtr.Zero;
 
-                var path = Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH");
-                return string.IsNullOrEmpty(path) ? IntPtr.Zero : NativeLibrary.Load(path);
+                return NativeLibrary.Load(RuntimePackage.ResolveNativeLibrary());
             });
     }
 
@@ -37,6 +36,10 @@ internal static unsafe partial class NativeMethods
     [LibraryImport(LibraryName, EntryPoint = "pginline_free")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     internal static partial void Free(byte* data);
+
+    [LibraryImport(LibraryName, EntryPoint = "pginline_sync_directory", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    internal static partial int SyncDirectory(string path);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_prepare_seed", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
