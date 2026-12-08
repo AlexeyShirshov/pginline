@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace PgInline.Smoke;
 
@@ -6,6 +7,11 @@ internal static class Program
 {
     private static void Main(string[] args)
     {
+        bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
+        if (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1" && !aot)
+            throw new InvalidOperationException("The Native AOT test was executed with a dynamic-code runtime.");
+        Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
+        if (aot) Console.WriteLine("PASS: native-aot-execution");
         var version = PgInlineRuntime.AbiVersion;
         Require(version == 8, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
