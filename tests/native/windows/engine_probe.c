@@ -5,17 +5,22 @@
  * setup, not by this host. No managed-runtime/isolation claim follows.
  */
 #include "pglite_native.h"
+#include "win_engine_paths.h"
 #include <winsock2.h>
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <process.h>
 
 #define CAP (1024u * 1024u)
 static unsigned char input[CAP], output[CAP];
 static size_t input_size, input_offset, output_size;
 static int overflow;
+static wchar_t host_cwd[32768];
+static HANDLE host_stop, host_started;
+static volatile LONG host_bad, host_reads;
 
 extern char my_exec_path[];
 extern volatile bool send_ready_for_query;
@@ -27,6 +32,33 @@ static void require(bool value, const char *description)
         fprintf(stderr, "FAIL: %s\n", description);
         ExitProcess(1);
     }
+}
+
+/* Host I/O stays outside the rewritten archive. Check continuously from a
+ * separate thread, including startup and shutdown, and at each SQL boundary. */
+static bool host_intact(void)
+{
+    wchar_t cwd[32768];
+    DWORD n = GetCurrentDirectoryW(32768, cwd);
+    if (!n || n >= 32768 || _wcsicmp(cwd, host_cwd)) return false;
+    HANDLE file = CreateFileW(L"host-relative.txt", GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char value = 0;
+    DWORD read = 0;
+    bool ok = ReadFile(file, &value, 1, &read, NULL) && read == 1 && value == 'H';
+    CloseHandle(file);
+    return ok;
+}
+static unsigned __stdcall host_monitor(void *unused)
+{
+    (void)unused;
+    do {
+        if (!host_intact()) InterlockedExchange(&host_bad, 1);
+        InterlockedIncrement(&host_reads);
+        SetEvent(host_started);
+    } while (WaitForSingleObject(host_stop, 1) == WAIT_TIMEOUT);
+    return 0;
 }
 
 static void put32(unsigned char *p, uint32_t v)
@@ -166,6 +198,8 @@ static void query(const char *sql, const char *scalar)
     memcpy(input + 5, sql, n);
     require(pgl_native_call(pump_call, 0, NULL) == 0, "native PostgreSQL query trampoline");
     require(response(false, scalar), sql);
+    require(host_intact() && InterlockedCompareExchange(&host_bad,0,0) == 0,
+            "engine changed host cwd or relative file I/O");
 }
 
 static void environment(const char *name, const char *value)
@@ -181,8 +215,17 @@ int main(int argc, char **argv)
     }
     bool write = !strcmp(argv[1], "write");
     require(strlen(argv[2]) < 1024, "runtime anchor length");
-    /* This disposable probe deliberately retains the upstream process-state
-     * semantics; the future Windows DLL must replace them first. */
+    /* The actual archive now uses private pathname routing. Other upstream
+     * process-global startup/teardown semantics remain experimental. */
+    require(GetCurrentDirectoryW(32768, host_cwd) > 0, "capture host cwd");
+    require(host_intact(), "host sentinel before startup");
+    require(pginline_win_engine_paths_begin(argv[3]), "initialize actual engine logical cwd");
+    host_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    host_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    require(host_stop && host_started, "host monitor synchronization");
+    HANDLE monitor = (HANDLE)_beginthreadex(NULL, 0, host_monitor, NULL, 0, NULL);
+    require(monitor != NULL, "start independent host I/O monitor");
+    require(WaitForSingleObject(host_started, 10000) == WAIT_OBJECT_0, "host monitor ready");
     memcpy(my_exec_path, argv[2], strlen(argv[2]) + 1);
     environment("PGDATA", argv[3]);
     environment("PGUSER", "postgres");
@@ -218,12 +261,29 @@ int main(int argc, char **argv)
         query("INSERT INTO native_port_probe VALUES(42)", NULL);
     }
     query("SELECT id::text FROM native_port_probe", "42");
+    query("SELECT pg_read_file('PG_VERSION')", "17\n");
+    query("SELECT (count(*) >= 3)::text FROM pg_ls_dir('base') AS x(name) WHERE name ~ '^[0-9]+$'", "true");
     reset(5);
     input[0] = 'X'; put32(input + 1, 4);
     require(pgl_native_call(pump_call, 1, NULL) == 0, "native archive shutdown");
     pgl_setPGliteActive(0);
     pgl_run_atexit_funcs();
     pgl_native_reset();
+    pginline_win_path_counts stats;
+    require(pginline_win_engine_paths_end(&stats), "release engine pathname scope");
+    require(stats.cwd_changes > 0 && stats.file_opens > 0 &&
+        stats.directory_opens > 0 && stats.relative_resolutions > 0,
+        "archive did not exercise required scoped pathname operations");
+    require(SetEvent(host_stop) && WaitForSingleObject(monitor, 10000) == WAIT_OBJECT_0,
+        "stop host I/O monitor");
+    require(InterlockedCompareExchange(&host_bad,0,0) == 0 && host_intact() &&
+        InterlockedCompareExchange(&host_reads,0,0) > 1, "host pathname isolation failed");
+    CloseHandle(monitor); CloseHandle(host_stop); CloseHandle(host_started);
+    printf("Windows archive path calls: cwd=%llu, files=%llu, directories=%llu, relative=%llu, host_reads=%ld\n",
+        (unsigned long long)stats.cwd_changes, (unsigned long long)stats.file_opens,
+        (unsigned long long)stats.directory_opens, (unsigned long long)stats.relative_resolutions,
+        (long)host_reads);
+    puts("PASS: windows-engine-private-paths");
     puts(write ? "PASS: windows-native-archive-write" : "PASS: windows-native-archive-reopen");
     return 0;
 }

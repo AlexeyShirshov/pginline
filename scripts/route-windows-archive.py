@@ -1,0 +1,59 @@
+"""Route selected external path calls in one private Windows COFF archive.
+
+Do not modify any installed PostgreSQL program, host executable, DLL IAT or
+globally defined backend functions. Preserve the original archive as evidence.
+The first port increment does not claim this is an exhaustive import audit.
+"""
+import argparse
+from pathlib import Path
+import subprocess
+
+
+def symbols(path, which):
+    output = subprocess.check_output(["nm", "-g", which, str(path)], text=True, errors="replace")
+    result = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and len(fields[-2]) == 1:
+            result.add(fields[-1])
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("adapter", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("mapping", type=Path)
+    args = parser.parse_args()
+    defined = symbols(args.archive, "--defined-only")
+    undefined = symbols(args.archive, "--undefined-only")
+    adapter = symbols(args.adapter, "--defined-only")
+    # The C adapter's explicitly exported replacements are the allowlist.
+    prefix = "pginline_redirect_"
+    replacements = {name.removeprefix(prefix): name for name in adapter if name.startswith(prefix)}
+    selected = {name: replacements[name] for name in sorted(undefined - defined) if name in replacements}
+    # Fail closed if the backend no longer routes chdir/getcwd or its primary
+    # open operation through our selected external symbols.
+    def has(*names):
+        return any(name in selected or "__imp_" + name in selected for name in names)
+    for group in (("chdir", "_chdir", "SetCurrentDirectoryA"),
+                  ("getcwd", "_getcwd", "GetCurrentDirectoryA"),
+                  ("CreateFileA",),
+                  ("GetFileAttributesA", "GetFileAttributesExA")):
+        if not has(*group):
+            raise SystemExit(f"Required Windows archive path reference missing: {group}")
+    if not selected:
+        raise SystemExit("No Windows path references selected")
+    args.mapping.write_text("".join(f"{old} {new}\n" for old, new in selected.items()), encoding="ascii")
+    subprocess.run(["objcopy", f"--redefine-syms={args.mapping}", str(args.archive), str(args.destination)], check=True)
+    subprocess.run(["ranlib", str(args.destination)], check=True)
+    after = symbols(args.destination, "--undefined-only")
+    if selected.keys() & after or not set(selected.values()) <= after:
+        raise SystemExit("Archive path redirect symbol audit failed")
+    print(f"Routed {len(selected)} actual archive external path references.")
+    print("PASS: windows-archive-path-routing")
+
+
+if __name__ == "__main__":
+    main()

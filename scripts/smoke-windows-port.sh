@@ -76,8 +76,17 @@ test -x "$archive"
 # PostgreSQL's native path routines accept forward-slash Windows paths.
 program="$(cygpath -am "$bin/postgres.exe")"
 data="$(cygpath -am "$fixture/seed copy B")"
-"$archive" write "$program" "$data" "$second" 2>&1 | tee "$build/archive-write.log"
-"$archive" read "$program" "$data" "$second" 2>&1 | tee "$build/archive-read.log"
+mkdir "$fixture/archive-host-write" "$fixture/archive-host-read"
+for mode in write read; do
+    printf H > "$fixture/archive-host-$mode/host-relative.txt"
+    # Start in a host directory deliberately unrelated to the cluster. Both
+    # the independent native thread and the SQL host verify relative host I/O.
+    (
+        cd "$fixture/archive-host-$mode"
+        "$archive" "$mode" "$program" "$data" "$second"
+    ) 2>&1 | tee "$build/archive-$mode.log"
+    grep -Fx 'PASS: windows-engine-private-paths' "$build/archive-$mode.log"
+done
 grep -Fx 'PASS: windows-native-archive-write' "$build/archive-write.log"
 grep -Fx 'PASS: windows-native-archive-reopen' "$build/archive-read.log"
 echo "PASS: windows-native-archive-sql"
