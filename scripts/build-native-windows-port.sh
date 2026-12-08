@@ -54,7 +54,10 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$platform" \
     -c "$root/tests/native/windows/port_smoke.c" -o "$output/port_smoke.o"
 # Use the exact same configured control/WAL layouts and PostgreSQL CRC
 # implementation as the matching initdb, without linking the backend itself.
-gcc -O2 -DFRONTEND -I"$configured/src/include" -I"$pg/src/include" \
+# Match PostgreSQL's Makefile.win32 include flags. Its portability headers
+# provide netinet/in.h, arpa/inet.h and sys/socket.h on MinGW.
+gcc -O2 -DFRONTEND -DWIN32_STACK_RLIMIT=4194304 \
+    -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \
     -I"$platform" -c "$platform/seed_windows.c" -o "$output/seed_windows.o"
 gcc -municode -o "$output/windows_port_smoke.exe" "$output/port_smoke.o" \
     "$output/win_files.o" "$output/seed_windows.o" \
