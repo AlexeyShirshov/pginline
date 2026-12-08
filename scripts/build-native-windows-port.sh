@@ -125,13 +125,13 @@ common=(-O2 -DPGINLINE_BUILD -I"$root/native/include" -I"$root/native/src" -I"$p
 pg_headers=(-DBUILDING_DLL -D__PGLITE__ -DWIN32_STACK_RLIMIT=4194304
     -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32")
 for unit in pginline postgres_bridge; do
-    gcc -std=c11 "${common[@]}" -c "$root/native/src/$unit.c" -o "$output/bridge/$unit.o"
+    gcc -std=gnu11 "${common[@]}" -c "$root/native/src/$unit.c" -o "$output/bridge/$unit.o"
 done
 for unit in pg_diagnostics cancel; do
     gcc "${common[@]}" "${pg_headers[@]}" -c "$root/native/src/$unit.c" -o "$output/bridge/$unit.o"
 done
 for unit in win_worker win_seed_abi; do
-    gcc -std=c11 "${common[@]}" -c "$platform/$unit.c" -o "$output/bridge/$unit.o"
+    gcc -std=gnu11 "${common[@]}" -c "$platform/$unit.c" -o "$output/bridge/$unit.o"
 done
 # Explicitly link zlib statically; the shared bridge uses native SRWLOCK
 # and _beginthreadex rather than depending on a winpthreads DLL.
