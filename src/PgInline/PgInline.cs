@@ -14,6 +14,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private static bool s_started;
     private readonly object _gate = new();
     private readonly DispatchQueue _dispatch = new();
+    private readonly CancellationTokenSource _copyShutdown = new();
     private Task? _closeTask;
     private bool _failed; // dispatcher-owned
     private long _nextStatement;
@@ -257,6 +258,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     private void EnsureNoReader()
     {
+        if (_dispatch.IsDispatcherThread)
+            throw new InvalidOperationException("A COPY source, destination or callback must not reenter its PgInline session.");
         if (_reader is not null)
             throw new InvalidOperationException("Consume or dispose the active streaming reader before issuing another command.");
     }
@@ -384,6 +387,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
+        if (_dispatch.IsDispatcherThread)
+            throw new InvalidOperationException("A COPY callback must not dispose its PgInline session.");
         lock (_gate)
         {
             if (_closeTask is null)
@@ -391,6 +396,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 // A suspended consumer must not leave the producer blocked.
                 var reader = _reader;
                 reader?.Abort();
+                _copyShutdown.Cancel();
                 Task close = _dispatch.Enqueue(() => { CloseCore(); return true; });
                 _dispatch.Complete();
                 _closeTask = CloseAndReleaseReaderAsync(close, reader);
@@ -413,7 +419,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         SetState(PgTransactionState.Unavailable);
         int rc = NativeMethods.Close(out var output);
         try { CheckStatus(rc, output, "Native PostgreSQL shutdown failed"); }
-        finally { NativeMethods.Free(output.Data); }
+        finally { NativeMethods.Free(output.Data); _copyShutdown.Dispose(); }
     }
 
     internal static unsafe void CheckStatus(int status, NativeBuffer output, string fallback)
