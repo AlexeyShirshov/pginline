@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Native Darwin archive and experimental common ABI dylib; no NuGet payload.
+# Native Darwin archive and common ABI dylib; staging is a separate gate.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/native/upstream.lock"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+[[ "$MACOSX_DEPLOYMENT_TARGET" == 13.0 ]] || { echo "Expected macOS 13.0 deployment baseline" >&2; exit 1; }
 [[ $# == 2 ]] || { echo "Usage: $0 osx-arm64|osx-x64 fresh-output-directory" >&2; exit 2; }
 rid="$1"
 [[ "$(uname -s)" == Darwin && "$(id -u)" != 0 ]]
@@ -69,10 +70,12 @@ test -f "$install/lib/postgresql/plpgsql.dylib"
 seed="$output/seed-template"
 mkdir -m 0700 "$seed"
 if ! "$install/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
-    --auth=trust -U postgres -D "$seed" > "$output/seed-initdb.log" 2>&1; then
+    --auth=trust -U postgres --wal-segsize=16 -D "$seed" > "$output/seed-initdb.log" 2>&1; then
     cat "$output/seed-initdb.log" >&2
     exit 1
 fi
+LC_ALL=C "$install/bin/pg_controldata" "$seed" > "$output/seed-control.log"
+grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' "$output/seed-control.log"
 python3 "$root/scripts/create-seed-archive.py" "$seed" "$install/pginline-template.zip"
 rm -rf "$seed"
 [[ -s "$install/pginline-template.zip" ]]
