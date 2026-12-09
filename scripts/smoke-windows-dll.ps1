@@ -117,4 +117,86 @@ $bad = Join-Path $fixture 'bad-startup'
 Copy-Item $first $bad -Recurse
 Add-Content (Join-Path $bad 'postgresql.conf') 'pginline_invalid_config_setting = 1'
 Run-Host 'bad-startup' 'jit' $bad 'bad-startup'
+# Abrupt process loss: wait for a durable committed transaction and an
+# uncommitted row, then terminate the exact Process object launched here.
+# No external PostgreSQL server, no removal of stale postmaster.pid.
+function Crash-Recovery([string]$WriterKind,[string]$ReaderKind,[string]$Label) {
+    $data = Join-Path $fixture "crash-$Label"
+    $hostDir = Join-Path $fixture "host-crash-$Label"
+    [System.IO.Directory]::CreateDirectory($hostDir) | Out-Null
+    $stdout = Join-Path $build "managed-crash-$Label-write.log"
+    $stderr = Join-Path $build "managed-crash-$Label-stderr.log"
+    $env:PGINLINE_EXPECT_AOT = if ($WriterKind -eq 'aot') { '1' } else { '0' }
+    $info = [System.Diagnostics.ProcessStartInfo]::new()
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $hostDir
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    if ($WriterKind -eq 'aot') {
+        $info.FileName = Join-Path $fixture 'aot/PgInline.WindowsSmoke.exe'
+    } else {
+        $info.FileName = (Get-Command dotnet -CommandType Application).Source
+        $info.ArgumentList.Add((Join-Path $fixture 'jit/PgInline.WindowsSmoke.dll'))
+    }
+    $info.ArgumentList.Add('crash-write')
+    $info.ArgumentList.Add($data)
+    $child = [System.Diagnostics.Process]::Start($info)
+    if ($null -eq $child) { throw 'Cannot start disposable crash host' }
+    $errTask = $child.StandardError.ReadToEndAsync()
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $identity = $null
+    $announcedPid = $null
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while ($true) {
+            $read = $child.StandardOutput.ReadLineAsync()
+            $left = [int][Math]::Max(1,($deadline-[DateTime]::UtcNow).TotalMilliseconds)
+            if (!$read.Wait($left)) { throw 'Crash host did not reach commit marker' }
+            $line = $read.GetAwaiter().GetResult()
+            if ($null -eq $line) { throw 'Crash host exited before its commit marker' }
+            $lines.Add($line); Write-Host $line
+            if ($line -match '^CRASH_SYSTEM_ID=(\d+)$') { $identity = $Matches[1] }
+            if ($line -match '^CRASH_HOST_PID=(\d+)$') { $announcedPid = [int]$Matches[1] }
+            if ($line -eq 'CRASH_READY=committed-and-uncommitted') { break }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Crash host timed out' }
+        }
+        if ($announcedPid -ne $child.Id -or !$identity -or $child.HasExited) {
+            throw 'Wrong crash host identity or missing durability marker'
+        }
+        $child.Kill()
+        if (!$child.WaitForExit(15000)) { throw 'Crash host did not terminate' }
+        if ($child.ExitCode -eq 0) { throw 'Crash host exited normally; no abrupt failure exercised' }
+    } finally {
+        if (!$child.HasExited) { $child.Kill(); $child.WaitForExit() }
+        $lines | Set-Content -LiteralPath $stdout
+        $errTask.GetAwaiter().GetResult() | Set-Content -LiteralPath $stderr
+        $child.Dispose()
+    }
+    # Confirm the backend really left a running/unclean cluster behind,
+    # not a normal close. No mutation or manual recovery of the database.
+    $control = Join-Path $build "pglite-rs/native/out/install/bin/pg_controldata.exe"
+    $controlLines = @(& $control $data 2>&1)
+    $controlLines | Set-Content "$build/managed-crash-$Label-control.log"
+    if (!($controlLines -match '^Database cluster state:\s+in production\s*$')) {
+        throw 'Expected unclean PostgreSQL control state before WAL recovery'
+    }
+    $env:PGINLINE_EXPECT_AOT = if ($ReaderKind -eq 'aot') { '1' } else { '0' }
+    $recoveryLog = Join-Path $build "managed-crash-$Label-recovery.log"
+    Push-Location $hostDir
+    try {
+        if ($ReaderKind -eq 'aot') {
+            & "$fixture/aot/PgInline.WindowsSmoke.exe" 'crash-reopen' $data 2>&1 | Tee-Object -FilePath $recoveryLog
+        } else {
+            dotnet "$fixture/jit/PgInline.WindowsSmoke.dll" 'crash-reopen' $data 2>&1 | Tee-Object -FilePath $recoveryLog
+        }
+    } finally { Pop-Location }
+    $evidence = Get-Content $recoveryLog
+    if ($evidence -notcontains "CRASH_SYSTEM_ID=$identity" -or
+        $evidence -notcontains 'PASS: windows-dll-crash-wal-recovery') {
+        throw 'WAL recovery or original cluster identity not established'
+    }
+}
+Crash-Recovery 'jit' 'aot' 'jit-to-aot'
+Crash-Recovery 'aot' 'jit' 'aot-to-jit'
+Write-Output 'PASS: windows-dll-cross-runtime-crash-recovery'
 Write-Output 'PASS: windows-dll-jit-aot-consumer'

@@ -5,8 +5,8 @@
  * We intercept pathname-taking OS/CRT calls below PG's own port layer, so
  * pgwin32_open_handle's share flags, retry logic and open mode remain intact.
  * File handles, CRT descriptors, streams, directory iterators and reviewed
- * kernel handle creators share one registry. Other callback and I/O paths
- * remain under review; no consumer DLL is produced.
+ * kernel handle creators share one registry, including mapped views and
+ * virtual reservations. Arbitrary process memory faults remain fatal.
  */
 #include "win_files.h"
 #include "win_engine_paths.h"
@@ -36,7 +36,8 @@ static _Thread_local pginline_win_path_counts counts;
  * _fdopen in turn transfers the descriptor to a FILE stream. Keep exactly
  * one cleanup record throughout both transitions. */
 typedef enum {
-    OWN_FILE, OWN_FD, OWN_STREAM, OWN_DIR, OWN_FIND, OWN_KERNEL, OWN_WSA_EVENT
+    OWN_FILE, OWN_FD, OWN_STREAM, OWN_DIR, OWN_FIND, OWN_KERNEL, OWN_WSA_EVENT,
+    OWN_VIEW, OWN_RESERVATION
 } owned_kind;
 typedef struct {
     owned_kind kind;
@@ -88,11 +89,14 @@ static void add_resource(owned_kind kind, uintptr_t value, int fd)
     resources[resource_count++] = (owned_file){kind, value, fd};
     ++counts.resources_opened;
     if (kind == OWN_KERNEL || kind == OWN_WSA_EVENT) ++counts.kernel_opened;
+    if (kind == OWN_VIEW || kind == OWN_RESERVATION) ++counts.memory_opened;
 }
 static void retire_resource(size_t index)
 {
     if (resources[index].kind == OWN_KERNEL || resources[index].kind == OWN_WSA_EVENT)
         ++counts.kernel_closed;
+    if (resources[index].kind == OWN_VIEW || resources[index].kind == OWN_RESERVATION)
+        ++counts.memory_closed;
     resources[index] = resources[--resource_count];
     ++counts.resources_closed;
 }
@@ -124,6 +128,8 @@ static bool cleanup_resources(void)
             case OWN_FIND: closed = !!FindClose((HANDLE)r.value); break;
             case OWN_KERNEL: closed = !!CloseHandle((HANDLE)r.value); break;
             case OWN_WSA_EVENT: closed = !!WSACloseEvent((WSAEVENT)r.value); break;
+            case OWN_VIEW: closed = !!UnmapViewOfFile((LPCVOID)r.value); break;
+            case OWN_RESERVATION: closed = !!VirtualFree((LPVOID)r.value,0,MEM_RELEASE); break;
         }
         if (!closed) ok = false;
         ++counts.cleanup_closed;
@@ -787,6 +793,86 @@ static HANDLE WINAPI scoped_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR 
     if (!name || !mapping_name(name,mapped,260)) return NULL;
     return register_kernel(OpenFileMappingW(access,FALSE,mapped));
 }
+/* A mapping HANDLE and a mapped view have separate lifetimes. Closing
+ * the former does not unmap the latter. On a contained FATAL the normal
+ * PG shmem callbacks may be skipped; the scope still owns both resources. */
+static LPVOID WINAPI scoped_MapViewOfFileEx(HANDLE mapping,DWORD access,DWORD hi,
+    DWORD lo,SIZE_T bytes,LPVOID address)
+{
+    if (!active || resource_index(OWN_KERNEL,(uintptr_t)mapping) == SIZE_MAX) {
+        reject_resource(); return NULL;
+    }
+    if (!reserve_resource()) return NULL;
+    LPVOID view = MapViewOfFileEx(mapping,access,hi,lo,bytes,address);
+    if (view) add_resource(OWN_VIEW,(uintptr_t)view,-1);
+    return view;
+}
+static LPVOID WINAPI scoped_MapViewOfFile(HANDLE mapping,DWORD access,DWORD hi,DWORD lo,SIZE_T bytes)
+{
+    return scoped_MapViewOfFileEx(mapping,access,hi,lo,bytes,NULL);
+}
+static BOOL WINAPI scoped_UnmapViewOfFile(LPCVOID address)
+{
+    size_t index = resource_index(OWN_VIEW,(uintptr_t)address);
+    if (!active || index == SIZE_MAX) return reject_resource();
+    BOOL ok = UnmapViewOfFile(address);
+    if (ok) retire_resource(index);
+    return ok;
+}
+
+/* The pinned standalone Windows backend reserves a guard region before
+ * mapping shared memory. Commit-only operations inside an existing
+ * reservation are allowed only within that reservation; the complete
+ * allocation is retired once at MEM_RELEASE. Never operate on host pages. */
+static bool reservation_contains(LPCVOID address,SIZE_T bytes)
+{
+    if (!address || !bytes) return false;
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(address,&info,sizeof(info)) || !info.AllocationBase ||
+        resource_index(OWN_RESERVATION,(uintptr_t)info.AllocationBase) == SIZE_MAX)
+        return false;
+    uintptr_t start = (uintptr_t)address;
+    if (bytes > UINTPTR_MAX-start) return false;
+    uintptr_t end = start+bytes;
+    MEMORY_BASIC_INFORMATION last;
+    return VirtualQuery((LPCVOID)(end-1),&last,sizeof(last)) &&
+        last.AllocationBase == info.AllocationBase;
+}
+static LPVOID WINAPI scoped_VirtualAllocEx(HANDLE process,LPVOID address,SIZE_T bytes,DWORD type,DWORD protect)
+{
+    (void)process;(void)address;(void)bytes;(void)type;(void)protect;
+    ++counts.host_state_calls_blocked;
+    SetLastError(ERROR_ACCESS_DENIED); errno = EPERM; return NULL;
+}
+static LPVOID WINAPI scoped_VirtualAlloc(LPVOID address,SIZE_T bytes,DWORD type,DWORD protect)
+{
+    if (!active || !bytes) { reject_resource(); return NULL; }
+    if (type & MEM_RESERVE) {
+        if (!reserve_resource()) return NULL;
+        LPVOID result = VirtualAlloc(address,bytes,type,protect);
+        if (result) add_resource(OWN_RESERVATION,(uintptr_t)result,-1);
+        return result;
+    }
+    if (type != MEM_COMMIT || !reservation_contains(address,bytes)) {
+        reject_resource(); return NULL;
+    }
+    return VirtualAlloc(address,bytes,type,protect);
+}
+static BOOL WINAPI scoped_VirtualFree(LPVOID address,SIZE_T bytes,DWORD type)
+{
+    if (!active) return reject_resource();
+    if (type == MEM_RELEASE && !bytes) {
+        size_t index = resource_index(OWN_RESERVATION,(uintptr_t)address);
+        if (index == SIZE_MAX) return reject_resource();
+        BOOL ok = VirtualFree(address,0,MEM_RELEASE);
+        if (ok) retire_resource(index);
+        return ok;
+    }
+    if (type != MEM_DECOMMIT || !reservation_contains(address,bytes))
+        return reject_resource();
+    return VirtualFree(address,bytes,type);
+}
+
 static HANDLE WINAPI scoped_OpenProcess(DWORD access, BOOL inherit, DWORD pid)
 {
     (void)inherit;
@@ -1161,6 +1247,12 @@ REDIRECT(HANDLE, WINAPI, CreateEventA, scoped_CreateEventA,(LPSECURITY_ATTRIBUTE
 REDIRECT(HANDLE, WINAPI, CreateSemaphoreA, scoped_CreateSemaphoreA,(LPSECURITY_ATTRIBUTES a,LONG i,LONG m,LPCSTR n),(a,i,m,n));
 REDIRECT(HANDLE, WINAPI, CreateFileMappingA, scoped_CreateFileMappingA,(HANDLE h,LPSECURITY_ATTRIBUTES a,DWORD p,DWORD hi,DWORD lo,LPCSTR n),(h,a,p,hi,lo,n));
 REDIRECT(HANDLE, WINAPI, OpenFileMappingA, scoped_OpenFileMappingA,(DWORD a,BOOL i,LPCSTR n),(a,i,n));
+REDIRECT(LPVOID, WINAPI, MapViewOfFile, scoped_MapViewOfFile,(HANDLE h,DWORD a,DWORD hi,DWORD lo,SIZE_T n),(h,a,hi,lo,n));
+REDIRECT(LPVOID, WINAPI, MapViewOfFileEx, scoped_MapViewOfFileEx,(HANDLE h,DWORD a,DWORD hi,DWORD lo,SIZE_T n,LPVOID p),(h,a,hi,lo,n,p));
+REDIRECT(BOOL, WINAPI, UnmapViewOfFile, scoped_UnmapViewOfFile,(LPCVOID p),(p));
+REDIRECT(LPVOID, WINAPI, VirtualAlloc, scoped_VirtualAlloc,(LPVOID p,SIZE_T n,DWORD t,DWORD f),(p,n,t,f));
+REDIRECT(LPVOID, WINAPI, VirtualAllocEx, scoped_VirtualAllocEx,(HANDLE h,LPVOID p,SIZE_T n,DWORD t,DWORD f),(h,p,n,t,f));
+REDIRECT(BOOL, WINAPI, VirtualFree, scoped_VirtualFree,(LPVOID p,SIZE_T n,DWORD t),(p,n,t));
 REDIRECT(HANDLE, WINAPI, OpenProcess, scoped_OpenProcess,(DWORD a,BOOL i,DWORD p),(a,i,p));
 REDIRECT(BOOL, WINAPI, OpenProcessToken, scoped_OpenProcessToken,(HANDLE h,DWORD a,PHANDLE p),(h,a,p));
 REDIRECT(BOOL, WINAPI, DuplicateHandle, scoped_DuplicateHandle,(HANDLE p,HANDLE h,HANDLE q,LPHANDLE t,DWORD a,BOOL i,DWORD o),(p,h,q,t,a,i,o));

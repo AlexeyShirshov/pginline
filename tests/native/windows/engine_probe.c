@@ -46,6 +46,11 @@ extern int pginline_redirect_fclose(FILE *);
 extern int pginline_redirect_closedir(DIR *);
 extern bool pginline_win_signals_shutdown(void);
 extern BOOL WINAPI pginline_redirect_TerminateProcess(HANDLE, UINT);
+extern HANDLE WINAPI pginline_redirect_CreateFileMappingA(HANDLE,LPSECURITY_ATTRIBUTES,DWORD,DWORD,DWORD,LPCSTR);
+extern LPVOID WINAPI pginline_redirect_MapViewOfFileEx(HANDLE,DWORD,DWORD,DWORD,SIZE_T,LPVOID);
+extern BOOL WINAPI pginline_redirect_UnmapViewOfFile(LPCVOID);
+extern LPVOID WINAPI pginline_redirect_VirtualAlloc(LPVOID,SIZE_T,DWORD,DWORD);
+extern BOOL WINAPI pginline_redirect_VirtualFree(LPVOID,SIZE_T,DWORD);
 
 extern char my_exec_path[];
 extern volatile bool send_ready_for_query;
@@ -302,6 +307,22 @@ int main(int argc, char **argv)
     require(!pginline_redirect_CloseHandle(host_file), "archive accepted foreign file handle");
     require(!pginline_redirect_CloseHandle(host_event), "archive accepted foreign event handle");
     require(!pginline_redirect_TerminateProcess(GetCurrentProcess(), 99), "archive permitted host termination");
+    HANDLE host_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,4096,NULL);
+    require(host_mapping != NULL,"host mapping");
+    unsigned char *host_view = MapViewOfFile(host_mapping,FILE_MAP_WRITE,0,0,0);
+    unsigned char *host_reservation = VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    require(host_view && host_reservation,"host mapped view and reservation");
+    *host_view = 0x5a; *host_reservation = 0xa5;
+    require(!pginline_redirect_UnmapViewOfFile(host_view),"archive unmapped foreign view");
+    require(!pginline_redirect_VirtualFree(host_reservation,0,MEM_RELEASE),"archive freed foreign virtual memory");
+    /* Deliberately retain engine-owned pages. End-of-scope cleanup must
+     * release the view even after its original mapping handle was closed. */
+    HANDLE private_mapping = pginline_redirect_CreateFileMappingA(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,4096,NULL);
+    require(private_mapping != NULL,"owned mapping");
+    LPVOID private_view = pginline_redirect_MapViewOfFileEx(private_mapping,FILE_MAP_WRITE,0,0,0,NULL);
+    LPVOID private_reservation = pginline_redirect_VirtualAlloc(NULL,4096,MEM_RESERVE,PAGE_NOACCESS);
+    require(private_view && private_reservation,"owned mapped view and reservation");
+    require(pginline_redirect_CloseHandle(private_mapping),"close mapping before its owned view");
     require(pginline_redirect_close(host_fd) == -1, "archive accepted foreign fd close");
     require(!pginline_redirect__fdopen(host_fd, "rb"), "archive accepted foreign fd transfer");
     require(pginline_redirect_fclose(host_stream) == EOF, "archive accepted foreign FILE close");
@@ -392,6 +413,18 @@ int main(int argc, char **argv)
         "private environment/locale evidence missing or host locale changed");
     free(host_locale); host_locale = NULL;
     puts("PASS: windows-engine-private-environment-locale");
+    MEMORY_BASIC_INFORMATION view_info,reserve_info;
+    require(stats.memory_opened >= 2 && stats.memory_opened == stats.memory_closed &&
+        VirtualQuery(private_view,&view_info,sizeof(view_info)) &&
+        VirtualQuery(private_reservation,&reserve_info,sizeof(reserve_info)) &&
+        view_info.State == MEM_FREE && reserve_info.State == MEM_FREE,
+        "engine retained a mapped view or reservation after scope cleanup");
+    require(*host_view == 0x5a && *host_reservation == 0xa5 &&
+        UnmapViewOfFile(host_view) && VirtualFree(host_reservation,0,MEM_RELEASE) &&
+        CloseHandle(host_mapping),"engine damaged host memory resources");
+    printf("Windows archive memory resources: opened=%llu closed=%llu\n",
+        (unsigned long long)stats.memory_opened,(unsigned long long)stats.memory_closed);
+    puts("PASS: windows-engine-owned-memory-views");
     require(stats.kernel_opened > 0 && stats.kernel_opened == stats.kernel_closed &&
         stats.untracked_nonfile_closes == 2 && stats.host_state_calls_blocked > 0,
         "untracked kernel close or host-state evidence missing");
@@ -406,7 +439,7 @@ int main(int argc, char **argv)
     puts("PASS: windows-engine-owned-kernel-handles");
     puts("PASS: windows-engine-host-process-state");
     require(stats.handle_to_fd > 0 && stats.fd_to_stream > 0 &&
-        stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 6,
+        stats.resources_opened == stats.resources_closed && stats.foreign_rejected >= 8,
         "actual archive resource ownership evidence missing or unbalanced");
     char sentinel = 0;
     require(_lseek(host_fd, 0, SEEK_SET) == 0 && _read(host_fd, &sentinel, 1) == 1 &&

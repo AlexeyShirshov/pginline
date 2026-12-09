@@ -89,12 +89,38 @@ for mode in write read; do
     grep -Fx 'PASS: windows-engine-owned-file-resources' "$build/archive-$mode.log"
     grep -Fx 'PASS: windows-engine-private-environment-locale' "$build/archive-$mode.log"
     grep -Fx 'PASS: windows-engine-owned-kernel-handles' "$build/archive-$mode.log"
+    grep -Fx 'PASS: windows-engine-owned-memory-views' "$build/archive-$mode.log"
     grep -Fx 'PASS: windows-engine-host-process-state' "$build/archive-$mode.log"
     grep -Fx 'PASS: windows-engine-private-statement-timeout' "$build/archive-$mode.log"
 done
 grep -Fx 'PASS: windows-native-archive-write' "$build/archive-write.log"
 grep -Fx 'PASS: windows-native-archive-reopen' "$build/archive-read.log"
 echo "PASS: windows-native-archive-sql"
+
+# Failure modes use the actual DLL via its public ABI, in independent
+# disposable hosts. Prepare all seeds before opening the provider.
+failure="$build/bridge/windows_failure_probe.exe"
+test -x "$failure"
+for mode in startup fatal writer; do
+    mkdir "$fixture/failure-host-$mode"
+    cp -a "$fixture/pristine" "$fixture/failure-data-$mode"
+    printf '1' > "$fixture/failure-data-$mode/.pginline-seed-copy"
+    "$app" --prepare "$(win_path "$fixture/failure-data-$mode")"
+    rm "$fixture/failure-data-$mode/.pginline-seed-copy"
+    if [[ "$mode" == startup ]]; then
+        printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/failure-data-$mode/postgresql.conf"
+    fi
+    (
+        cd "$fixture/failure-host-$mode"
+        timeout 90s "$failure" "$mode" "$(cygpath -am "$fixture/failure-data-$mode")" "$(cygpath -am "$(dirname "$bin")")"
+    ) 2>&1 | tee "$build/failure-$mode.log"
+    [[ "$(cat "$fixture/failure-host-$mode/failure-host.txt")" == AB ]]
+done
+grep -Fx 'PASS: windows-dll-startup-resource-cleanup' "$build/failure-startup.log"
+grep -Fx 'PASS: windows-dll-fatal-protocol-contained' "$build/failure-fatal.log"
+grep -Fx 'PASS: windows-dll-callback-failure-contained' "$build/failure-writer.log"
+echo "PASS: windows-native-dll-contained-failures"
+
 
 cp -a "$fixture/pristine" "$fixture/reject"
 "$app" --expect-rejected "$(win_path "$fixture/reject")"
