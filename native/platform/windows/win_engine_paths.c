@@ -838,6 +838,12 @@ static bool reservation_contains(LPCVOID address,SIZE_T bytes)
     return VirtualQuery((LPCVOID)(end-1),&last,sizeof(last)) &&
         last.AllocationBase == info.AllocationBase;
 }
+static LPVOID WINAPI scoped_VirtualAllocEx(HANDLE process,LPVOID address,SIZE_T bytes,DWORD type,DWORD protect)
+{
+    (void)process;(void)address;(void)bytes;(void)type;(void)protect;
+    ++counts.host_state_calls_blocked;
+    SetLastError(ERROR_ACCESS_DENIED); errno = EPERM; return NULL;
+}
 static LPVOID WINAPI scoped_VirtualAlloc(LPVOID address,SIZE_T bytes,DWORD type,DWORD protect)
 {
     if (!active || !bytes) { reject_resource(); return NULL; }
@@ -1245,6 +1251,7 @@ REDIRECT(LPVOID, WINAPI, MapViewOfFile, scoped_MapViewOfFile,(HANDLE h,DWORD a,D
 REDIRECT(LPVOID, WINAPI, MapViewOfFileEx, scoped_MapViewOfFileEx,(HANDLE h,DWORD a,DWORD hi,DWORD lo,SIZE_T n,LPVOID p),(h,a,hi,lo,n,p));
 REDIRECT(BOOL, WINAPI, UnmapViewOfFile, scoped_UnmapViewOfFile,(LPCVOID p),(p));
 REDIRECT(LPVOID, WINAPI, VirtualAlloc, scoped_VirtualAlloc,(LPVOID p,SIZE_T n,DWORD t,DWORD f),(p,n,t,f));
+REDIRECT(LPVOID, WINAPI, VirtualAllocEx, scoped_VirtualAllocEx,(HANDLE h,LPVOID p,SIZE_T n,DWORD t,DWORD f),(h,p,n,t,f));
 REDIRECT(BOOL, WINAPI, VirtualFree, scoped_VirtualFree,(LPVOID p,SIZE_T n,DWORD t),(p,n,t));
 REDIRECT(HANDLE, WINAPI, OpenProcess, scoped_OpenProcess,(DWORD a,BOOL i,DWORD p),(a,i,p));
 REDIRECT(BOOL, WINAPI, OpenProcessToken, scoped_OpenProcessToken,(HANDLE h,DWORD a,PHANDLE p),(h,a,p));

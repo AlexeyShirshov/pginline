@@ -15,8 +15,13 @@ internal static partial class Program
         Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
         Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 8, "Incorrect native ABI/RID.");
-        Require(args.Length == 2 && args[0] is "write" or "write-empty" or "read" or "bad-startup", "Expected mode and data path.");
+        Require(args.Length == 2 && args[0] is "write" or "write-empty" or "read" or "bad-startup" or "crash-write" or "crash-reopen", "Expected mode and data path.");
         string mode = args[0], data = Path.GetFullPath(args[1]);
+        if (mode is "crash-write" or "crash-reopen")
+        {
+            await CrashRecoveryAsync(mode, data);
+            return;
+        }
         if (mode == "bad-startup")
         {
             try { using var bad = PgInline.Open(data); }
@@ -137,6 +142,54 @@ internal static partial class Program
         Console.WriteLine(writing ? "PASS: windows-dll-in-process-bootstrap" : "PASS: windows-dll-persisted-reopen");
         Console.WriteLine("PASS: windows-dll-managed-host-isolation");
         Console.WriteLine("PASS: windows-dll-shutdown");
+    }
+
+    // The parent test runner terminates ONLY its own disposable crash-write
+    // host after this marker. Do not simulate a crash with Dispose or a
+    // normal exit, and never claim power-loss durability from this test.
+    private static async Task CrashRecoveryAsync(string mode, string data)
+    {
+        if (mode == "crash-write")
+        {
+            Require(!Directory.Exists(data), "Crash fixture must be new.");
+            using var db = PgInline.Open(data);
+            Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId, "Not in-process.");
+            Require(db.Scalar<string>("SHOW fsync") == "on" &&
+                db.Scalar<string>("SHOW synchronous_commit") == "on", "Durability disabled.");
+            db.Execute("CREATE TABLE crash_probe(id int PRIMARY KEY, value text)");
+            db.Execute("CHECKPOINT");
+            string before = db.Scalar<string>("SELECT checkpoint_lsn::text FROM pg_control_checkpoint()");
+            db.Execute("INSERT INTO crash_probe VALUES (1, 'committed after checkpoint')");
+            db.Execute("BEGIN");
+            db.Execute("INSERT INTO crash_probe VALUES (2, 'uncommitted')");
+            Require(db.Scalar<long>("SELECT count(*) FROM crash_probe") == 2, "Uncommitted row not visible in transaction.");
+            string after = db.Scalar<string>("SELECT checkpoint_lsn::text FROM pg_control_checkpoint()");
+            Require(before == after, "Crash fixture unexpectedly checkpointed the committed row.");
+            string identity = db.Scalar<string>("SELECT system_identifier::text FROM pg_control_system()");
+            Console.WriteLine("CRASH_SYSTEM_ID=" + identity);
+            Console.WriteLine("CRASH_HOST_PID=" + Environment.ProcessId);
+            Console.WriteLine("CRASH_READY=committed-and-uncommitted");
+            Console.Out.Flush();
+            await Task.Delay(Timeout.InfiniteTimeSpan);
+            throw new InvalidOperationException("Crash-write host was not terminated by its parent.");
+        }
+        else
+        {
+            Require(File.Exists(Path.Combine(data,"PG_VERSION")), "Recovery fixture not initialized.");
+            using (var db = PgInline.Open(data))
+            {
+                Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId, "Recovery not in-process.");
+                Require(db.Scalar<long>("SELECT count(*) FROM crash_probe") == 1 &&
+                    db.Scalar<string>("SELECT value FROM crash_probe WHERE id=1") == "committed after checkpoint",
+                    "WAL recovery lost committed data or retained uncommitted data.");
+                Require(db.Scalar<long>("SELECT count(*) FROM crash_probe WHERE id=2") == 0, "Uncommitted row survived.");
+                Console.WriteLine("CRASH_SYSTEM_ID=" + db.Scalar<string>("SELECT system_identifier::text FROM pg_control_system()"));
+                db.Execute("INSERT INTO crash_probe VALUES (3, 'after recovery')");
+                Require(db.Scalar<long>("SELECT count(*) FROM crash_probe") == 2, "Recovery did not restore usable session.");
+                db.Execute("CHECKPOINT");
+            }
+            Console.WriteLine("PASS: windows-dll-crash-wal-recovery");
+        }
     }
 
     private static void Expect<T>(Action action) where T : Exception

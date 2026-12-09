@@ -143,6 +143,7 @@ done
 # Explicitly link zlib statically; the shared bridge uses native SRWLOCK
 # and _beginthreadex rather than depending on a winpthreads DLL.
 gcc -shared -static-libgcc -Wl,--exclude-all-symbols -Wl,-Map,"$output/provider-link-map.log" \
+    -Wl,--out-implib,"$output/bridge/libpginline.dll.a" \
     -o "$output/bridge/pginline.dll" "$output/bridge/"*.o \
     "$output/win_engine_paths.o" "$output/win_files.o" "$output/seed_windows.o" \
     "$output/win_engine_signals.o" "$output/win_engine_loader.o" \
@@ -167,3 +168,8 @@ if grep -Eq '[[:space:]](pginline_vector_magic|pginline_vector_init|pg_finfo_vec
 fi
 sha256sum "$output/bridge/pginline.dll" >> "$output/build-info.txt"
 echo "PASS: windows-provider-dll-abi"
+
+# Link a C host to the exact DLL import library; execute it beside the DLL.
+gcc -O2 -std=gnu11 -Wall -Wextra -Werror -municode -I"$root/native/include" \
+    "$root/tests/native/windows/failure_probe.c" "$output/bridge/libpginline.dll.a" \
+    -o "$output/bridge/windows_failure_probe.exe"
