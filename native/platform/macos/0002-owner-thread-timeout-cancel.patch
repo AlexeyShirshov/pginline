@@ -1,0 +1,46 @@
+diff --git a/src/backend/utils/init/postinit.c b/src/backend/utils/init/postinit.c
+--- a/src/backend/utils/init/postinit.c
++++ b/src/backend/utils/init/postinit.c
+@@ -1401,7 +1401,23 @@
+ 	 */
+ 	if (ClientAuthInProgress)
+ 		sig = SIGTERM;
+ 
++#if defined(__APPLE__) && defined(__PGLITE__)
++	/* The embedded timer is delivered on this owner thread. Do not send
++	 * a process-directed signal to the application or its process group. */
++	{
++		extern volatile int is_pglite_active;
++		if (is_pglite_active)
++		{
++			if (sig == SIGINT)
++				StatementCancelHandler(SIGINT);
++			else
++				die(SIGTERM);
++			return;
++		}
++	}
++#endif
++
+ #ifdef HAVE_SETSID
+ 	/* try to signal whole process group */
+ 	kill(-MyProcPid, sig);
+@@ -1415,7 +1431,18 @@
+ static void
+ LockTimeoutHandler(void)
+ {
++#if defined(__APPLE__) && defined(__PGLITE__)
++	{
++		extern volatile int is_pglite_active;
++		if (is_pglite_active)
++		{
++			StatementCancelHandler(SIGINT);
++			return;
++		}
++	}
++#endif
++
+ #ifdef HAVE_SETSID
+ 	/* try to signal whole process group */
+ 	kill(-MyProcPid, SIGINT);
+ #endif

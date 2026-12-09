@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <utime.h>
 #include <sys/event.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 
@@ -417,4 +418,33 @@ int pginline_darwin_redirect_setvbuf(FILE *stream, char *buffer, int mode, size_
 {
     if (!owns_stream(stream)) { foreign(); return -1; }
     return setvbuf(stream, buffer, mode, size);
+}
+
+
+/* Do not register the engine latch for real process SIGURG. The private
+ * owner flag and existing bounded latch polling supply wakeup semantics. */
+int pginline_darwin_redirect_kevent(int fd, const struct kevent *changes,
+                                    int nchanges, struct kevent *events,
+                                    int nevents, const struct timespec *timeout)
+{
+    if (!owns_fd(fd)) { foreign(); return -1; }
+    if (nchanges < 0 || nchanges > 2 || (nchanges && !changes)) {
+        errno = EINVAL; return -1;
+    }
+    struct kevent translated[2];
+    for (int i = 0; i < nchanges; ++i) {
+        translated[i] = changes[i];
+        if (changes[i].filter == EVFILT_USER) { errno = EPERM; return -1; }
+        if (changes[i].filter == EVFILT_SIGNAL) {
+            if (changes[i].ident != SIGURG) { errno = EPERM; return -1; }
+            translated[i].filter = EVFILT_USER;
+            translated[i].flags |= EV_CLEAR;
+            translated[i].fflags = 0;
+        }
+    }
+    int rc = kevent(fd, nchanges ? translated : NULL, nchanges, events, nevents, timeout);
+    for (int i = 0; i < rc; ++i)
+        if (events[i].filter == EVFILT_USER && events[i].ident == SIGURG)
+            events[i].filter = EVFILT_SIGNAL;
+    return rc;
 }

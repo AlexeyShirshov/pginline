@@ -29,6 +29,7 @@ PY
     grep -Fx 'PASS: macos-engine-private-paths' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-owned-file-resources' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-environment-locale-argv' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-private-statement-timeout' "$build/archive-$mode.log"
     [[ "$(cat "$host/host-relative.txt")" == H ]]
     test ! -e "$host/PG_VERSION"
     test ! -e "$host/postmaster.pid"
