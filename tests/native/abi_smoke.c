@@ -14,6 +14,12 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <limits.h>
+#include <locale.h>
+static char caller_cwd[PATH_MAX];
+#endif
 
 static void check(int ok, const char *message)
 {
@@ -157,6 +163,13 @@ static void check_host(void)
           "Host signal handler was replaced");
     check(getitimer(ITIMER_REAL, &timer) == 0 && timer.it_value.tv_sec > 0 &&
           timer.it_interval.tv_sec == 120, "Host interval timer was changed");
+#ifdef __APPLE__
+    char actual[PATH_MAX];
+    check(getcwd(actual, sizeof(actual)) && !strcmp(actual, caller_cwd), "Host cwd changed");
+    const char *user = getenv("PGUSER");
+    check(user && !strcmp(user, "abi-host-user"), "Host environment changed");
+    check(optind == 17 && opterr == 0, "Host getopt state changed");
+#endif
 }
 
 /* A pure C host separates native descriptor ownership from lazy CLR files,
@@ -174,6 +187,25 @@ struct fd_inventory {
 static struct fd_inventory snapshot(const char *phase)
 {
     struct fd_inventory result = {0};
+#ifdef __APPLE__
+    /* Darwin shares the process descriptor table. Snapshot actual host
+     * entries with libproc; allow additional worker-owned entries only
+     * while active, require exact restoration after the worker joins. */
+    struct proc_fdinfo descriptors[1024];
+    int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, descriptors, sizeof(descriptors));
+    check(bytes > 0 && (size_t)bytes < sizeof(descriptors) &&
+          bytes % (int)sizeof(descriptors[0]) == 0, "Cannot enumerate Darwin descriptors");
+    for (size_t i = 0; i < (size_t)bytes / sizeof(descriptors[0]); ++i) {
+        int fd = descriptors[i].proc_fd;
+        struct stat st;
+        int flags = fcntl(fd, F_GETFD);
+        if (flags < 0 || fstat(fd, &st) != 0) continue;
+        check(result.count < sizeof(result.item)/sizeof(result.item[0]), "Unexpected host fd inventory size");
+        result.item[result.count++] = (struct fd_item){fd, flags, st.st_dev, st.st_ino};
+        printf("NATIVE-FD %s %d dev=%llu ino=%llu flags=%d\n",
+               phase, fd, (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, flags);
+    }
+#else
     DIR *dir = opendir("/proc/self/fd");
     check(dir != NULL, "Cannot enumerate host descriptors");
     int own = dirfd(dir);
@@ -197,13 +229,17 @@ static struct fd_inventory snapshot(const char *phase)
                (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, flags, target);
     }
     closedir(dir);
+#endif
     return result;
 }
 
 static void same_descriptors(const struct fd_inventory *before, const char *phase)
 {
     struct fd_inventory actual = snapshot(phase);
-    check(actual.count == before->count, "Native engine leaked a descriptor into the host table");
+#ifdef __APPLE__
+    if (strcmp(phase, "active") && strcmp(phase, "after-query"))
+#endif
+        check(actual.count == before->count, "Native engine leaked a descriptor into the host table");
     for (size_t i = 0; i < before->count; i++) {
         const struct fd_item *expected = &before->item[i];
         int found = 0;
@@ -219,6 +255,13 @@ static void same_descriptors(const struct fd_inventory *before, const char *phas
 
 static void verify_private_worker(int sentinel)
 {
+#ifdef __APPLE__
+    /* Shared Darwin fd table: the previous archive probe proves denied
+     * foreign I/O. The common ABI test checks host pipe survival and
+     * exact descriptor restoration after joining its private worker. */
+    struct stat expected;
+    check(fstat(sentinel, &expected) == 0, "Host pipe unavailable");
+#else
     struct stat expected;
     check(fstat(sentinel, &expected) == 0, "Host pipe unavailable");
     DIR *tasks = opendir("/proc/self/task");
@@ -258,6 +301,7 @@ static void verify_private_worker(int sentinel)
     }
     closedir(tasks);
     check(workers == 1, "Expected exactly one native worker thread");
+#endif
 }
 
 int main(int argc, char **argv)
@@ -266,6 +310,11 @@ int main(int argc, char **argv)
     check(pginline_abi_version() == PGINLINE_ABI_VERSION &&
           pginline_buffer_size() == sizeof(pginline_buffer), "ABI layout mismatch");
     pginline_free(NULL);
+#ifdef __APPLE__
+    check(getcwd(caller_cwd, sizeof(caller_cwd)) != NULL, "Cannot capture host cwd");
+    check(setenv("PGUSER", "abi-host-user", 1) == 0, "Cannot seed host environment");
+    optind = 17; opterr = 0;
+#endif
     struct sigaction action = {0};
     action.sa_handler = host_handler;
     sigemptyset(&action.sa_mask);
@@ -291,6 +340,28 @@ int main(int argc, char **argv)
     check_host();
     same_descriptors(&before, "active");
     verify_private_worker(sentinel[0]);
+#ifdef __APPLE__
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+    pginline_buffer identity = query("SELECT pg_backend_pid()::text");
+    check(memmem(identity.data, identity.length, pid, strlen(pid)) != NULL &&
+          !memmem(identity.data, identity.length, "CXX000", 6), "Wrong PostgreSQL process");
+    pginline_free(identity.data);
+    if (!strcmp(argv[1], "reopen")) {
+        pginline_buffer persisted = query("SELECT v::text FROM macos_abi_probe");
+        const uint8_t expected[] = {'D',0,0,0,12,0,1,0,0,0,2,'4','2'};
+        check(memmem(persisted.data, persisted.length, expected, sizeof(expected)) != NULL,
+              "ABI cluster persistence failed");
+        pginline_free(persisted.data);
+        rc = pginline_close(&out);
+        ok(rc, out); pginline_free(out.data);
+        check_host();
+        same_descriptors(&before, "reopen-closed");
+        close(sentinel[0]); close(sentinel[1]);
+        puts("PASS: macos-abi-reopen");
+        return 0;
+    }
+#endif
 
     if (strcmp(argv[1], "fatal") == 0) {
         /* Invalid but complete protocol frame: PostgreSQL FATAL 08P01.
@@ -314,6 +385,24 @@ int main(int argc, char **argv)
         return 0;
     }
 
+#ifdef __APPLE__
+    pginline_buffer setup = query("CREATE TABLE macos_abi_probe(v int); INSERT INTO macos_abi_probe VALUES (42)");
+    check(!memmem(setup.data, setup.length, "C42601", 6) &&
+          memmem(setup.data, setup.length, "INSERT 0 1", 10), "ABI persistent setup failed");
+    pginline_free(setup.data);
+    setup = query("DO $$ BEGIN IF (SELECT v FROM macos_abi_probe) <> 42 THEN RAISE EXCEPTION 'static plpgsql'; END IF; END $$");
+    check(memmem(setup.data, setup.length, "C\0\0\0\7DO", 7) != NULL, "Static PL/pgSQL through ABI failed");
+    pginline_free(setup.data);
+    setup = query("SET statement_timeout = '150ms'");
+    pginline_free(setup.data);
+    setup = query("SELECT pg_sleep(3)");
+    check(memmem(setup.data, setup.length, "C57014", 6) &&
+          memmem(setup.data, setup.length, "canceling statement due to statement timeout", 43),
+          "Uncontrolled ABI exchange lost private timer");
+    pginline_free(setup.data);
+    setup = query("SET statement_timeout = 0"); pginline_free(setup.data);
+    puts("PASS: macos-abi-private-timeout-and-plpgsql");
+#endif
     pginline_buffer first = query("SELECT 12345");
     check(first.data && first.length, "Empty owned result");
     uint8_t *snapshot = malloc(first.length);

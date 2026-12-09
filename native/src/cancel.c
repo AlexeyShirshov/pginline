@@ -5,6 +5,9 @@
 #include "pginline.h"
 #include "cancel.h"
 #include <stdatomic.h>
+#ifdef __APPLE__
+#include "darwin_signals.h"
+#endif
 
 extern void (*pginline_interrupt_hook)(void);
 extern bool pginline_command_active;
@@ -24,6 +27,10 @@ PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id)
 
 static void poll_cancel(void)
 {
+#ifdef __APPLE__
+    /* Owner-thread timers must be serviced even for ordinary request ID 0. */
+    pginline_darwin_poll_signals();
+#endif
     if (!worker_id || delivered || !pginline_command_active ||
         InterruptHoldoffCount || QueryCancelHoldoffCount || CritSectionCount)
         return;
@@ -39,12 +46,20 @@ void pginline_cancel_begin(uint64_t request_id)
     worker_id = request_id;
     delivered = false;
     pginline_command_active = false;
+#ifdef __APPLE__
+    pginline_interrupt_hook = poll_cancel;
+#else
     pginline_interrupt_hook = request_id ? poll_cancel : NULL;
+#endif
 }
 
 void pginline_cancel_end(void)
 {
+#ifdef __APPLE__
+    pginline_interrupt_hook = pginline_darwin_poll_signals;
+#else
     pginline_interrupt_hook = NULL;
+#endif
     pginline_command_active = false;
     /* Never leak a late request's pending cancel into the next exchange. */
     if (delivered) QueryCancelPending = false;

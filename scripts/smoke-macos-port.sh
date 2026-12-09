@@ -57,3 +57,37 @@ done
 grep -Fx 'PASS: macos-native-archive-write' "$build/archive-write.log"
 grep -Fx 'PASS: macos-native-archive-reopen' "$build/archive-read.log"
 echo "PASS: macos-native-archive-sql-persistence"
+
+# Same real dylib used by every ABI call, with no executable PL/pgSQL
+# module in the runtime. Prepare fresh disposable copies from the clean
+# archive-test cluster (bootstrap itself is a subsequent increment).
+runtime="$build/pglite-rs/native/out/install"
+abi="$build/macos_abi_smoke"
+test -f "$build/bridge/libpginline.dylib"
+test -x "$abi"
+for mode in normal fatal startup; do
+    cp -pR "$data" "$fixture/abi-$mode"
+done
+printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/abi-startup/postgresql.conf"
+for mode in normal reopen fatal startup; do
+    cluster="$fixture/abi-$mode"
+    if [[ "$mode" == reopen ]]; then cluster="$fixture/abi-normal"; fi
+    mkdir "$fixture/abi-host-$mode"
+    python3 - "$fixture/abi-host-$mode" "$abi" "$mode" "$cluster" "$runtime" <<'PY' 2>&1 | tee "$build/abi-$mode.log"
+import subprocess
+import sys
+cwd, *args = sys.argv[1:]
+subprocess.run(args, cwd=cwd, check=True, timeout=120)
+PY
+    test ! -e "$fixture/abi-host-$mode/PG_VERSION"
+    test ! -e "$fixture/abi-host-$mode/postmaster.pid"
+done
+for marker in macos-abi-private-timeout-and-plpgsql extended-frame-validation native-stream-transport native-request-cancellation native-copy-transport native-owned-buffers host-signal-timer-isolation; do
+    grep -Fx "PASS: $marker" "$build/abi-normal.log"
+done
+grep -Fx 'PASS: macos-abi-reopen' "$build/abi-reopen.log"
+grep -Fx 'PASS: fatal-protocol-contained' "$build/abi-fatal.log"
+grep -Fx 'PASS: native-startup-fd-isolation' "$build/abi-startup.log"
+"$bin/pg_controldata" "$fixture/abi-normal" > "$build/abi-control.log"
+grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' "$build/abi-control.log"
+echo "PASS: macos-common-abi-dylib-smoke"
