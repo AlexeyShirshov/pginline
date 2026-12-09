@@ -13,7 +13,7 @@ internal static partial class RuntimePackage
     internal const string SeedName = "pginline-template.zip";
     internal const string ManifestName = "pginline-manifest.json";
     internal const string MinimumGlibc = "2.39";
-    private static string NativeFile => OperatingSystem.IsWindows() ? "pginline.dll" : "libpginline.so";
+    private static string NativeFile => OperatingSystem.IsWindows() ? "pginline_native.dll" : "libpginline.so";
     private static readonly Lazy<string> s_currentRid = new(DetectRid);
     private static readonly Lazy<string> s_nativePath = new(SelectNativeLibrary);
 

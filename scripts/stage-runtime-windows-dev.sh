@@ -10,18 +10,20 @@ install="$build/pglite-rs/native/out/install"
 stage="$build/development"
 [[ ! -e "$stage" ]]
 mkdir -p "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/native"
-cp "$build/bridge/pginline.dll" "$stage/native/"
+# Avoid colliding with the managed PgInline.dll on Windows when the SDK
+# flattens native assets into a RID-specific publish directory.
+cp "$build/bridge/pginline.dll" "$stage/native/pginline_native.dll"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
 # PL/pgSQL is already linked into the engine's private static registry.
 # An extensionless locator lets dfmgr resolve $libdir/plpgsql without
 # shipping a second DLL or confusing NuGet's assembly classification.
-printf 'PgInline static PL/pgSQL; linked into pginline.dll, not an executable module.\n' > "$stage/runtime/lib/postgresql/plpgsql"
+printf 'PgInline static PL/pgSQL; linked into pginline_native.dll, not an executable module.\n' > "$stage/runtime/lib/postgresql/plpgsql"
 # dfmgr resolves $libdir/vector via a real filesystem entry, then our
 # private loader returns the statically linked registry. This is an
 # explicitly non-executable locator, not a dummy DLL or an external module.
 vector="$build/pgvector"
 [[ "$(git -C "$vector" rev-parse HEAD)" == "$PGVECTOR_REVISION" ]]
-printf 'PgInline static pgvector %s\nRevision: %s\nLinked into pginline.dll; not an executable module.\n' \
+printf 'PgInline static pgvector %s\nRevision: %s\nLinked into pginline_native.dll; not an executable module.\n' \
     "$PGVECTOR_VERSION" "$PGVECTOR_REVISION" > "$stage/runtime/lib/postgresql/vector"
 mkdir -p "$stage/runtime/share/postgresql/extension"
 cp "$vector/vector.control" "$stage/runtime/share/postgresql/extension/"
@@ -78,7 +80,7 @@ for path in sorted(runtime.rglob("*")):
             raise SystemExit("External PostgreSQL executable in development runtime")
         files[path.relative_to(runtime).as_posix()] = sha(path)
 manifest = {"schema":1,"abi":8,"rid":"win-x64","postgresql":version,
-            "windows_experimental":True,"native_sha256":sha(stage/"native/pginline.dll"),"files":files}
+            "windows_experimental":True,"native_sha256":sha(stage/"native/pginline_native.dll"),"files":files}
 (runtime/"pginline-manifest.json").write_text(json.dumps(manifest,sort_keys=True,indent=2)+"\n")
 print("PASS: windows-dll-build-time-template")
 PY

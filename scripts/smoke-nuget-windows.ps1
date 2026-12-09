@@ -74,13 +74,13 @@ try {
 function Need([string]$Path) { if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing payload: $Path" } }
 foreach ($kind in @('build','portable')) {
     foreach ($rid in @('linux-x64','linux-arm64','win-x64')) {
-        $native = if ($rid -eq 'win-x64') { 'pginline.dll' } else { 'libpginline.so' }
+        $native = if ($rid -eq 'win-x64') { 'pginline_native.dll' } else { 'libpginline.so' }
         Need "$fixture/$kind/runtimes/$rid/native/$native"
         Need "$fixture/$kind/pginline-runtime/$rid/pginline-manifest.json"
     }
 }
 foreach ($kind in @('rid','aot')) {
-    Need "$fixture/$kind/pginline.dll"
+    Need "$fixture/$kind/pginline_native.dll"
     Need "$fixture/$kind/pginline-runtime/win-x64/pginline-manifest.json"
     foreach ($rid in @('linux-x64','linux-arm64')) {
         if (Test-Path "$fixture/$kind/pginline-runtime/$rid") { throw "Unrelated RID in $kind" }

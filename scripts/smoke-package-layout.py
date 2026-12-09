@@ -30,7 +30,7 @@ def main():
     for path, content in list(fixtures.items()):
         if path.startswith("linux-x64/"):
             name = path.removeprefix("linux-x64/")
-            name = name.replace("native/libpginline.so", "native/pginline.dll").replace("runtime/lib/postgresql/plpgsql.so", "runtime/lib/postgresql/plpgsql")
+            name = name.replace("native/libpginline.so", "native/pginline_native.dll").replace("runtime/lib/postgresql/plpgsql.so", "runtime/lib/postgresql/plpgsql")
             fixtures["win-x64/" + name] = b"win-x64:" + content
     fixtures["win-x64/runtime/lib/postgresql/vector"] = b"static vector locator"
     fixtures["THIRD-PARTY-NOTICES.txt"] = b"combined notices"
@@ -72,6 +72,11 @@ def main():
             expected[target] = content
         with zipfile.ZipFile(packages[0]) as package:
             names = package.namelist()
+            # RID-specific publish flattens both assets into one output.
+            native = "runtimes/win-x64/native/pginline_native.dll"
+            managed = "lib/net10.0/PgInline.dll"
+            if native not in names or managed not in names or Path(native).name.casefold() == Path(managed).name.casefold():
+                raise SystemExit("Windows native/managed publish filename conflict.")
             if len(names) != len(set(names)):
                 raise SystemExit("Duplicate ZIP entries in layout-test package.")
             for target, content in expected.items():

@@ -9,7 +9,7 @@ out="$(realpath -m "$3")"
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
 for rid in linux-x64 linux-arm64 win-x64; do
     native=libpginline.so
-    if [[ "$rid" == win-x64 ]]; then native=pginline.dll; fi
+    if [[ "$rid" == win-x64 ]]; then native=pginline_native.dll; fi
     test -f "$stage/$rid/native/$native"
     test -f "$stage/$rid/runtime/pginline-manifest.json"
     test -f "$stage/$rid/runtime/pginline-template.zip"

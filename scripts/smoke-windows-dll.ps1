@@ -4,7 +4,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
 $build = (Resolve-Path $Build).Path
 $env:PGINLINE_EXPERIMENTAL_WINDOWS = '1'
-$env:PGINLINE_NATIVE_PATH = Join-Path $build 'development/native/pginline.dll'
+$env:PGINLINE_NATIVE_PATH = Join-Path $build 'development/native/pginline_native.dll'
 $env:PGINLINE_RUNTIME_PATH = Join-Path $build 'development/runtime'
 $project = Join-Path $root 'tests/PgInline.WindowsSmoke/PgInline.WindowsSmoke.csproj'
 $fixture = Join-Path $build 'managed'
@@ -94,8 +94,8 @@ $unicodeNative = Join-Path $longRoot 'движок-東京'
 $unicodeData = Join-Path $longRoot 'база-данных-東京'
 Copy-Tree $originalRuntime $unicodeRuntime
 [System.IO.Directory]::CreateDirectory($unicodeNative) | Out-Null
-[System.IO.File]::Copy($originalNative,(Join-Path $unicodeNative 'pginline.dll'))
-$env:PGINLINE_NATIVE_PATH = Join-Path $unicodeNative 'pginline.dll'
+[System.IO.File]::Copy($originalNative,(Join-Path $unicodeNative 'pginline_native.dll'))
+$env:PGINLINE_NATIVE_PATH = Join-Path $unicodeNative 'pginline_native.dll'
 $env:PGINLINE_RUNTIME_PATH = $unicodeRuntime
 try {
     Run-Host 'write' 'jit' $unicodeData 'unicode-long-jit'

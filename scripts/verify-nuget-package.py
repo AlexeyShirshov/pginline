@@ -49,7 +49,14 @@ RIDS = {"linux-x64": 62, "linux-arm64": 183, "win-x64": 0x8664}
 
 
 def native_path(rid):
-    return f"runtimes/{rid}/native/" + ("pginline.dll" if rid == "win-x64" else "libpginline.so")
+    return f"runtimes/{rid}/native/" + ("pginline_native.dll" if rid == "win-x64" else "libpginline.so")
+
+
+def verify_publish_names(native, managed):
+    native_name = PurePosixPath(native).name.casefold()
+    managed_names = {PurePosixPath(path).name.casefold() for path in managed}
+    require(native_name not in managed_names,
+            f"Native asset conflicts with a managed assembly in RID-specific publish: {native}")
 
 
 def verify_pe(package, path, machine):
@@ -160,6 +167,9 @@ def main():
         native_names = {name for name in names if name.startswith("runtimes/") and not name.endswith("/")}
         expected_native = {native_path(rid) for rid in RIDS}
         require(native_names <= expected_native, "Unexpected native RID or payload.")
+        managed = {name for name in names if name.startswith("lib/") and name.lower().endswith(".dll")}
+        for native in native_names:
+            verify_publish_names(native, managed)
         for prefix in ("pginline-runtime/", "notices/"):
             require(not any(name.startswith(prefix) and not name.endswith("/")
                             and not any(name.startswith(f"{prefix}{rid}/") for rid in RIDS)

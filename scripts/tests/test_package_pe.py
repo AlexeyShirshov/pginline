@@ -10,7 +10,7 @@ spec = importlib.util.spec_from_file_location(
     "verify_nuget_package", Path(__file__).resolve().parents[1] / "verify-nuget-package.py")
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
-NATIVE = "runtimes/win-x64/native/pginline.dll"
+NATIVE = "runtimes/win-x64/native/pginline_native.dll"
 
 
 def header():
@@ -29,6 +29,14 @@ class PeHeaderTests(unittest.TestCase):
             archive.writestr(NATIVE, data)
         with zipfile.ZipFile(package) as archive:
             verifier.verify_pe(archive, NATIVE, 0x8664)
+
+    def test_publish_names_case_insensitive(self):
+        managed = {"lib/net10.0/PgInline.dll"}
+        verifier.verify_publish_names(NATIVE, managed)
+        for conflicting in ("pginline.dll", "PGINLINE.DLL", "PgInline.dll"):
+            with self.subTest(conflicting=conflicting):
+                with self.assertRaises(SystemExit):
+                    verifier.verify_publish_names("runtimes/win-x64/native/" + conflicting, managed)
 
     def test_valid_x64_dll(self):
         self.verify(header())

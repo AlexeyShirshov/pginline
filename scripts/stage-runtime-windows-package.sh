@@ -60,7 +60,7 @@ for package in "$prefix-gcc" "$gcc_runtime"; do
 done
 test -f "$stage/notices/toolchain/$prefix-crt/COPYING.MinGW-w64-runtime.txt"
 test -f "$stage/notices/toolchain/$prefix-zlib/LICENSE"
-objdump -p "$stage/native/pginline.dll" > "$stage/notices/windows-pe-imports.txt"
+objdump -p "$stage/native/pginline_native.dll" > "$stage/notices/windows-pe-imports.txt"
 python3 - "$stage" <<'PY'
 from pathlib import Path
 import re
