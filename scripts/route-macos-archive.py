@@ -16,7 +16,7 @@ PATH_NAMES = {
 # Resource creators and destructive operations in both #62 inventories.
 RESOURCE_NAMES = {
     "close", "closedir", "fclose", "readdir", "dup", "dup2", "pipe",
-    "kqueue", "socket", "accept", "shm_open", "fcntl", "fflush", "setvbuf",
+    "kqueue", "socket", "socketpair", "accept", "shm_open", "fcntl", "fflush", "setvbuf",
 }
 # The actual #63 inventories contain these environment and parser imports.
 # Plain data symbols are redirected too; never use TLS replacements for
@@ -56,7 +56,7 @@ OTHER_MEMORY_PROCESS_NAMES = {"mprotect", "mremap", "madvise", "msync", "vfork",
 # A new creator/ownership-transfer API must be reviewed before it can
 # bypass the registry. Dynamic modules remain a separate boundary.
 OTHER_RESOURCE_NAMES = {
-    "fdopen", "fdopendir", "socketpair", "accept4", "pipe2", "dup3",
+    "fdopen", "fdopendir", "accept4", "pipe2", "dup3",
     "closefrom", "close_range", "fcloseall", "kqueue1", "freopen64",
 }
 # Unexpected additions fail instead of silently using process cwd.

@@ -326,7 +326,11 @@ static bool response(bool startup, const char *scalar)
 
 static int startup_call(int argc, char **argv)
 {
-    if (pgl_native_call(pgl_backend_main, argc, argv) != 99) return 1;
+    int backend = pgl_native_call(pgl_backend_main, argc, argv);
+    if (backend != 99) {
+        fprintf(stderr, "Embedded backend startup returned %d (expected 99)\n", backend);
+        return 1;
+    }
     pgl_startPGlite();
     static const char parameters[] =
         "user\0postgres\0database\0postgres\0client_encoding\0UTF8\0";
@@ -334,10 +338,20 @@ static int startup_call(int argc, char **argv)
     put32(input, (uint32_t)input_size);
     put32(input + 4, 196608u);
     memcpy(input + 8, parameters, sizeof(parameters));
-    if (ProcessStartupPacket(pgl_getMyProcPort(), true, true) != 0) return 2;
+    int packet = ProcessStartupPacket(pgl_getMyProcPort(), true, true);
+    if (packet != 0) {
+        fprintf(stderr, "ProcessStartupPacket returned %d (input %zu/%zu, output %zu)\n",
+                packet, input_offset, input_size, output_size);
+        return 2;
+    }
     pgl_sendConnData();
     pgl_pq_flush();
-    return response(true, NULL) ? CALL_OK : 3;
+    if (!response(true, NULL)) {
+        fprintf(stderr, "Startup protocol response invalid (input %zu/%zu, output %zu)\n",
+                input_offset, input_size, output_size);
+        return 3;
+    }
+    return CALL_OK;
 }
 
 static int pump_call(int closing, char **unused)
@@ -679,8 +693,10 @@ int main(int argc, char **argv)
     pgl_set_pclose_fn(deny_pclose);
     pgl_set_rw_cbs(receive, send_output);
     pgl_setPGliteActive(1);
-    require(pgl_native_call(startup_call, (int)(sizeof(args)/sizeof(args[0]) - 1), args) == CALL_OK,
-            "native archive startup and wire handshake");
+    int startup_status = pgl_native_call(startup_call, (int)(sizeof(args)/sizeof(args[0]) - 1), args);
+    if (startup_status != CALL_OK)
+        fprintf(stderr, "Native startup trampoline returned %d (errno=%d)\n", startup_status, errno);
+    require(startup_status == CALL_OK, "native archive startup and wire handshake");
     char pid[32];
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     query("SELECT pg_backend_pid()::text", pid);
@@ -821,11 +837,12 @@ int main(int argc, char **argv)
            (unsigned long long)stats.resources_opened, (unsigned long long)stats.resources_closed,
            (unsigned long long)stats.cleanup_closed, (unsigned long long)stats.foreign_rejected);
     require(stats.io_calls > 10 && stats.io_rejected >= 12 &&
-            stats.network_rejected >= 3 && lseek(host_fd, 0, SEEK_CUR) == 0,
+            stats.network_rejected >= 3 && stats.local_socketpairs == 1 &&
+            lseek(host_fd, 0, SEEK_CUR) == 0,
             "actual private descriptor/stream I/O accounting");
-    printf("Darwin I/O: calls=%llu rejected=%llu raw_network_denied=%llu\n",
+    printf("Darwin I/O: calls=%llu rejected=%llu raw_network_denied=%llu local_socketpairs=%llu\n",
            (unsigned long long)stats.io_calls, (unsigned long long)stats.io_rejected,
-           (unsigned long long)stats.network_rejected);
+           (unsigned long long)stats.network_rejected, (unsigned long long)stats.local_socketpairs);
     puts("PASS: macos-engine-private-descriptor-io");
     puts("PASS: macos-engine-owned-file-resources");
     require(host_intact() && !atomic_load(&host_bad) && atomic_load(&observations) > 1,

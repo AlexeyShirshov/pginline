@@ -409,6 +409,24 @@ int pginline_darwin_redirect_kqueue(void)
     return reserve(1) ? record_fd(kqueue()) : -1;
 }
 
+/* The embedded Port needs an owned readiness descriptor for libpq's
+ * normal WaitEventSet. Only a local, unnamed socketpair is permitted.
+ * It never carries PostgreSQL wire bytes, which travel via callbacks. */
+int pginline_darwin_redirect_socketpair(int domain, int type, int protocol, int fds[2])
+{
+    if (!active || domain != AF_UNIX || type != SOCK_STREAM || protocol != 0) {
+        ++counts.network_rejected;
+        errno = EPERM;
+        return -1;
+    }
+    if (!reserve(2)) return -1;
+    if (socketpair(domain, type, protocol, fds)) return -1;
+    record_fd(fds[0]);
+    record_fd(fds[1]);
+    ++counts.local_socketpairs;
+    return 0;
+}
+
 int pginline_darwin_redirect_socket(int domain, int type, int protocol)
 {
     (void)domain; (void)type; (void)protocol;
