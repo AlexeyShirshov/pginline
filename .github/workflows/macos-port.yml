@@ -7,6 +7,7 @@ on:
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
+      - 'scripts/smoke-macos-crash.py'
       - 'scripts/route-macos-archive.py'
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
@@ -23,6 +24,7 @@ on:
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
+      - 'scripts/smoke-macos-crash.py'
       - 'scripts/route-macos-archive.py'
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
@@ -60,7 +62,7 @@ jobs:
           bash -n scripts/build-native-macos-port.sh
           bash -n scripts/smoke-macos-port.sh
           bash -n scripts/build-pgvector-macos.sh
-          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py
+          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py scripts/smoke-macos-crash.py
       - name: Install native parser build tools
         shell: bash
         run: |
@@ -119,6 +121,17 @@ jobs:
           "$runtime/bin/pg_controldata" "$data" > artifacts/macos-port/managed-jit-control.log
           grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' artifacts/macos-port/managed-jit-control.log
           echo "PASS: macos-managed-jit-write-reopen"
+      - name: Managed JIT crash recovery and WAL-backed vector indexes
+        shell: bash
+        env:
+          PGINLINE_NATIVE_PATH: ${{ github.workspace }}/artifacts/macos-port/bridge/libpginline.dylib
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
+          app="$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll"
+          python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" "$app" "$runtime" artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
+          grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
       - name: Upload port evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
