@@ -46,6 +46,10 @@ for patch in "$root"/native/platform/macos/*.patch; do
     git -C "$upstream/postgres-pglite" apply --check "$patch"
     git -C "$upstream/postgres-pglite" apply "$patch"
 done
+for patch in "$root"/native/platform/macos/upstream/*.patch; do
+    git -C "$upstream" apply --check "$patch"
+    git -C "$upstream" apply "$patch"
+done
 if ! CC=clang WITH_ICU=0 GITHUB_ACTIONS=true bash "$upstream/native/build-libpglite.sh" \
     > "$output/upstream-build.log" 2>&1; then
     tail -n 150 "$output/upstream-build.log" >&2
@@ -69,6 +73,8 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$platform" -c "$platform/darwin_paths.c" -o "$output/darwin_paths.o"
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$platform" -c "$platform/darwin_environment.c" -o "$output/darwin_environment.o"
+clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
+    -I"$platform" -c "$platform/darwin_signals.c" -o "$output/darwin_signals.o"
 # Reuse PostgreSQL's own licensed getopt implementation with private globals.
 # The Darwin configuration provides libc getopt variables, so getopt.c must
 # not define a second copy: our adapter owns those data symbols instead.
@@ -83,11 +89,12 @@ clang -O2 -fPIC -D_DARWIN_C_SOURCE \
 python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
     "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
     --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
+    --extra-adapter "$output/darwin_signals.o" \
     --objcopy "$objcopy"
 # Dynamic lookup for extensions is acceptable only in this disposable test.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
-    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" \
+    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" \
     -Wl,-force_load,"$output/libpglite-scoped.a" \
     -Wl,-export_dynamic -lz -pthread -o "$output/macos_engine_probe"
 [[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]
@@ -104,7 +111,7 @@ nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
     bison --version
     flex --version
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
-    (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch)
+    (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch upstream/*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
     shasum -a 256 "$engine/libpglite.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
     "$objcopy" --version

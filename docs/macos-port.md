@@ -44,3 +44,13 @@ The actual #63 archive imports include getenv/setenv/unsetenv, environ, setlocal
 A Darwin-only source patch guards embedded save_ps_display_args so it cannot relocate host environ or replace the actual process argv pointer. Standalone build tools retain their original behavior. The residual _NSGetArgv import returns a private slot. PostgreSQL's own pinned getopt.c is separately compiled with renamed parser symbols and private data state. No TLS replacement is used for ordinary Mach-O data relocations. The provider remains single-engine.
 
 The native SQL host seeds distinct real host PGUSER, LC_ALL, TZ, locale, argv/environ pointers and getopt state. An independent thread monitors them during actual startup, SQL and shutdown, including locale-aware month formatting, current_user, error recovery and persisted reopen. Private environment counters and owner locale restoration are required in both architectures. CI must verify this increment. Process signals, timers, umask, fork/exit handling, mapped-memory ownership and dynamic extension isolation remain outstanding. No macOS consumer dylib or package is advertised.
+
+## Private Darwin signals and cooperative statement timers
+
+Actual #64 archive inventories contain sigaction, sigprocmask, kill, raise, setitimer and kevent. Route these only within the private archive. The owner maintains logical signal actions/masks; no real process handler or timer is installed. Nonzero kill/raise are denied except the owner's local SIGURG latch request (no OS signal). The reviewed kqueue latch uses EVFILT_USER rather than observing host SIGURG. The single-owner engine checks its latch in bounded polling slices.
+
+A checked patch to the pinned upstream timer stub preserves standalone behavior and routes embedded calls through the private setitimer adapter. One-shot monotonic deadlines are serviced by the existing cooperative interrupt hook, including latch polling; PostgreSQL's own alarm handler processes timeout reasons. No asynchronous timer thread is needed. Unsupported periodic private timers fail.
+
+The probe keeps a real repeating host SIGALRM timer and host SIGURG handler active, checks actual owner signal masks, denies direct attempts to signal the application, requires SQLSTATE 57014 for pg_sleep and an active aggregate, then runs a normal query. It verifies host timer progress and dispositions across startup, query and shutdown. CI must verify both architectures.
+
+Mapped memory ownership, umask and other process-global calls, extension linkage, bridge and bootstrap remain outstanding. The consumer bridge must compose the timer poll with request-scoped cancellation, not overwrite the hook. No macOS dylib/package claim follows.

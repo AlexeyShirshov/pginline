@@ -27,6 +27,8 @@ ENV_NAMES = {
     "optreset", "_NSGetArgv",
 }
 OTHER_ENV_NAMES = {"putenv", "clearenv", "setproctitle", "setproctitle_fast", "tzset"}
+SIGNAL_NAMES = {"sigaction", "sigprocmask", "kill", "raise", "setitimer", "kevent"}
+OTHER_SIGNAL_NAMES = {"signal", "pthread_kill", "alarm", "ualarm", "sigqueue", "sigwait", "sigsuspend", "timer_create", "timer_settime", "getitimer"}
 # A new creator/ownership-transfer API must be reviewed before it can
 # bypass the registry. Dynamic modules remain a separate boundary.
 OTHER_RESOURCE_NAMES = {
@@ -65,9 +67,9 @@ def mapping_for(external, adapter):
     mapping = {}
     for name in sorted(external):
         base, sep, variant = name.removeprefix("_").partition("$")
-        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES:
+        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES | OTHER_SIGNAL_NAMES:
             raise SystemExit(f"Unreviewed pathname reference: {name}")
-        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES:
+        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES:
             continue
         if sep and variant not in VARIANTS.get(base, set()):
             raise SystemExit(f"Unreviewed Darwin pathname ABI: {name}")
@@ -76,7 +78,7 @@ def mapping_for(external, adapter):
             raise SystemExit(f"Missing private pathname adapter: {target}")
         mapping[name] = target
     present = {target.removeprefix(PREFIX) for target in mapping.values()}
-    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES) - present
+    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES) - present
     if missing:
         raise SystemExit(f"Expected pathname/resource/environment references absent: {sorted(missing)}")
     return mapping

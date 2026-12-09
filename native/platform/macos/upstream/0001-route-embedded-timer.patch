@@ -1,0 +1,27 @@
+diff --git a/native/pglite_native.c b/native/pglite_native.c
+--- a/native/pglite_native.c
++++ b/native/pglite_native.c
+@@ -11,4 +11,7 @@
+ #else
+ #include <poll.h>
++#ifdef __APPLE__
++#include <sys/time.h>
++#endif
+ #endif
+ 
+@@ -26,7 +29,15 @@
+ int
+ pgl_native_setitimer(int which, const void *new_value, void *old_value)
+ {
++#ifdef __APPLE__
++    /* Preserve the standalone stub; the private archive rewrites
++     * the actual embedded libc timer reference. */
++    extern int is_pglite_active;
++    if (is_pglite_active)
++        return setitimer(which, (const struct itimerval *)new_value,
++                         (struct itimerval *)old_value);
++#endif
+ 	(void) which;
+ 	(void) new_value;
+ 	(void) old_value;
+ 	return 0;

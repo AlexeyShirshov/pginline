@@ -5,6 +5,9 @@
 #include "pglite_native.h"
 #include "darwin_paths.h"
 #include "darwin_environment.h"
+#include "darwin_signals.h"
+#include <signal.h>
+#include <sys/time.h>
 #include <crt_externs.h>
 #include <locale.h>
 #include <fcntl.h>
@@ -28,6 +31,9 @@ static int overflow;
 extern char my_exec_path[];
 extern volatile bool send_ready_for_query;
 extern volatile bool ignore_till_sync;
+extern void (*pginline_interrupt_hook)(void);
+extern int pginline_darwin_redirect_kill(pid_t, int);
+extern int pginline_darwin_redirect_raise(int);
 
 static void require(bool value, const char *description)
 {
@@ -46,6 +52,28 @@ static char host_locale[128];
 static char **host_process_argv, **host_process_environ;
 static locale_t host_thread_locale;
 static char host_option[] = "host-option";
+static atomic_uint host_alarms, host_urgs;
+static sigset_t host_mask;
+static void host_alarm(int sig) { (void)sig; atomic_fetch_add(&host_alarms, 1); }
+static void host_urg(int sig) { (void)sig; atomic_fetch_add(&host_urgs, 1); }
+
+static bool host_signals_intact(void)
+{
+    struct sigaction alarm_action, urg_action;
+    struct itimerval timer;
+    return !sigaction(SIGALRM, NULL, &alarm_action) &&
+        !sigaction(SIGURG, NULL, &urg_action) &&
+        alarm_action.sa_handler == host_alarm && urg_action.sa_handler == host_urg &&
+        !getitimer(ITIMER_REAL, &timer) && timer.it_interval.tv_sec == 0 &&
+        timer.it_interval.tv_usec == 100000;
+}
+
+static uint64_t elapsed_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
 static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
@@ -76,7 +104,7 @@ static bool host_intact(void)
         *_NSGetArgv() != host_process_argv || *_NSGetEnviron() != host_process_environ ||
         optarg != host_option || optind != 11 || opterr != 0 || optopt != 42 || optreset != 1)
         return false;
-    return ok && (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
+    return ok && host_signals_intact() && (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
         host_stream && fcntl(fileno(host_stream), F_GETFD) >= 0 &&
         host_directory && fcntl(dirfd(host_directory), F_GETFD) >= 0));
 }
@@ -313,6 +341,19 @@ int main(int argc, char **argv)
     host_process_argv = *_NSGetArgv();
     host_process_environ = *_NSGetEnviron();
     optarg = host_option; optind = 11; opterr = 0; optopt = 42; optreset = 1;
+    require(atomic_is_lock_free(&host_alarms) && atomic_is_lock_free(&host_urgs),
+            "signal test counters must be lock-free");
+    struct sigaction sa = {0}, saved_alarm, saved_urg;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = host_alarm;
+    require(sigaction(SIGALRM, &sa, &saved_alarm) == 0, "install caller alarm handler");
+    sa.sa_handler = host_urg;
+    require(sigaction(SIGURG, &sa, &saved_urg) == 0, "install caller urgent handler");
+    struct itimerval host_timer = {{0,100000},{0,100000}}, saved_timer;
+    require(setitimer(ITIMER_REAL, &host_timer, &saved_timer) == 0 &&
+            pthread_sigmask(SIG_SETMASK, NULL, &host_mask) == 0,
+            "initialize real caller timer/mask");
+    require(pginline_darwin_signals_begin() == 0, "initialize private signal state");
     require(pginline_darwin_environment_begin() == 0, "initialize private environment/locale");
     require(!pginline_darwin_redirect_getenv("PGUSER"), "host environment leaked into engine");
     environment("PGDATA", argv[3]);
@@ -378,6 +419,7 @@ int main(int argc, char **argv)
         nanosleep(&delay, NULL);
     require(atomic_load(&observations) && !atomic_load(&host_bad), "host monitor ready");
     pgl_native_setup();
+    pginline_interrupt_hook = pginline_darwin_poll_signals;
     pgl_set_system_fn(deny_system);
     pgl_set_popen_fn(deny_popen);
     pgl_set_pclose_fn(deny_pclose);
@@ -406,7 +448,44 @@ int main(int argc, char **argv)
     query("SELECT count(*)::text FROM native_port_probe", "1");
     query("DO $$ BEGIN IF 6 * 7 <> 42 THEN RAISE EXCEPTION 'bad result'; END IF; END $$", NULL);
     puts("PASS: macos-engine-plpgsql-and-error-recovery");
+    require(pginline_darwin_redirect_raise(SIGALRM) == -1 && errno == EPERM &&
+            pginline_darwin_redirect_kill(getpid(), SIGTERM) == -1 && errno == EPERM,
+            "reject attempts to signal the application");
+    unsigned host_ticks = atomic_load(&host_alarms);
+    query("SET statement_timeout = '150ms'", NULL);
+    uint64_t before = elapsed_ms();
+    expected_error = "57014";
+    query("SELECT pg_sleep(3)", NULL);
+    uint64_t duration = elapsed_ms() - before;
+    expected_error = NULL;
+    require(duration >= 100 && duration < 2500, "private timeout did not interrupt latch wait");
+    before = elapsed_ms();
+    expected_error = "57014";
+    query("SELECT sum(i::bigint) FROM generate_series(1,1000000000) AS g(i)", NULL);
+    duration = elapsed_ms() - before;
+    expected_error = NULL;
+    require(duration >= 100 && duration < 2500, "private timeout did not interrupt active execution");
+    query("SET statement_timeout = 0", NULL);
+    query("SELECT 42::text", "42");
+    require(atomic_load(&host_alarms) > host_ticks && atomic_load(&host_urgs) == 0 &&
+            host_signals_intact(), "engine interfered with real host signals/timer");
+    puts("PASS: macos-engine-private-statement-timeout");
     require(pgl_native_call(shutdown_call, 0, NULL) == CALL_OK, "native archive shutdown");
+    pginline_interrupt_hook = NULL;
+    pginline_darwin_signal_counts signal_stats;
+    require(pginline_darwin_signals_end(&signal_stats) == 0 &&
+            signal_stats.actions > 0 && signal_stats.masks > 0 &&
+            signal_stats.arms >= 2 && signal_stats.fires >= 2 &&
+            signal_stats.denied >= 2, "private signal accounting");
+    sigset_t actual_mask;
+    require(pthread_sigmask(SIG_SETMASK, NULL, &actual_mask) == 0, "read actual owner mask");
+    for (int sig = 1; sig < NSIG; ++sig)
+        require(sigismember(&actual_mask, sig) == sigismember(&host_mask, sig),
+                "engine changed actual owner signal mask");
+    printf("Darwin signals: actions=%llu masks=%llu arms=%llu fires=%llu host_ticks=%u\n",
+           (unsigned long long)signal_stats.actions, (unsigned long long)signal_stats.masks,
+           (unsigned long long)signal_stats.arms, (unsigned long long)signal_stats.fires,
+           atomic_load(&host_alarms));
     pginline_darwin_path_counts stats;
     atomic_store(&stop_monitor, true);
     require(pthread_join(monitor, NULL) == 0, "join host monitor");
@@ -447,6 +526,11 @@ int main(int argc, char **argv)
            (unsigned long long)stats.directory_opens, atomic_load(&observations));
     require(close(host_fd) == 0 && fclose(host_stream) == 0 && closedir(host_directory) == 0,
             "close caller-owned resources");
+    require(host_signals_intact() && atomic_load(&host_alarms) > 0 && atomic_load(&host_urgs) == 0,
+            "host signal state survived shutdown");
+    require(setitimer(ITIMER_REAL, &saved_timer, NULL) == 0 &&
+            sigaction(SIGALRM, &saved_alarm, NULL) == 0 &&
+            sigaction(SIGURG, &saved_urg, NULL) == 0, "restore test host signal state");
     puts("PASS: macos-engine-private-paths");
     puts(write ? "PASS: macos-native-archive-write" : "PASS: macos-native-archive-reopen");
     return 0;
