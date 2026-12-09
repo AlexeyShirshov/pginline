@@ -10,6 +10,7 @@ typedef struct {
     uint64_t cwd_changes, cwd_reads, relative_paths, path_calls;
     uint64_t file_opens, directory_opens, rejected_stdio;
     uint64_t resources_opened, resources_closed, cleanup_closed, foreign_rejected;
+    uint64_t mappings_opened, mappings_closed, mapping_rejected, umask_calls, denied_process_ops;
 } pginline_darwin_path_counts;
 
 int pginline_darwin_paths_begin(const char *absolute_root);

@@ -1,7 +1,7 @@
 /* Only external references in the private Mach-O PostgreSQL archive are
  * renamed to these functions. Ordinary host and libc calls are untouched.
- * This increment isolates pathname resolution; it is not an access sandbox
- * or complete signal, memory or dynamic-loader isolation.
+ * Tracks reviewed file and mapping ownership and private creation modes.
+ * This is not an access sandbox or complete dynamic-loader isolation.
  */
 #include "darwin_paths.h"
 #include <dirent.h>
@@ -20,12 +20,14 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 static _Thread_local char cwd[PATH_MAX];
 static _Thread_local bool active;
 static _Thread_local pginline_darwin_path_counts counts;
-typedef enum { OWN_FD, OWN_FILE, OWN_DIR } resource_kind;
-typedef struct { resource_kind kind; uintptr_t value; } resource;
+typedef enum { OWN_FD, OWN_FILE, OWN_DIR, OWN_MAP } resource_kind;
+typedef struct { resource_kind kind; uintptr_t value; size_t length; } resource;
+static _Thread_local mode_t engine_mask;
 static _Thread_local resource *owned;
 static _Thread_local size_t used, capacity;
 
@@ -53,12 +55,13 @@ static bool reserve(size_t extra)
 
 static void record(resource_kind kind, uintptr_t value)
 {
-    owned[used++] = (resource){kind, value};
+    owned[used++] = (resource){kind, value, 0};
     ++counts.resources_opened;
 }
 
 static void retire(size_t i)
 {
+    if (owned[i].kind == OWN_MAP) ++counts.mappings_closed;
     owned[i] = owned[--used];
     ++counts.resources_closed;
 }
@@ -125,6 +128,7 @@ int pginline_darwin_paths_begin(const char *absolute_root)
     if (!absolute_root || absolute_root[0] != '/') { errno = EINVAL; return -1; }
     if (set_cwd(absolute_root)) return -1;
     memset(&counts, 0, sizeof(counts));
+    engine_mask = 0077;
     active = true;
     return 0;
 }
@@ -140,6 +144,7 @@ int pginline_darwin_paths_end(pginline_darwin_path_counts *out)
             case OWN_FD: rc = close((int)item.value); break;
             case OWN_FILE: rc = fclose((FILE *)item.value); break;
             case OWN_DIR: rc = closedir((DIR *)item.value); break;
+            case OWN_MAP: rc = munmap((void *)item.value, item.length); break;
             default: rc = -1; errno = EINVAL; break;
         }
         if (rc && !first_error) first_error = errno ? errno : EIO;
@@ -190,7 +195,7 @@ char *pginline_darwin_redirect_getcwd(char *buffer, size_t size)
 PATH1(access, (const char *path, int mode), (absolute, mode))
 PATH1(chmod, (const char *path, mode_t mode), (absolute, mode))
 PATH1(chown, (const char *path, uid_t uid, gid_t gid), (absolute, uid, gid))
-PATH1(mkdir, (const char *path, mode_t mode), (absolute, mode))
+PATH1(mkdir, (const char *path, mode_t mode), (absolute, mode & ~engine_mask))
 PATH1(rmdir, (const char *path), (absolute))
 PATH1(unlink, (const char *path), (absolute))
 PATH1(stat, (const char *path, struct stat *info), (absolute, info))
@@ -209,7 +214,7 @@ int pginline_darwin_redirect_open(const char *path, int flags, ...)
         va_start(args, flags);
         mode_t mode = (mode_t)va_arg(args, int);
         va_end(args);
-        fd = open(absolute, flags, mode);
+        fd = open(absolute, flags, mode & ~engine_mask);
     } else {
         fd = open(absolute, flags);
     }
@@ -217,12 +222,54 @@ int pginline_darwin_redirect_open(const char *path, int flags, ...)
     return record_fd(fd);
 }
 
+/* fopen creation also has to respect the private umask. Do not use
+ * chmod/fchmod after creation: that would affect existing files and
+ * permit a transient over-broad mode. The real host umask may only
+ * further restrict the requested permissions, never broaden them. */
+static int parse_stream_mode(const char *mode, int *flags, char normalized[3])
+{
+    if (!mode || !*mode) { errno = EINVAL; return -1; }
+    bool plus = false, binary = false, exclusive = false;
+    switch (*mode) {
+        case 'r': *flags = O_RDONLY; break;
+        case 'w': *flags = O_WRONLY | O_CREAT | O_TRUNC; break;
+        case 'a': *flags = O_WRONLY | O_CREAT | O_APPEND; break;
+        default: errno = EINVAL; return -1;
+    }
+    for (const char *p = mode + 1; *p; ++p) {
+        if (*p == '+' && !plus) plus = true;
+        else if (*p == 'b' && !binary) binary = true;
+        else if (*p == 'x' && !exclusive && *mode == 'w') exclusive = true;
+        else { errno = EINVAL; return -1; }
+    }
+    if (plus) *flags = (*flags & ~O_ACCMODE) | O_RDWR;
+    if (exclusive) *flags |= O_EXCL;
+    normalized[0] = *mode;
+    normalized[1] = plus ? '+' : '\0';
+    normalized[2] = '\0';
+    return 0;
+}
+
 FILE *pginline_darwin_redirect_fopen(const char *path, const char *mode)
 {
-    char buffer[PATH_MAX];
+    char buffer[PATH_MAX], normalized[3];
     const char *absolute = resolve(path, buffer);
-    FILE *file = absolute && reserve(1) ? fopen(absolute, mode) : NULL;
-    if (file) { ++counts.file_opens; record(OWN_FILE, (uintptr_t)file); }
+    int flags;
+    if (!absolute || parse_stream_mode(mode, &flags, normalized) || !reserve(1))
+        return NULL;
+    int fd = flags & O_CREAT ? open(absolute, flags, 0666 & ~engine_mask) :
+                               open(absolute, flags);
+    if (fd < 0) return NULL;
+    /* The descriptor belongs to the FILE once fdopen succeeds. */
+    FILE *file = fdopen(fd, normalized);
+    if (!file) {
+        int error = errno;
+        (void)close(fd);
+        errno = error;
+        return NULL;
+    }
+    ++counts.file_opens;
+    record(OWN_FILE, (uintptr_t)file);
     return file;
 }
 
@@ -236,13 +283,17 @@ FILE *pginline_darwin_redirect_freopen(const char *path, const char *mode, FILE 
         return NULL;
     }
     if (!owns_stream(stream)) { foreign(); return NULL; }
-    char buffer[PATH_MAX];
+    char buffer[PATH_MAX], normalized[3];
     const char *absolute = resolve(path, buffer);
-    if (!absolute) return NULL;
+    int flags;
+    if (!absolute || parse_stream_mode(mode, &flags, normalized)) return NULL;
+    /* No creating freopen: libc would use the process-global umask.
+     * The reviewed embedded paths do not require it. */
+    if (flags & O_CREAT) { errno = ENOTSUP; return NULL; }
     /* POSIX freopen closes the old stream even on failure. Retire first,
      * then record the returned stream if reopening succeeded. */
     retire(lookup(OWN_FILE, (uintptr_t)stream));
-    FILE *file = freopen(absolute, mode, stream);
+    FILE *file = freopen(absolute, normalized, stream);
     if (file) record(OWN_FILE, (uintptr_t)file);
     return file;
 }
@@ -365,17 +416,23 @@ int pginline_darwin_redirect_accept(int fd, struct sockaddr *address, socklen_t 
     return reserve(1) ? record_fd(accept(fd, address, length)) : -1;
 }
 
+/* Embedded Darwin selects file-backed DSM (mmap), not the global
+ * POSIX shared-memory namespace. Never attach to or unlink a named
+ * shared-memory object belonging to another engine or the host. */
 int pginline_darwin_redirect_shm_open(const char *name, int flags, ...)
 {
-    if (!reserve(1)) return -1;
-    if (flags & O_CREAT) {
-        va_list args;
-        va_start(args, flags);
-        mode_t mode = (mode_t)va_arg(args, int);
-        va_end(args);
-        return record_fd(shm_open(name, flags, mode));
-    }
-    return record_fd(shm_open(name, flags));
+    (void)name; (void)flags;
+    ++counts.denied_process_ops;
+    errno = ENOTSUP;
+    return -1;
+}
+
+int pginline_darwin_redirect_shm_unlink(const char *name)
+{
+    (void)name;
+    ++counts.denied_process_ops;
+    errno = EPERM;
+    return -1;
 }
 
 int pginline_darwin_redirect_fcntl(int fd, int command, ...)
@@ -447,4 +504,83 @@ int pginline_darwin_redirect_kevent(int fd, const struct kevent *changes,
         if (events[i].filter == EVFILT_USER && events[i].ident == SIGURG)
             events[i].filter = EVFILT_SIGNAL;
     return rc;
+}
+
+
+mode_t pginline_darwin_redirect_umask(mode_t value)
+{
+    mode_t prior = engine_mask;
+    if (!active) { errno = EPERM; return prior; }
+    engine_mask = value & 0777;
+    ++counts.umask_calls;
+    return prior;
+}
+
+/* Only exact whole mappings created by this owner can be released.
+ * No MAP_FIXED replacement, partial unmap, or mapping a foreign fd.
+ * Darwin rounds lengths to its page size; store the exact requested
+ * length so the matching native caller can release it unambiguously. */
+void *pginline_darwin_redirect_mmap(void *address, size_t length, int prot,
+                                  int flags, int fd, off_t offset)
+{
+    if (!active || !length) { errno = EINVAL; return MAP_FAILED; }
+    if ((flags & MAP_FIXED) ||
+#ifdef MAP_FIXED_NOREPLACE
+        (flags & MAP_FIXED_NOREPLACE) ||
+#endif
+        ((flags & MAP_ANON) ? fd != -1 : !owns_fd(fd))) {
+        ++counts.mapping_rejected;
+        errno = EPERM;
+        return MAP_FAILED;
+    }
+    if (!reserve(1)) return MAP_FAILED;
+    void *p = mmap(address, length, prot, flags, fd, offset);
+    if (p != MAP_FAILED) {
+        record(OWN_MAP, (uintptr_t)p);
+        owned[used-1].length = length;
+        ++counts.mappings_opened;
+    }
+    return p;
+}
+
+int pginline_darwin_redirect_munmap(void *address, size_t length)
+{
+    size_t i = lookup(OWN_MAP, (uintptr_t)address);
+    if (i == SIZE_MAX || owned[i].length != length) {
+        ++counts.mapping_rejected;
+        errno = EPERM;
+        return -1;
+    }
+    if (munmap(address, length)) return -1;
+    retire(i);
+    return 0;
+}
+
+/* A standalone postmaster can create/reap children and create a new
+ * session. None of these operations belongs to the embedded engine. */
+pid_t pginline_darwin_redirect_fork(void)
+{
+    ++counts.denied_process_ops;
+    errno = EPERM;
+    return -1;
+}
+pid_t pginline_darwin_redirect_waitpid(pid_t pid, int *status, int options)
+{
+    (void)pid; (void)status; (void)options;
+    ++counts.denied_process_ops;
+    errno = ECHILD;
+    return -1;
+}
+pid_t pginline_darwin_redirect_setsid(void)
+{
+    ++counts.denied_process_ops;
+    errno = EPERM;
+    return -1;
+}
+void pginline_darwin_redirect_srandom(unsigned int seed)
+{
+    (void)seed;
+    /* Core uses pg_prng; the archive has no external random() caller.
+     * Never reseed the host libc generator for a dormant postmaster. */
+    ++counts.denied_process_ops;
 }

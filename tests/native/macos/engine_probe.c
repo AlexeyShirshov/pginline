@@ -8,6 +8,11 @@
 #include "darwin_signals.h"
 #include <signal.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <crt_externs.h>
 #include <locale.h>
 #include <fcntl.h>
@@ -34,6 +39,17 @@ extern volatile bool ignore_till_sync;
 extern void (*pginline_interrupt_hook)(void);
 extern int pginline_darwin_redirect_kill(pid_t, int);
 extern int pginline_darwin_redirect_raise(int);
+extern mode_t pginline_darwin_redirect_umask(mode_t);
+extern void *pginline_darwin_redirect_mmap(void *, size_t, int, int, int, off_t);
+extern int pginline_darwin_redirect_munmap(void *, size_t);
+extern int pginline_darwin_redirect_shm_open(const char *, int, ...);
+extern int pginline_darwin_redirect_shm_unlink(const char *);
+extern int pginline_darwin_redirect_unlink(const char *);
+extern pid_t pginline_darwin_redirect_fork(void);
+extern pid_t pginline_darwin_redirect_waitpid(pid_t, int *, int);
+extern pid_t pginline_darwin_redirect_setsid(void);
+extern void pginline_darwin_redirect_srandom(unsigned int);
+extern int pgl_munmap(void *, size_t);
 
 static void require(bool value, const char *description)
 {
@@ -74,6 +90,33 @@ static uint64_t elapsed_ms(void)
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
     return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
+/* Query VM metadata instead of dereferencing a potentially unmapped
+ * pointer. The test is run after the concurrent monitor has stopped. */
+static bool mapped(void *address)
+{
+    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)address;
+    mach_vm_address_t start = target;
+    mach_vm_size_t length = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t rc = mach_vm_region(mach_task_self(), &start, &length,
+        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    return rc == KERN_SUCCESS && start <= target && target-start < length;
+}
+
+static bool host_permissions_intact(void)
+{
+    int fd = open("host-mode-probe", O_WRONLY|O_CREAT|O_EXCL, 0666);
+    if (fd < 0) return false;
+    struct stat info;
+    bool ok = !fstat(fd, &info) && (info.st_mode & 0777) == 0644;
+    if (close(fd)) ok = false;
+    if (unlink("host-mode-probe")) ok = false;
+    return ok;
+}
+
 static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
@@ -114,7 +157,7 @@ static void *monitor_host(void *unused)
     (void)unused;
     const struct timespec delay = {0, 1000000};
     do {
-        if (!host_intact()) atomic_store(&host_bad, true);
+        if (!host_intact() || !host_permissions_intact()) atomic_store(&host_bad, true);
         atomic_fetch_add(&observations, 1);
         nanosleep(&delay, NULL);
     } while (!atomic_load(&stop_monitor));
@@ -406,14 +449,73 @@ int main(int argc, char **argv)
         "-c", "log_checkpoints=false", "-c", "update_process_title=off",
         "-c", "max_worker_processes=0", "-c", "max_parallel_workers=0",
         "-c", "max_parallel_workers_per_gather=0",
-        "-c", "max_parallel_maintenance_workers=0", "-D", argv[3], "postgres", NULL
+        "-c", "max_parallel_maintenance_workers=0",
+        "-c", "dynamic_shared_memory_type=mmap", "-D", argv[3], "postgres", NULL
     };
     require(getcwd(host_cwd, sizeof(host_cwd)) != NULL && host_intact(), "capture real host cwd");
     host_fd = open("host-relative.txt", O_RDONLY);
     host_stream = fopen("host-relative.txt", "r");
     host_directory = opendir(".");
     require(host_fd >= 0 && host_stream && host_directory, "persistent host resources");
+    mode_t saved_umask = umask(0022);
+    require(host_permissions_intact(), "caller creation mode sentinel");
+    const size_t page = (size_t)getpagesize();
+    require(page > 0 && page <= SIZE_MAX/2, "valid native page size");
+    unsigned char *host_map = mmap(NULL, page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    require(host_map != MAP_FAILED && mapped(host_map), "caller-owned mapping");
+    host_map[0] = 0x5a;
     require(pginline_darwin_paths_begin(argv[3]) == 0, "initialize private archive pathname scope");
+    require(pginline_darwin_redirect_umask(0077) == 0077, "default private mask");
+    require(pginline_darwin_redirect_umask(0027) == 0077 &&
+            pginline_darwin_redirect_umask(0077) == 0027 &&
+            host_permissions_intact(), "private mask must not change caller mode");
+    int masked = pginline_darwin_redirect_open("pginline-mask-probe", O_CREAT|O_EXCL|O_WRONLY, 0666);
+    struct stat file_info;
+    require(masked >= 0 && !fstat(masked, &file_info) && (file_info.st_mode & 0777) == 0600 &&
+            pginline_darwin_redirect_close(masked) == 0 &&
+            pginline_darwin_redirect_unlink("pginline-mask-probe") == 0,
+            "private open creation mask");
+    FILE *masked_stream = pginline_darwin_redirect_fopen("pginline-mask-probe", "wb");
+    require(masked_stream && !fstat(fileno(masked_stream), &file_info) &&
+            (file_info.st_mode & 0777) == 0600 &&
+            pginline_darwin_redirect_fclose(masked_stream) == 0 &&
+            pginline_darwin_redirect_unlink("pginline-mask-probe") == 0,
+            "private fopen creation mask");
+    unsigned char *private_map = pginline_darwin_redirect_mmap(NULL, page*2,
+        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    unsigned char *retained_map = pginline_darwin_redirect_mmap(NULL, page,
+        PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    require(private_map != MAP_FAILED && retained_map != MAP_FAILED &&
+            mapped(private_map) && mapped(retained_map), "create owned mappings");
+    private_map[0] = 0xa5;
+    retained_map[0] = 0x3c;
+    require(pginline_darwin_redirect_munmap(host_map, page) == -1 && errno == EPERM,
+            "reject foreign unmap");
+    require(pginline_darwin_redirect_munmap(private_map, page) == -1 && errno == EPERM &&
+            private_map[0] == 0xa5, "reject partial unmap");
+    require(pginline_darwin_redirect_mmap(host_map, page, PROT_READ|PROT_WRITE,
+            MAP_FIXED|MAP_PRIVATE|MAP_ANON, -1, 0) == MAP_FAILED && errno == EPERM,
+            "reject replacing caller mapping");
+    require(pginline_darwin_redirect_mmap(NULL, page, PROT_READ,
+            MAP_PRIVATE, host_fd, 0) == MAP_FAILED && errno == EPERM,
+            "reject foreign file mapping");
+    require(pgl_munmap(private_map, page*2) == 0 && !mapped(private_map),
+            "real upstream native munmap releases owned mapping");
+    require(pginline_darwin_redirect_shm_open("/pginline-not-owned", O_RDWR) == -1 && errno == ENOTSUP &&
+            pginline_darwin_redirect_shm_unlink("/pginline-not-owned") == -1 && errno == EPERM,
+            "reject global POSIX shared memory");
+    pid_t session = getsid(0);
+    require(session >= 0 &&
+            pginline_darwin_redirect_fork() == -1 && errno == EPERM &&
+            pginline_darwin_redirect_waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD &&
+            pginline_darwin_redirect_setsid() == -1 && errno == EPERM &&
+            getsid(0) == session, "deny process creation, reaping and session changes");
+    srandom(12345);
+    long first_random = random();
+    pginline_darwin_redirect_srandom(54321);
+    long second_random = random();
+    srandom(12345);
+    require(random() == first_random && random() == second_random, "engine must not reseed host PRNG");
     int private_fd = pginline_darwin_redirect_open("PG_VERSION", O_RDONLY);
     FILE *private_stream = pginline_darwin_redirect_fopen("PG_VERSION", "r");
     DIR *private_dir = pginline_darwin_redirect_opendir("base");
@@ -453,6 +555,7 @@ int main(int argc, char **argv)
     query("SELECT pg_backend_pid()::text", pid);
     query("SELECT current_setting('server_version_num')", "170005");
     query("SELECT current_user::text", "postgres");
+    query("SHOW dynamic_shared_memory_type", "mmap");
     query("SELECT to_char(DATE '2026-12-09', 'TMMonth')", "December");
     query("SELECT system_identifier::text FROM pg_control_system()", argv[4]);
     puts("PASS: macos-engine-same-process");
@@ -525,6 +628,20 @@ int main(int argc, char **argv)
            (unsigned long long)env_stats.locale_calls, (unsigned long long)env_stats.utc_calls);
     puts("PASS: macos-engine-private-environment-locale-argv");
     require(pginline_darwin_paths_end(&stats) == 0, "release private archive pathname scope");
+    require(stats.mappings_opened > 2 && stats.mappings_closed == stats.mappings_opened &&
+            stats.mapping_rejected >= 4 && stats.umask_calls >= 3 &&
+            stats.denied_process_ops >= 6 && !mapped(retained_map),
+            "actual engine VM accounting or retained mapping cleanup failed");
+    require(mapped(host_map) && host_map[0] == 0x5a, "caller mapping was damaged");
+    host_map[0] = 0x6b;
+    require(munmap(host_map, page) == 0 && host_permissions_intact(),
+            "caller VM/creation mode survives shutdown");
+    require(umask(saved_umask) == 0022, "process umask changed by engine");
+    printf("Darwin memory: mapped=%llu unmapped=%llu rejected=%llu private_umask=%llu denied_process=%llu\n",
+           (unsigned long long)stats.mappings_opened, (unsigned long long)stats.mappings_closed,
+           (unsigned long long)stats.mapping_rejected, (unsigned long long)stats.umask_calls,
+           (unsigned long long)stats.denied_process_ops);
+    puts("PASS: macos-engine-owned-memory-and-process-state");
     int released[] = {private_fd, private_dup, private_stream_fd, private_dir_fd};
     for (size_t i = 0; i < sizeof(released)/sizeof(released[0]); ++i)
         require(fcntl(released[i], F_GETFD) == -1 && errno == EBADF, "retained engine descriptor leaked");
