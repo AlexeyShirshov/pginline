@@ -19,7 +19,7 @@ internal static class ClusterSeedArchive
     {
         using var archive = ZipFile.OpenRead(seed);
         long total = 0;
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var entry in archive.Entries)
         {
             bool directory = entry.FullName.EndsWith('/');
