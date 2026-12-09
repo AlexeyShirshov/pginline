@@ -1,0 +1,13 @@
+_pginline_abi_version
+_pginline_buffer_size
+_pginline_cancel
+_pginline_close
+_pginline_copy
+_pginline_exchange
+_pginline_exchange_batch
+_pginline_exchange_controlled
+_pginline_exchange_stream
+_pginline_free
+_pginline_open
+_pginline_prepare_seed
+_pginline_sync_directory

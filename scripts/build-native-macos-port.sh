@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native Darwin source feasibility build; no public dylib or NuGet payload.
+# Native Darwin archive and experimental common ABI dylib; no NuGet payload.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/native/upstream.lock"
@@ -120,6 +120,37 @@ otool -hv "$output/macos_engine_probe" > "$output/macho-header.log"
 otool -L "$output/macos_engine_probe" > "$output/macho-dependencies.log"
 nm -u "$output/libpglite-with-plpgsql.a" > "$output/archive-undefined-symbols.log"
 nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
+
+# Build the actual shared common ABI, not an alternative protocol bridge.
+# The engine archive and its adapters remain private to the dylib.
+mkdir -p "$output/bridge"
+clang -dynamiclib -std=c11 -O2 -fPIC -fvisibility=hidden -D_DARWIN_C_SOURCE \
+    -DPGINLINE_BUILD -D__PGLITE__ \
+    -I"$root/native/include" -I"$root/native/src" -I"$platform" \
+    -I"$engine/build/src/include" -I"$upstream/postgres-pglite/src/include" \
+    "$root/native/src/pginline.c" "$root/native/src/postgres_bridge.c" \
+    "$root/native/src/pg_diagnostics.c" "$root/native/src/seed.c" "$root/native/src/cancel.c" \
+    "$platform/darwin_worker.c" \
+    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" \
+    "$output/darwin_signals.o" "$output/darwin_process.o" "$output/darwin_loader.o" \
+    -Wl,-force_load,"$output/libpglite-scoped.a" \
+    -Wl,-exported_symbols_list,"$platform/exports.txt" \
+    -Wl,-install_name,@rpath/libpginline.dylib -Wl,-undefined,error \
+    -lz -pthread -o "$output/bridge/libpginline.dylib"
+[[ "$(lipo -archs "$output/bridge/libpginline.dylib")" == "$arch" ]]
+otool -hv "$output/bridge/libpginline.dylib" > "$output/provider-macho-header.log"
+otool -L "$output/bridge/libpginline.dylib" > "$output/provider-macho-dependencies.log"
+nm -gjU "$output/bridge/libpginline.dylib" | LC_ALL=C sort > "$output/provider-exports.log"
+diff -u "$platform/exports.txt" "$output/provider-exports.log"
+# No executable PL/pgSQL or dynamic lookup requirement.
+if grep -Eq 'plpgsql|pglite-rs|/opt/homebrew/|/usr/local/Cellar/' "$output/provider-macho-dependencies.log"; then
+    echo "Unexpected private or development dependency in the ABI dylib" >&2
+    exit 1
+fi
+clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -pthread \
+    -I"$root/native/include" "$root/tests/native/abi_smoke.c" \
+    -L"$output/bridge" -Wl,-rpath,"$output/bridge" -lpginline -lproc -o "$output/macos_abi_smoke"
+echo "PASS: macos-provider-dylib-abi8"
 {
     cat "$root/native/upstream.lock"
     printf '\nPORT=%s-foundation\nARCH=%s\n' "$rid" "$arch"
@@ -134,6 +165,8 @@ nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
     shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
     "$objcopy" --version
     cat "$output/macho-dependencies.log"
+    shasum -a 256 "$output/bridge/libpginline.dylib" "$output/macos_abi_smoke"
+    cat "$output/provider-macho-dependencies.log"
 } > "$output/build-info.txt"
 echo "PASS: macos-pinned-postgresql-source"
 echo "PASS: macos-native-archive-link-$rid"

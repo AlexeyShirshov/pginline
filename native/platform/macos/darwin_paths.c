@@ -19,6 +19,9 @@
 #include <sys/event.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/uio.h>
@@ -772,4 +775,147 @@ int pginline_darwin_redirect_fscanf(FILE *stream, const char *format, ...)
     int rc = vfscanf(stream, format, args);
     va_end(args);
     return rc;
+}
+
+
+/* Darwin's system getaddrinfo can initialize process-lifetime network
+ * caches/control sockets even for numeric addresses. The embedded server
+ * does not use external network transport. Its reviewed HBA parsing and
+ * address display need only numeric IPv4/IPv6, not DNS or service lookup.
+ * All allocations in this result family are freed by our matching adapter.
+ */
+typedef struct {
+    struct addrinfo info;
+    struct sockaddr_storage address;
+    char canonical[INET6_ADDRSTRLEN];
+} numeric_address;
+
+int pginline_darwin_redirect_getaddrinfo(const char *node, const char *service,
+                                        const struct addrinfo *hints,
+                                        struct addrinfo **result)
+{
+    if (!result) return EAI_FAIL;
+    *result = NULL;
+    if (!active) return EAI_FAIL;
+    ++counts.address_calls;
+    const int flags = hints ? hints->ai_flags : 0;
+    int family = hints ? hints->ai_family : AF_UNSPEC;
+    int type = hints ? hints->ai_socktype : 0;
+    int protocol = hints ? hints->ai_protocol : 0;
+    if (flags & ~(AI_NUMERICHOST | AI_NUMERICSERV | AI_CANONNAME | AI_PASSIVE))
+        return EAI_BADFLAGS;
+    if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6)
+        return EAI_FAMILY;
+    if (type != 0 && type != SOCK_STREAM && type != SOCK_DGRAM)
+        return EAI_SOCKTYPE;
+    if ((protocol != 0 && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP) ||
+        (type == SOCK_STREAM && protocol == IPPROTO_UDP) ||
+        (type == SOCK_DGRAM && protocol == IPPROTO_TCP))
+        return EAI_SERVICE;
+    unsigned port = 0;
+    if (service) {
+        if (!*service) return EAI_SERVICE;
+        for (const char *p = service; *p; ++p) {
+            if (*p < '0' || *p > '9') return EAI_SERVICE;
+            port = port * 10u + (unsigned)(*p - '0');
+            if (port > 65535u) return EAI_SERVICE;
+        }
+    }
+    struct in_addr ipv4;
+    struct in6_addr ipv6;
+    if (node && *node) {
+        if (family != AF_INET6 && inet_pton(AF_INET, node, &ipv4) == 1)
+            family = AF_INET;
+        else if (family != AF_INET && inet_pton(AF_INET6, node, &ipv6) == 1)
+            family = AF_INET6;
+        else {
+            ++counts.address_rejected;
+            return EAI_NONAME;
+        }
+    } else {
+        /* No hostname/default lookup in the embedded contract. The
+         * reviewed HBA parser always supplies a nonempty address. */
+        ++counts.address_rejected;
+        return EAI_NONAME;
+    }
+    numeric_address *value = calloc(1, sizeof(*value));
+    if (!value) return EAI_MEMORY;
+    value->info.ai_family = family;
+    value->info.ai_flags = flags;
+    value->info.ai_socktype = type;
+    value->info.ai_protocol = protocol;
+    value->info.ai_addr = (struct sockaddr *)&value->address;
+    if (family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&value->address;
+        a->sin_len = sizeof(*a);
+        a->sin_family = AF_INET;
+        a->sin_addr = ipv4;
+        a->sin_port = htons((uint16_t)port);
+        value->info.ai_addrlen = sizeof(*a);
+    } else {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&value->address;
+        a->sin6_len = sizeof(*a);
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = ipv6;
+        a->sin6_port = htons((uint16_t)port);
+        value->info.ai_addrlen = sizeof(*a);
+    }
+    if (flags & AI_CANONNAME) {
+        const void *addr = family == AF_INET ? (const void *)&ipv4 : (const void *)&ipv6;
+        if (!inet_ntop(family, addr, value->canonical, sizeof(value->canonical))) {
+            free(value);
+            return EAI_FAIL;
+        }
+        value->info.ai_canonname = value->canonical;
+    }
+    *result = &value->info;
+    return 0;
+}
+
+void pginline_darwin_redirect_freeaddrinfo(struct addrinfo *result)
+{
+    /* Only results from the private numeric resolver reach this entry. */
+    while (result) {
+        struct addrinfo *next = result->ai_next;
+        free(result);
+        result = next;
+    }
+}
+
+int pginline_darwin_redirect_getnameinfo(const struct sockaddr *address,
+                                        socklen_t address_len,
+                                        char *host, socklen_t host_len,
+                                        char *service, socklen_t service_len,
+                                        int flags)
+{
+    if (!active || !address || address_len < sizeof(struct sockaddr))
+        return EAI_FAIL;
+    ++counts.address_calls;
+    if (flags & ~(NI_NUMERICHOST | NI_NUMERICSERV | NI_NAMEREQD | NI_DGRAM | NI_NOFQDN))
+        return EAI_BADFLAGS;
+    if (host && (flags & NI_NAMEREQD) && !(flags & NI_NUMERICHOST)) {
+        ++counts.address_rejected;
+        return EAI_NONAME;
+    }
+    const void *numeric;
+    uint16_t port;
+    if (address->sa_family == AF_INET && address_len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)address;
+        numeric = &a->sin_addr;
+        port = a->sin_port;
+    } else if (address->sa_family == AF_INET6 && address_len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)address;
+        numeric = &a->sin6_addr;
+        port = a->sin6_port;
+        /* Interface-name/scope resolution is not part of the private
+         * numeric HBA address contract. Do not silently lose scope. */
+        if (a->sin6_scope_id) return EAI_FAIL;
+    } else return EAI_FAMILY;
+    if (host && !inet_ntop(address->sa_family, numeric, host, host_len))
+        return EAI_OVERFLOW;
+    if (service) {
+        int n = snprintf(service, service_len, "%u", (unsigned)ntohs(port));
+        if (n < 0 || (size_t)n >= service_len) return EAI_OVERFLOW;
+    }
+    return 0;
 }

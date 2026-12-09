@@ -444,6 +444,9 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
 #ifdef _WIN32
         "-c", "huge_pages=off",
 #endif
+#ifdef __APPLE__
+        "-c", "dynamic_shared_memory_type=mmap",
+#endif
         "-c", "max_parallel_workers=0", "-c", "max_parallel_workers_per_gather=0",
         "-c", "max_parallel_maintenance_workers=0", "-D", data_dir, "postgres"
     };
@@ -695,6 +698,9 @@ static bool absolute_path(const char *path)
     return ((path[0] >= 'A' && path[0] <= 'Z') ||
             (path[0] >= 'a' && path[0] <= 'z')) &&
         path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#elif defined(__APPLE__)
+    /* Reserve space for PG's MAXPGPATH suffixes, as for Windows. */
+    return path[0] == '/' && strlen(path) <= 700;
 #else
     return path[0] == '/';
 #endif

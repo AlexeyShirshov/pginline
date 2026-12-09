@@ -14,7 +14,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef __APPLE__
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -44,6 +46,11 @@ static int write_exact(int fd, const void *data, size_t size)
 
 static int random_bytes(void *data, size_t size)
 {
+#ifdef __APPLE__
+    /* Darwin's libc CSPRNG is suitable for fresh cluster IDs/nonces. */
+    arc4random_buf(data, size);
+    return 0;
+#else
     size_t offset = 0;
     while (offset < size) {
         ssize_t n = getrandom((char *)data + offset, size - offset, 0);
@@ -52,6 +59,7 @@ static int random_bytes(void *data, size_t size)
         offset += (size_t)n;
     }
     return 0;
+#endif
 }
 
 static int rewrite_wal(int wal_dir, const ControlFileData *control, uint64 new_id)
