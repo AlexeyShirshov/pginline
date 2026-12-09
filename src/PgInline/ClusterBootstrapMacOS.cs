@@ -13,8 +13,6 @@ internal static partial class ClusterBootstrapMacOS
 {
     private const string SeedMarker = ".pginline-seed-copy";
     private const uint RenameExclusive = 0x00000004;
-    private const UnixFileMode DirectoryMode =
-        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode FileMode0600 =
         UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
