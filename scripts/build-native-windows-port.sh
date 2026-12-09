@@ -92,6 +92,13 @@ for member in signal.o timer.o kill_srv.o win32dlopen_srv.o; do
     }
     ar d "$output/libpglite-private-input.a" "$member"
 done
+# Build the reviewed vector extension against these same configured headers,
+# not an installed/system PostgreSQL. The static registry is routed with PG.
+checkout_pinned "$PGVECTOR_REPOSITORY" "$PGVECTOR_REVISION" "$output/pgvector"
+bash "$root/scripts/build-pgvector-windows.sh" "$output" > "$output/vector-build.log" 2>&1 || {
+    cat "$output/vector-build.log" >&2; exit 1;
+}
+cat "$output/vector-build.log"
 gcc -O2 -DBUILDING_DLL -D__PGLITE__ -Dsetitimer=pgl_native_setitimer \
     -DWIN32_STACK_RLIMIT=4194304 \
     -I"$configured/src/include" -I"$pg/src/include" -I"$pg/src/include/port/win32" \
@@ -135,7 +142,7 @@ for unit in win_worker win_seed_abi; do
 done
 # Explicitly link zlib statically; the shared bridge uses native SRWLOCK
 # and _beginthreadex rather than depending on a winpthreads DLL.
-gcc -shared -static-libgcc -Wl,--exclude-all-symbols \
+gcc -shared -static-libgcc -Wl,--exclude-all-symbols -Wl,-Map,"$output/provider-link-map.log" \
     -o "$output/bridge/pginline.dll" "$output/bridge/"*.o \
     "$output/win_engine_paths.o" "$output/win_files.o" "$output/seed_windows.o" \
     "$output/win_engine_signals.o" "$output/win_engine_loader.o" \
@@ -153,6 +160,10 @@ for symbol in abi_version buffer_size free prepare_seed sync_directory open exch
 done
 if grep -Eiq 'DLL Name: (msys-2\.0|libwinpthread-1|libgcc_s_seh-1|zlib1)\.dll' "$output/provider-pe.log"; then
     echo "Unexpected development toolchain runtime dependency in pginline.dll" >&2; exit 1
+fi
+# Vector's SQL entry points are a private registry, not a public PE ABI.
+if grep -Eq '[[:space:]](pginline_vector_magic|pginline_vector_init|pg_finfo_vector_in|vector_in)$' "$output/provider-pe.log"; then
+    echo "Private pgvector entry points escaped into the provider export table" >&2; exit 1
 fi
 sha256sum "$output/bridge/pginline.dll" >> "$output/build-info.txt"
 echo "PASS: windows-provider-dll-abi"

@@ -29,13 +29,24 @@ function Run-Host([string]$Mode,[string]$Kind,[string]$Data,[string]$Label) {
         } else {
             dotnet "$fixture/jit/PgInline.WindowsSmoke.dll" $Mode $Data 2>&1 | Tee-Object -FilePath "$build/managed-$Label.log"
         }
+    } catch {
+        # Do not turn a native crash into a passing smoke test. Preserve
+        # Windows' faulting module and offset, if WER already recorded it,
+        # alongside the link map and vector phase markers.
+        try {
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-Date).AddMinutes(-5)} -MaxEvents 10 |
+                Format-List TimeCreated, Message | Out-String |
+                Tee-Object -FilePath "$build/managed-$Label-faults.log" | Write-Host
+        } catch { Write-Host "No Windows Application Error entry available: $_" }
+        throw
     } finally { Pop-Location }
     $lines = Get-Content "$build/managed-$Label.log"
     if ($Mode -eq 'bad-startup') {
         if ($lines -notcontains 'PASS: windows-dll-startup-error-contained') { throw 'Missing startup failure evidence' }
     } else {
         foreach ($marker in @('windows-dll-managed-regressions','windows-dll-managed-host-isolation',
-            'windows-dll-shutdown','extended-bind','active-cancel-timeout','ordered-batch','binary-copy-scalar')) {
+            'windows-dll-shutdown','extended-bind','active-cancel-timeout','ordered-batch','binary-copy-scalar',
+            'windows-dll-static-pgvector','vector-codecs-distance','vector-hnsw-ivfflat-persistence','extension-discovery')) {
             if ($lines -notcontains "PASS: $marker") { throw "Missing $marker evidence" }
         }
         $expected = if ($Mode -eq 'read') { 'windows-dll-persisted-reopen' } else { 'windows-dll-in-process-bootstrap' }

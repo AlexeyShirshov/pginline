@@ -164,7 +164,9 @@ internal static partial class RuntimePackage
 
         var files = root.GetProperty("files");
         string[] requiredFiles = OperatingSystem.IsWindows()
-            ? [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.dll"]
+            ? [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.dll",
+                "lib/postgresql/vector", "share/postgresql/extension/vector.control",
+                "share/postgresql/extension/vector--0.8.2.sql"]
             : [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.so",
                 "lib/postgresql/vector.so", "share/postgresql/extension/vector.control",
                 "share/postgresql/extension/vector--0.8.2.sql"];
