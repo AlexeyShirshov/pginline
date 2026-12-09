@@ -178,9 +178,9 @@ internal static class Program
             {
                 db.Execute("CREATE EXTENSION vector");
                 db.Execute("CREATE TABLE crash_probe(id int PRIMARY KEY, value text, embedding vector(3))");
+                db.Execute("INSERT INTO crash_probe VALUES (0, 'checkpoint baseline', '[0,1,0]')");
                 db.Execute("CREATE INDEX crash_probe_hnsw ON crash_probe USING hnsw(embedding vector_l2_ops)");
                 db.Execute("CREATE INDEX crash_probe_ivf ON crash_probe USING ivfflat(embedding vector_cosine_ops) WITH (lists=1)");
-                db.Execute("INSERT INTO crash_probe VALUES (0, 'checkpoint baseline', '[0,1,0]')");
                 db.Execute("CHECKPOINT");
                 string checkpoint = db.Scalar<string>("SELECT checkpoint_lsn::text FROM pg_control_checkpoint()");
                 db.Execute("BEGIN");
