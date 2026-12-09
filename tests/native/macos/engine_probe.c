@@ -769,7 +769,7 @@ int main(int argc, char **argv)
     query("SELECT ('[1,2,3]'::vector <-> '[1,2,4]'::vector)::text", "1");
     query("SELECT ('[1,2]'::halfvec <-> '[1,3]'::halfvec)::text", "1");
     query("SELECT ('{1:1}/3'::sparsevec <-> '{1:2}/3'::sparsevec)::text", "1");
-    query("SELECT ('001'::bit <~> '011'::bit)::text", "1");
+    query("SELECT ('001'::bit(3) <~> '011'::bit(3))::text", "1");
     query("SET enable_seqscan=off", NULL);
     query("SELECT id::text FROM native_vector_probe ORDER BY embedding <-> '[1,2,3]'::vector LIMIT 1", "1");
     query("RESET enable_seqscan", NULL);
