@@ -221,23 +221,10 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '10.0.x'
-      - name: Install native Darwin build dependencies
+      - name: Select installed native Darwin build dependencies
+        timeout-minutes: 5
         shell: bash
-        run: |
-          set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          for tool in bison flex; do
-            if ! brew list --versions "$tool" >/dev/null 2>&1; then brew install "$tool"; fi
-            echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
-          done
-          if command -v llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(command -v llvm-objcopy)" >> "$GITHUB_ENV"
-          elif xcrun --find llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(xcrun --find llvm-objcopy)" >> "$GITHUB_ENV"
-          else
-            if ! brew list --versions llvm >/dev/null 2>&1; then brew install llvm; fi
-            echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
-          fi
+        run: bash scripts/setup-macos-build-tools.sh
       - name: Build, smoke and stage the native macOS source
         shell: bash
         run: |

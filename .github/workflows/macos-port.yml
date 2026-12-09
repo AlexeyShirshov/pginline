@@ -6,6 +6,7 @@ on:
       - 'native/**'
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
+      - 'scripts/setup-macos-build-tools.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/smoke-macos-crash.py'
       - 'scripts/route-macos-archive.py'
@@ -26,6 +27,7 @@ on:
       - 'native/**'
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
+      - 'scripts/setup-macos-build-tools.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/smoke-macos-crash.py'
       - 'scripts/route-macos-archive.py'
@@ -65,31 +67,17 @@ jobs:
       - name: Validate port script syntax before native compilation
         shell: bash
         run: |
+          bash -n scripts/setup-macos-build-tools.sh
           bash -n scripts/build-native-macos-port.sh
           bash -n scripts/smoke-macos-port.sh
           bash -n scripts/build-pgvector-macos.sh
           bash -n scripts/stage-runtime-macos-package.sh
           python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
           python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py scripts/smoke-macos-crash.py
-      - name: Install native parser build tools
+      - name: Select installed native Darwin build dependencies
+        timeout-minutes: 5
         shell: bash
-        run: |
-          set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          for tool in bison flex; do
-            if ! brew list --versions "$tool" >/dev/null 2>&1; then brew install "$tool"; fi
-            echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
-          done
-          # Apple's toolchain may not ship llvm-objcopy. Use the installed
-          # Xcode tool if present, otherwise the Homebrew LLVM bottle.
-          if command -v llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(command -v llvm-objcopy)" >> "$GITHUB_ENV"
-          elif xcrun --find llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(xcrun --find llvm-objcopy)" >> "$GITHUB_ENV"
-          else
-            if ! brew list --versions llvm >/dev/null 2>&1; then brew install llvm; fi
-            echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
-          fi
+        run: bash scripts/setup-macos-build-tools.sh
       - name: Build the exact pinned PostgreSQL native archive
         shell: bash
         env:
