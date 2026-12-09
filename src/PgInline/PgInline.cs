@@ -49,6 +49,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 ClusterBootstrap.EnsureInitialized(dataPath, runtimePath);
             else if (OperatingSystem.IsWindows())
                 ClusterBootstrapWindows.EnsureInitialized(dataPath, runtimePath);
+            else if (OperatingSystem.IsMacOS())
+                ClusterBootstrapMacOS.EnsureInitialized(dataPath, runtimePath);
             else
                 throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
             // Argument/preparation failures do not consume the native lifetime.

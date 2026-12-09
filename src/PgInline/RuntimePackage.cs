@@ -13,7 +13,9 @@ internal static partial class RuntimePackage
     internal const string SeedName = "pginline-template.zip";
     internal const string ManifestName = "pginline-manifest.json";
     internal const string MinimumGlibc = "2.39";
-    private static string NativeFile => OperatingSystem.IsWindows() ? "pginline_native.dll" : "libpginline.so";
+    internal const string MinimumMacOS = "13.0";
+    private static string NativeFile => OperatingSystem.IsWindows() ? "pginline_native.dll" :
+        OperatingSystem.IsMacOS() ? "libpginline.dylib" : "libpginline.so";
     private static readonly Lazy<string> s_currentRid = new(DetectRid);
     private static readonly Lazy<string> s_nativePath = new(SelectNativeLibrary);
 
@@ -38,6 +40,17 @@ internal static partial class RuntimePackage
         }
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("PgInline supports Linux with glibc and Windows x64.");
+        if (OperatingSystem.IsMacOS())
+        {
+            if (!OperatingSystem.IsMacOSVersionAtLeast(13, 0))
+                throw new PlatformNotSupportedException($"PgInline macOS requires {MinimumMacOS} or later.");
+            return RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "osx-x64",
+                Architecture.Arm64 => "osx-arm64",
+                _ => throw new PlatformNotSupportedException("PgInline macOS requires a native x64 or ARM64 process.")
+            };
+        }
         string rid = RuntimeInformation.ProcessArchitecture switch
         {
             Architecture.X64 => "linux-x64",
@@ -86,10 +99,13 @@ internal static partial class RuntimePackage
                     developmentManifest.RootElement.GetProperty("native_sha256").GetString(), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Experimental Windows native library hash mismatch.");
             }
+            else if (OperatingSystem.IsMacOS())
+                ClusterBootstrapMacOS.ValidateLocalPath(path);
             return path;
         }
 
         if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(PackagedRuntime);
+        else if (OperatingSystem.IsMacOS()) ClusterBootstrapMacOS.ValidateLocalPath(PackagedRuntime);
         string manifest = Path.Combine(PackagedRuntime, ManifestName);
         if (!File.Exists(manifest))
             throw new InvalidDataException($"Missing PgInline runtime manifest for {CurrentRid}.");
@@ -106,6 +122,7 @@ internal static partial class RuntimePackage
         {
             if (!File.Exists(candidate)) continue;
             if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(candidate);
+            else if (OperatingSystem.IsMacOS()) ClusterBootstrapMacOS.ValidateLocalPath(candidate);
             if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException($"Linked native PgInline library: {candidate}.");
             using var input = File.OpenRead(candidate);
@@ -123,7 +140,8 @@ internal static partial class RuntimePackage
             root.GetProperty("postgresql").GetString() != PostgreSqlVersion ||
             root.GetProperty("rid").GetString() != CurrentRid ||
             (OperatingSystem.IsLinux() && root.GetProperty("glibc_min").GetString() != MinimumGlibc) ||
-            (OperatingSystem.IsWindows() && !root.GetProperty("windows_experimental").GetBoolean()))
+            (OperatingSystem.IsWindows() && !root.GetProperty("windows_experimental").GetBoolean()) ||
+            (OperatingSystem.IsMacOS() && root.GetProperty("macos_min").GetString() != MinimumMacOS))
             throw new InvalidDataException($"PgInline runtime manifest is incompatible with {CurrentRid}/ABI {Abi}.");
     }
 
@@ -133,6 +151,7 @@ internal static partial class RuntimePackage
             Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
         var path = Path.GetFullPath(developmentOverride ?? PackagedRuntime);
         if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(path);
+        else if (OperatingSystem.IsMacOS()) ClusterBootstrapMacOS.ValidateLocalPath(path);
 
         if (path.Contains('\0'))
             throw new ArgumentException("Runtime directory contains a NUL character.", nameof(runtimeDirectory));
@@ -169,9 +188,13 @@ internal static partial class RuntimePackage
             ? [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql",
                 "lib/postgresql/vector", "share/postgresql/extension/vector.control",
                 "share/postgresql/extension/vector--0.8.2.sql"]
-            : [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.so",
-                "lib/postgresql/vector.so", "share/postgresql/extension/vector.control",
-                "share/postgresql/extension/vector--0.8.2.sql"];
+            : OperatingSystem.IsMacOS()
+                ? [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.dylib",
+                    "lib/postgresql/vector.dylib", "share/postgresql/extension/vector.control",
+                    "share/postgresql/extension/vector--0.8.2.sql"]
+                : [SeedName, "share/postgresql/postgres.bki", "lib/postgresql/plpgsql.so",
+                    "lib/postgresql/vector.so", "share/postgresql/extension/vector.control",
+                    "share/postgresql/extension/vector--0.8.2.sql"];
         foreach (var required in requiredFiles)
             if (!files.TryGetProperty(required, out _))
                 throw new InvalidDataException($"PgInline runtime manifest lacks {required}.");

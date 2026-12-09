@@ -3,6 +3,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/native/upstream.lock"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 [[ $# == 2 ]] || { echo "Usage: $0 osx-arm64|osx-x64 fresh-output-directory" >&2; exit 2; }
 rid="$1"
 [[ "$(uname -s)" == Darwin && "$(id -u)" != 0 ]]
@@ -63,6 +64,18 @@ test -x "$install/bin/initdb"
 test -x "$install/bin/pg_controldata"
 test -f "$install/share/postgresql/postgres.bki"
 test -f "$install/lib/postgresql/plpgsql.dylib"
+# Generate a pristine build-time seed. Runtime Open only copies this archive
+# and re-identifies it in-process; initdb is never launched by the consumer.
+seed="$output/seed-template"
+mkdir -m 0700 "$seed"
+if ! "$install/bin/initdb" --encoding=UTF8 --locale=C --locale-provider=libc \
+    --auth=trust -U postgres -D "$seed" > "$output/seed-initdb.log" 2>&1; then
+    cat "$output/seed-initdb.log" >&2
+    exit 1
+fi
+python3 "$root/scripts/create-seed-archive.py" "$seed" "$install/pginline-template.zip"
+rm -rf "$seed"
+[[ -s "$install/pginline-template.zip" ]]
 [[ "$("$install/bin/postgres" --version)" == "postgres (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$("$install/bin/initdb" --version)" == "initdb (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$(lipo -archs "$engine/libpglite.a")" == "$arch" ]]
@@ -153,7 +166,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -pthread \
 echo "PASS: macos-provider-dylib-abi8"
 {
     cat "$root/native/upstream.lock"
-    printf '\nPORT=%s-foundation\nARCH=%s\n' "$rid" "$arch"
+    printf '\nPORT=%s-managed-jit-bootstrap\nARCH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\n' "$rid" "$arch" "$MACOSX_DEPLOYMENT_TARGET"
     sw_vers
     clang --version
     xcrun --show-sdk-version
@@ -162,7 +175,7 @@ echo "PASS: macos-provider-dylib-abi8"
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch upstream/*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
+    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe" "$install/pginline-template.zip"
     "$objcopy" --version
     cat "$output/macho-dependencies.log"
     shasum -a 256 "$output/bridge/libpginline.dylib" "$output/macos_abi_smoke"
