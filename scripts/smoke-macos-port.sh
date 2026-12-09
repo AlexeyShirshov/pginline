@@ -15,6 +15,17 @@ data="$fixture/cluster data"
 "$bin/pg_controldata" "$data" > "$build/initial-control.log"
 id="$(sed -n 's/^Database system identifier:[[:space:]]*//p' "$build/initial-control.log")"
 [[ "$id" =~ ^[0-9]+$ ]]
+# initdb used the genuine standalone module. For the embedded probe
+# only, move it away and use a non-executable locator at the exact
+# PostgreSQL-resolved filename. A real dynamic load would now fail.
+pkglib="$build/pglite-rs/native/out/install/lib/postgresql"
+original="$build/plpgsql-standalone.dylib"
+test -f "$pkglib/plpgsql.dylib"
+mv "$pkglib/plpgsql.dylib" "$original"
+trap 'status=$?; mv -f "$original" "$pkglib/plpgsql.dylib"; rm -f "$pkglib/pginline_unreviewed.dylib"; if [[ $status == 0 ]]; then rm -rf -- "$fixture"; else echo "macOS failure evidence: $fixture" >&2; fi' EXIT
+printf 'PgInline static PL/pgSQL locator\n' > "$pkglib/plpgsql.dylib"
+printf 'Unreviewed non-executable module locator\n' > "$pkglib/pginline_unreviewed.dylib"
+chmod 0644 "$pkglib/plpgsql.dylib" "$pkglib/pginline_unreviewed.dylib"
 for mode in write read; do
     host="$fixture/host-$mode"
     mkdir "$host"
@@ -28,6 +39,8 @@ PY
     grep -Fx 'PASS: macos-engine-same-process' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-paths' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-owned-file-resources' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-private-descriptor-io' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-static-plpgsql' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-environment-locale-argv' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-statement-timeout' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-owned-memory-and-process-state' "$build/archive-$mode.log"
