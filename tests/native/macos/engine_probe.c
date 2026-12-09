@@ -5,6 +5,7 @@
 #include "pglite_native.h"
 #include "darwin_paths.h"
 #include <fcntl.h>
+#include <dirent.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -38,6 +39,20 @@ static void require(bool value, const char *description)
 static char host_cwd[PATH_MAX];
 static atomic_bool stop_monitor, host_bad;
 static atomic_uint observations;
+static int host_fd = -1;
+static FILE *host_stream;
+static DIR *host_directory;
+extern int pginline_darwin_redirect_open(const char *, int, ...);
+extern FILE *pginline_darwin_redirect_fopen(const char *, const char *);
+extern DIR *pginline_darwin_redirect_opendir(const char *);
+extern int pginline_darwin_redirect_close(int);
+extern int pginline_darwin_redirect_fclose(FILE *);
+extern int pginline_darwin_redirect_closedir(DIR *);
+extern int pginline_darwin_redirect_dup(int);
+extern int pginline_darwin_redirect_dup2(int,int);
+extern int pginline_darwin_redirect_fcntl(int,int,...);
+extern int pginline_darwin_redirect_setvbuf(FILE *,char *,int,size_t);
+extern struct dirent *pginline_darwin_redirect_readdir(DIR *);
 
 static bool host_intact(void)
 {
@@ -47,7 +62,9 @@ static bool host_intact(void)
     if (fd < 0) return false;
     bool ok = read(fd, &value, 1) == 1 && value == 'H';
     if (close(fd)) return false;
-    return ok;
+    return ok && (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
+        host_stream && fcntl(fileno(host_stream), F_GETFD) >= 0 &&
+        host_directory && fcntl(dirfd(host_directory), F_GETFD) >= 0));
 }
 
 static void *monitor_host(void *unused)
@@ -285,7 +302,30 @@ int main(int argc, char **argv)
         "-c", "max_parallel_maintenance_workers=0", "-D", argv[3], "postgres", NULL
     };
     require(getcwd(host_cwd, sizeof(host_cwd)) != NULL && host_intact(), "capture real host cwd");
+    host_fd = open("host-relative.txt", O_RDONLY);
+    host_stream = fopen("host-relative.txt", "r");
+    host_directory = opendir(".");
+    require(host_fd >= 0 && host_stream && host_directory, "persistent host resources");
     require(pginline_darwin_paths_begin(argv[3]) == 0, "initialize private archive pathname scope");
+    int private_fd = pginline_darwin_redirect_open("PG_VERSION", O_RDONLY);
+    FILE *private_stream = pginline_darwin_redirect_fopen("PG_VERSION", "r");
+    DIR *private_dir = pginline_darwin_redirect_opendir("base");
+    int private_dup = pginline_darwin_redirect_dup(private_fd);
+    require(private_fd >= 0 && private_stream && private_dir && private_dup >= 0,
+            "create intentionally retained engine resources");
+    int private_stream_fd = fileno(private_stream), private_dir_fd = dirfd(private_dir);
+    require(pginline_darwin_redirect_close(host_fd) == -1 && errno == EBADF, "reject foreign fd close");
+    require(pginline_darwin_redirect_fclose(host_stream) == EOF && errno == EBADF, "reject foreign FILE close");
+    require(pginline_darwin_redirect_closedir(host_directory) == -1 && errno == EBADF, "reject foreign DIR close");
+    require(pginline_darwin_redirect_dup(host_fd) == -1 && errno == EBADF, "reject foreign dup");
+    require(pginline_darwin_redirect_dup2(private_fd, host_fd) == -1 && errno == EBADF, "reject foreign dup2 target");
+    require(pginline_darwin_redirect_fcntl(host_fd, F_SETFD, FD_CLOEXEC) == -1 && errno == EBADF,
+            "reject foreign descriptor flag modification");
+    require(pginline_darwin_redirect_setvbuf(host_stream, NULL, _IONBF, 0) == -1 && errno == EBADF,
+            "reject foreign stream buffering change");
+    require(pginline_darwin_redirect_readdir(host_directory) == NULL && errno == EBADF,
+            "reject foreign directory iteration");
+    require(host_intact(), "foreign resource probes changed host state");
     pthread_t monitor;
     require(pthread_create(&monitor, NULL, monitor_host, NULL) == 0, "start independent host monitor");
     const struct timespec delay = {0, 1000000};
@@ -321,9 +361,23 @@ int main(int argc, char **argv)
     puts("PASS: macos-engine-plpgsql-and-error-recovery");
     require(pgl_native_call(shutdown_call, 0, NULL) == CALL_OK, "native archive shutdown");
     pginline_darwin_path_counts stats;
-    require(pginline_darwin_paths_end(&stats) == 0, "release private archive pathname scope");
     atomic_store(&stop_monitor, true);
     require(pthread_join(monitor, NULL) == 0, "join host monitor");
+    require(pginline_darwin_paths_end(&stats) == 0, "release private archive pathname scope");
+    int released[] = {private_fd, private_dup, private_stream_fd, private_dir_fd};
+    for (size_t i = 0; i < sizeof(released)/sizeof(released[0]); ++i)
+        require(fcntl(released[i], F_GETFD) == -1 && errno == EBADF, "retained engine descriptor leaked");
+    require(stats.resources_opened == stats.resources_closed && stats.cleanup_closed >= 4 &&
+            stats.resources_opened > 4 && stats.foreign_rejected >= 8,
+            "resource accounting incomplete");
+    char sentinel;
+    require(pread(host_fd, &sentinel, 1, 0) == 1 && sentinel == 'H' &&
+            fgetc(host_stream) == 'H' && readdir(host_directory) != NULL,
+            "host resources damaged by engine cleanup");
+    printf("Darwin resources: opened=%llu closed=%llu cleanup=%llu rejected=%llu\n",
+           (unsigned long long)stats.resources_opened, (unsigned long long)stats.resources_closed,
+           (unsigned long long)stats.cleanup_closed, (unsigned long long)stats.foreign_rejected);
+    puts("PASS: macos-engine-owned-file-resources");
     require(host_intact() && !atomic_load(&host_bad) && atomic_load(&observations) > 1,
             "independent host cwd or relative I/O changed");
     require(stats.cwd_changes > 0 && stats.relative_paths > 0 &&
@@ -333,6 +387,8 @@ int main(int argc, char **argv)
            (unsigned long long)stats.cwd_changes, (unsigned long long)stats.cwd_reads,
            (unsigned long long)stats.relative_paths, (unsigned long long)stats.file_opens,
            (unsigned long long)stats.directory_opens, atomic_load(&observations));
+    require(close(host_fd) == 0 && fclose(host_stream) == 0 && closedir(host_directory) == 0,
+            "close caller-owned resources");
     puts("PASS: macos-engine-private-paths");
     puts(write ? "PASS: macos-native-archive-write" : "PASS: macos-native-archive-reopen");
     return 0;
