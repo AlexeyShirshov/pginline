@@ -18,6 +18,7 @@ id="$(sed -n 's/^Database system identifier:[[:space:]]*//p' "$build/initial-con
 for mode in write read; do
     host="$fixture/host-$mode"
     mkdir "$host"
+    printf H > "$host/host-relative.txt"
     python3 - "$host" "$probe" "$mode" "$bin/postgres" "$data" "$id" <<'PY' 2>&1 | tee "$build/archive-$mode.log"
 import subprocess
 import sys
@@ -25,6 +26,10 @@ cwd, *args = sys.argv[1:]
 subprocess.run(args, cwd=cwd, check=True, timeout=120)
 PY
     grep -Fx 'PASS: macos-engine-same-process' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-private-paths' "$build/archive-$mode.log"
+    [[ "$(cat "$host/host-relative.txt")" == H ]]
+    test ! -e "$host/PG_VERSION"
+    test ! -e "$host/postmaster.pid"
     grep -Fx 'PASS: macos-engine-plpgsql-and-error-recovery' "$build/archive-$mode.log"
     test ! -e "$data/postmaster.pid"
     "$bin/pg_controldata" "$data" > "$build/control-$mode.log"

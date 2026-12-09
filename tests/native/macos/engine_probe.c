@@ -3,6 +3,12 @@
  * Never load it in an application; host isolation is separate work.
  */
 #include "pglite_native.h"
+#include "darwin_paths.h"
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +31,35 @@ static void require(bool value, const char *description)
         fprintf(stderr, "FAIL: %s\n", description);
         exit(1);
     }
+}
+
+/* Host calls are not renamed. A concurrent host thread checks its real
+ * cwd and relative I/O while PostgreSQL changes its private cwd. */
+static char host_cwd[PATH_MAX];
+static atomic_bool stop_monitor, host_bad;
+static atomic_uint observations;
+
+static bool host_intact(void)
+{
+    char actual[PATH_MAX], value = 0;
+    if (!getcwd(actual, sizeof(actual)) || strcmp(actual, host_cwd)) return false;
+    int fd = open("host-relative.txt", O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = read(fd, &value, 1) == 1 && value == 'H';
+    if (close(fd)) return false;
+    return ok;
+}
+
+static void *monitor_host(void *unused)
+{
+    (void)unused;
+    const struct timespec delay = {0, 1000000};
+    do {
+        if (!host_intact()) atomic_store(&host_bad, true);
+        atomic_fetch_add(&observations, 1);
+        nanosleep(&delay, NULL);
+    } while (!atomic_load(&stop_monitor));
+    return NULL;
 }
 
 static void put32(unsigned char *p, uint32_t v)
@@ -179,6 +214,7 @@ static void query(const char *sql, const char *scalar)
     memcpy(input + 5, sql, n);
     require(pgl_native_call(pump_call, 0, NULL) == CALL_OK, "native PostgreSQL query trampoline");
     require(response(false, scalar), sql);
+    require(host_intact() && !atomic_load(&host_bad), "archive changed host cwd or relative I/O");
 
 }
 
@@ -248,6 +284,14 @@ int main(int argc, char **argv)
         "-c", "max_parallel_workers_per_gather=0",
         "-c", "max_parallel_maintenance_workers=0", "-D", argv[3], "postgres", NULL
     };
+    require(getcwd(host_cwd, sizeof(host_cwd)) != NULL && host_intact(), "capture real host cwd");
+    require(pginline_darwin_paths_begin(argv[3]) == 0, "initialize private archive pathname scope");
+    pthread_t monitor;
+    require(pthread_create(&monitor, NULL, monitor_host, NULL) == 0, "start independent host monitor");
+    const struct timespec delay = {0, 1000000};
+    for (unsigned i = 0; i < 1000 && !atomic_load(&observations); ++i)
+        nanosleep(&delay, NULL);
+    require(atomic_load(&observations) && !atomic_load(&host_bad), "host monitor ready");
     pgl_native_setup();
     pgl_set_system_fn(deny_system);
     pgl_set_popen_fn(deny_popen);
@@ -276,6 +320,20 @@ int main(int argc, char **argv)
     query("DO $$ BEGIN IF 6 * 7 <> 42 THEN RAISE EXCEPTION 'bad result'; END IF; END $$", NULL);
     puts("PASS: macos-engine-plpgsql-and-error-recovery");
     require(pgl_native_call(shutdown_call, 0, NULL) == CALL_OK, "native archive shutdown");
+    pginline_darwin_path_counts stats;
+    require(pginline_darwin_paths_end(&stats) == 0, "release private archive pathname scope");
+    atomic_store(&stop_monitor, true);
+    require(pthread_join(monitor, NULL) == 0, "join host monitor");
+    require(host_intact() && !atomic_load(&host_bad) && atomic_load(&observations) > 1,
+            "independent host cwd or relative I/O changed");
+    require(stats.cwd_changes > 0 && stats.relative_paths > 0 &&
+            stats.file_opens > 0 && stats.directory_opens > 0,
+            "actual archive did not exercise required private pathname calls");
+    printf("Darwin path calls: cwd=%llu cwd_reads=%llu relative=%llu open=%llu dir=%llu host_reads=%u\n",
+           (unsigned long long)stats.cwd_changes, (unsigned long long)stats.cwd_reads,
+           (unsigned long long)stats.relative_paths, (unsigned long long)stats.file_opens,
+           (unsigned long long)stats.directory_opens, atomic_load(&observations));
+    puts("PASS: macos-engine-private-paths");
     puts(write ? "PASS: macos-native-archive-write" : "PASS: macos-native-archive-reopen");
     return 0;
 }

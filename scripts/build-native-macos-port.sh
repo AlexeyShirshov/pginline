@@ -55,11 +55,20 @@ test -f "$install/share/postgresql/postgres.bki"
 [[ "$("$install/bin/postgres" --version)" == "postgres (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$("$install/bin/initdb" --version)" == "initdb (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$(lipo -archs "$engine/libpglite.a")" == "$arch" ]]
+# Keep the original archive and standalone build tools untouched.
+platform="$root/native/platform/macos"
+objcopy="${LLVM_OBJCOPY:-llvm-objcopy}"
+command -v "$objcopy" >/dev/null
+clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
+    -I"$platform" -c "$platform/darwin_paths.c" -o "$output/darwin_paths.o"
+python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
+    "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
+    --objcopy "$objcopy"
 # Dynamic lookup for extensions is acceptable only in this disposable test.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
-    -I"$upstream/native" "$root/tests/native/macos/engine_probe.c" \
-    -Wl,-force_load,"$engine/libpglite.a" -Wl,-export_dynamic -lz -pthread \
-    -o "$output/macos_engine_probe"
+    -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
+    "$output/darwin_paths.o" -Wl,-force_load,"$output/libpglite-scoped.a" \
+    -Wl,-export_dynamic -lz -pthread -o "$output/macos_engine_probe"
 [[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]
 otool -hv "$output/macos_engine_probe" > "$output/macho-header.log"
 otool -L "$output/macos_engine_probe" > "$output/macho-dependencies.log"
@@ -75,7 +84,8 @@ nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
     flex --version
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/macos_engine_probe"
+    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
+    "$objcopy" --version
     cat "$output/macho-dependencies.log"
 } > "$output/build-info.txt"
 echo "PASS: macos-pinned-postgresql-source"
