@@ -79,7 +79,7 @@ def verify_rid(package, names, rid, machine):
     prefix = f"pginline-runtime/{rid}/"
     native = native_path(rid)
     windows = rid == "win-x64"
-    plpgsql = "plpgsql.dll" if windows else "plpgsql.so"
+    plpgsql = "plpgsql" if windows else "plpgsql.so"
     vector = "vector" if windows else "vector.so"
     notice = f"notices/{rid}/"
     required = {
@@ -112,6 +112,8 @@ def verify_rid(package, names, rid, machine):
                 f"Publication blocked: invalid {rid} runtime file {relative}.")
     if windows:
         verify_pe(package, native, machine)
+        require(prefix + "lib/postgresql/plpgsql.dll" not in names,
+                "Unexpected standalone PL/pgSQL DLL in Windows runtime.")
         require(package.read(prefix + "lib/postgresql/" + plpgsql).startswith(b"PgInline static PL/pgSQL"),
                 "Unexpected executable PL/pgSQL payload in Windows runtime.")
         require(package.read(prefix + "lib/postgresql/" + vector).startswith(b"PgInline static pgvector"),

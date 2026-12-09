@@ -12,7 +12,10 @@ stage="$build/development"
 mkdir -p "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/native"
 cp "$build/bridge/pginline.dll" "$stage/native/"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
-cp "$install/lib/postgresql/plpgsql.dll" "$stage/runtime/lib/postgresql/"
+# PL/pgSQL is already linked into the engine's private static registry.
+# An extensionless locator lets dfmgr resolve $libdir/plpgsql without
+# shipping a second DLL or confusing NuGet's assembly classification.
+printf 'PgInline static PL/pgSQL; linked into pginline.dll, not an executable module.\n' > "$stage/runtime/lib/postgresql/plpgsql"
 # dfmgr resolves $libdir/vector via a real filesystem entry, then our
 # private loader returns the statically linked registry. This is an
 # explicitly non-executable locator, not a dummy DLL or an external module.

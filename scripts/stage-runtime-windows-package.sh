@@ -8,9 +8,9 @@ stage="$build/package"
 test -f "$build/development/runtime/pginline-manifest.json"
 test ! -e "$stage"
 cp -a "$build/development" "$stage"
-# PL/pgSQL is statically linked; only a file locator is needed by dfmgr.
-# Do not redistribute the unused standalone extension binary.
-printf 'PgInline static PL/pgSQL; linked into pginline.dll, not an executable module.\n' > "$stage/runtime/lib/postgresql/plpgsql.dll"
+# Preserve the same extensionless PL/pgSQL locator used by development smoke.
+test -f "$stage/runtime/lib/postgresql/plpgsql"
+test ! -e "$stage/runtime/lib/postgresql/plpgsql.dll"
 cp "$root/LICENSE" "$stage/notices/PgInline-LICENSE"
 cp "$root/native/licenses/postgresql-COPYRIGHT" "$root/native/licenses/pglite-rs-LICENSE" "$stage/notices/"
 cp "$root/native/upstream.lock" "$stage/notices/"
@@ -62,8 +62,6 @@ test -f "$stage/notices/toolchain/$prefix-crt/COPYING.MinGW-w64-runtime.txt"
 test -f "$stage/notices/toolchain/$prefix-zlib/LICENSE"
 objdump -p "$stage/native/pginline.dll" > "$stage/notices/windows-pe-imports.txt"
 python3 - "$stage" <<'PY'
-import hashlib
-import json
 from pathlib import Path
 import re
 import sys
@@ -76,12 +74,8 @@ system = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "advapi32.dll", "bcrypt
           "shell32.dll", "psapi.dll", "iphlpapi.dll", "version.dll", "normaliz.dll"}
 if not imports or any(name not in system and not re.fullmatch(r"api-ms-win-crt-[a-z0-9-]+\.dll", name) for name in imports):
     raise SystemExit(f"Unreviewed Windows dependencies: {sorted(imports)}")
-runtime = stage / "runtime"
-manifest_path = runtime / "pginline-manifest.json"
-manifest = json.loads(manifest_path.read_text())
-locator = runtime / "lib/postgresql/plpgsql.dll"
-manifest["files"]["lib/postgresql/plpgsql.dll"] = hashlib.sha256(locator.read_bytes()).hexdigest()
-manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+# Development staging already hashes the exact extensionless locator.
+# Do not rewrite the tested manifest while preparing the package.
 PY
 {
     cat "$build/build-info.txt"

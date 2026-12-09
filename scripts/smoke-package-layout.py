@@ -30,7 +30,7 @@ def main():
     for path, content in list(fixtures.items()):
         if path.startswith("linux-x64/"):
             name = path.removeprefix("linux-x64/")
-            name = name.replace("native/libpginline.so", "native/pginline.dll").replace("runtime/lib/postgresql/plpgsql.so", "runtime/lib/postgresql/plpgsql.dll")
+            name = name.replace("native/libpginline.so", "native/pginline.dll").replace("runtime/lib/postgresql/plpgsql.so", "runtime/lib/postgresql/plpgsql")
             fixtures["win-x64/" + name] = b"win-x64:" + content
     fixtures["win-x64/runtime/lib/postgresql/vector"] = b"static vector locator"
     fixtures["THIRD-PARTY-NOTICES.txt"] = b"combined notices"
