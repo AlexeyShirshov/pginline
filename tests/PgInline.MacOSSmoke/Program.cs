@@ -21,14 +21,20 @@ internal static class Program
     private static void Run(string[] args)
     {
         if (!OperatingSystem.IsMacOS() || args.Length != 3 ||
-            args[0] is not ("write" or "read"))
-            throw new ArgumentException("Usage: PgInline.MacOSSmoke write|read data-directory runtime-directory");
+            args[0] is not ("write" or "read" or "crash-write" or "crash-reopen" or "crash-verify"))
+            throw new ArgumentException("Usage: PgInline.MacOSSmoke write|read|crash-write|crash-reopen|crash-verify data-directory runtime-directory");
 
         string mode = args[0];
         string data = Path.GetFullPath(args[1]);
         string runtime = Path.GetFullPath(args[2]);
         if (PgInlineRuntime.RuntimeIdentifier is not ("osx-arm64" or "osx-x64"))
             throw new InvalidOperationException("The managed runtime did not detect a supported native macOS RID.");
+
+        if (mode is "crash-write" or "crash-reopen" or "crash-verify")
+        {
+            CrashRecovery(mode, data, runtime);
+            return;
+        }
 
         string cwd = Directory.GetCurrentDirectory();
         string sentinel = ".pginline-macos-host-" + Guid.NewGuid().ToString("N") + ".txt";
@@ -150,6 +156,86 @@ internal static class Program
             Environment.SetEnvironmentVariable("PGUSER", previousUser);
             File.Delete(sentinel);
         }
+    }
+
+    // Only the parent regression runner terminates its own disposable writer.
+    // The writer remains alive with an open transaction after the marker.
+    // A normal Dispose/exit is not evidence of crash recovery.
+    private static void CrashRecovery(string mode, string data, string runtime)
+    {
+        bool writing = mode == "crash-write";
+        Require(writing ? !Directory.Exists(data) : File.Exists(Path.Combine(data, "PG_VERSION")),
+            "Unexpected crash fixture state.");
+        using (var db = PgInline.Open(data, runtime))
+        {
+            Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId,
+                "Crash regression must use real in-process PostgreSQL.");
+            Require(db.Scalar<string>("SHOW fsync") == "on" &&
+                db.Scalar<string>("SHOW synchronous_commit") == "on" &&
+                db.Scalar<string>("SHOW full_page_writes") == "on", "Durability disabled.");
+            string identity = db.Scalar<string>("SELECT system_identifier::text FROM pg_control_system()");
+            if (writing)
+            {
+                db.Execute("CREATE EXTENSION vector");
+                db.Execute("CREATE TABLE crash_probe(id int PRIMARY KEY, value text, embedding vector(3))");
+                db.Execute("CREATE INDEX crash_probe_hnsw ON crash_probe USING hnsw(embedding vector_l2_ops)");
+                db.Execute("CREATE INDEX crash_probe_ivf ON crash_probe USING ivfflat(embedding vector_cosine_ops) WITH (lists=1)");
+                db.Execute("INSERT INTO crash_probe VALUES (0, 'checkpoint baseline', '[0,1,0]')");
+                db.Execute("CHECKPOINT");
+                string checkpoint = db.Scalar<string>("SELECT checkpoint_lsn::text FROM pg_control_checkpoint()");
+                db.Execute("BEGIN");
+                db.Execute("INSERT INTO crash_probe VALUES (1, 'committed after checkpoint', '[1,2,3]')");
+                db.Execute("COMMIT");
+                Require(db.Scalar<bool>("SELECT pg_current_wal_flush_lsn() > checkpoint_lsn FROM pg_control_checkpoint()"),
+                    "Committed changes did not advance flushed WAL beyond the checkpoint.");
+                db.Execute("BEGIN");
+                db.Execute("INSERT INTO crash_probe VALUES (2, 'uncommitted', '[4,5,6]')");
+                Require(db.Scalar<long>("SELECT count(*) FROM crash_probe") == 3 &&
+                    db.TransactionState == PgTransactionState.Active, "Crash transaction is not active.");
+                Require(checkpoint == db.Scalar<string>("SELECT checkpoint_lsn::text FROM pg_control_checkpoint()"),
+                    "Crash fixture unexpectedly checkpointed the post-checkpoint commit.");
+                Console.WriteLine("CRASH_SYSTEM_ID=" + identity);
+                Console.WriteLine("CRASH_CHECKPOINT=" + checkpoint);
+                Console.WriteLine("CRASH_HOST_PID=" + Environment.ProcessId);
+                Console.WriteLine("CRASH_READY=committed-and-uncommitted");
+                Console.Out.Flush();
+                Thread.Sleep(Timeout.Infinite);
+                throw new InvalidOperationException("Crash writer was not terminated by its parent.");
+            }
+
+            Require(db.Scalar<string>("SELECT value FROM crash_probe WHERE id=0") == "checkpoint baseline" &&
+                db.Scalar<string>("SELECT value FROM crash_probe WHERE id=1") == "committed after checkpoint" &&
+                db.Scalar<long>("SELECT count(*) FROM crash_probe WHERE id=2") == 0,
+                "WAL recovery lost committed data or retained an uncommitted row.");
+            Require(db.Scalar<long>("SELECT count(*) FROM crash_probe") == (mode == "crash-verify" ? 3L : 2L),
+                "Unexpected number of persisted rows after recovery.");
+            db.Execute("SET enable_seqscan=off");
+            try
+            {
+                foreach (var (op, index) in new[] { ("<->", "crash_probe_hnsw"), ("<=>", "crash_probe_ivf") })
+                {
+                    string sql = $"SELECT id FROM crash_probe ORDER BY embedding {op} '[1,2,3]'::vector LIMIT 1";
+                    Require(db.Query("EXPLAIN (COSTS OFF) " + sql).Rows.Any(row =>
+                            row[0]?.Contains(index, StringComparison.Ordinal) == true),
+                        $"Recovery did not use {index}.");
+                    Require(db.Scalar<int>(sql) == 1, $"Recovered index {index} returned the wrong row.");
+                }
+            }
+            finally { db.Execute("RESET enable_seqscan"); }
+            if (mode == "crash-reopen")
+            {
+                db.Execute("INSERT INTO crash_probe VALUES (3, 'after recovery', '[9,8,7]')");
+                db.Execute("CHECKPOINT");
+            }
+            else
+                Require(db.Scalar<string>("SELECT value FROM crash_probe WHERE id=3") == "after recovery",
+                    "Post-recovery commit was not persisted.");
+            Console.WriteLine("CRASH_SYSTEM_ID=" + identity);
+        }
+        Require(!File.Exists(Path.Combine(data, "postmaster.pid")), "Recovery host did not close cleanly.");
+        Console.WriteLine(mode == "crash-reopen"
+            ? "PASS: macos-crash-wal-and-index-recovery"
+            : "PASS: macos-crash-persisted-recovery");
     }
 
     private static void VerifyBootstrapRejections(string data, string runtime)
