@@ -39,6 +39,14 @@ def main():
                  "pgwin32_create_signal_listener", "pgkill", "pgl_native_setitimer"}
     if forbidden & defined:
         raise SystemExit(f"Unsafe original Windows signal/timer functions: {sorted(forbidden & defined)}")
+    # The new DIR values are private wide iterators, not CRT DIR objects.
+    # Audit the exact archive: fail rather than let an unsupported operation
+    # interpret our opaque DIR using the wrong CRT layout.
+    unsupported_dir = {"rewinddir", "telldir", "seekdir"}
+    unhandled_dir = {name for name in undefined - defined
+                     if name.removeprefix("__imp_") in unsupported_dir}
+    if unhandled_dir:
+        raise SystemExit(f"Unsupported private DIR operations: {sorted(unhandled_dir)}")
     # The C adapter's explicitly exported replacements are the allowlist.
     prefix = "pginline_redirect_"
     replacements = {name.removeprefix(prefix): name for name in adapter if name.startswith(prefix)}

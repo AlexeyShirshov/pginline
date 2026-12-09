@@ -735,8 +735,10 @@ static HANDLE WINAPI scoped_CreateSemaphoreA(LPSECURITY_ATTRIBUTES attrs, LONG i
 static bool mapping_name(const char *name,wchar_t *result,size_t capacity)
 {
     static const char prefix[] = "Global/PostgreSQL:";
+    static const char native_prefix[] = "Global\\PostgreSQL:";
     if (!name) return true;
-    if (!strncmp(name,prefix,sizeof(prefix)-1)) {
+    if (!strncmp(name,prefix,sizeof(prefix)-1) ||
+        !strncmp(name,native_prefix,sizeof(native_prefix)-1)) {
         wchar_t *path = wide_path(name+sizeof(prefix)-1);
         if (!path) return false;
         HANDLE dir = CreateFileW(path,FILE_READ_ATTRIBUTES,
