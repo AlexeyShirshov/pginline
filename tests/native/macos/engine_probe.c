@@ -7,6 +7,10 @@
 #include "darwin_environment.h"
 #include "darwin_signals.h"
 #include "darwin_process.h"
+#include "darwin_loader.h"
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <poll.h>
 #include <syslog.h>
 #include <signal.h>
 #include <sys/time.h>
@@ -52,6 +56,21 @@ extern pid_t pginline_darwin_redirect_waitpid(pid_t, int *, int);
 extern pid_t pginline_darwin_redirect_setsid(void);
 extern void pginline_darwin_redirect_srandom(unsigned int);
 extern int pgl_munmap(void *, size_t);
+extern ssize_t pginline_darwin_redirect_read(int, void *, size_t);
+extern ssize_t pginline_darwin_redirect_write(int, const void *, size_t);
+extern ssize_t pginline_darwin_redirect_pread(int, void *, size_t, off_t);
+extern ssize_t pginline_darwin_redirect_pwrite(int, const void *, size_t, off_t);
+extern int pginline_darwin_redirect_ftruncate(int, off_t);
+extern int pginline_darwin_redirect_fstat(int, struct stat *);
+extern off_t pginline_darwin_redirect_lseek(int, off_t, int);
+extern int pginline_darwin_redirect_poll(struct pollfd *, nfds_t, int);
+extern int pginline_darwin_redirect_select(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+extern int pginline_darwin_redirect_fgetc(FILE *);
+extern size_t pginline_darwin_redirect_fwrite(const void *, size_t, size_t, FILE *);
+extern int pginline_darwin_redirect_fileno(FILE *);
+extern int pginline_darwin_redirect_socket(int, int, int);
+extern ssize_t pgl_recv(int, void *, size_t, int);
+extern ssize_t pgl_send(int, const void *, size_t, int);
 
 static void require(bool value, const char *description)
 {
@@ -307,7 +326,11 @@ static bool response(bool startup, const char *scalar)
 
 static int startup_call(int argc, char **argv)
 {
-    if (pgl_native_call(pgl_backend_main, argc, argv) != 99) return 1;
+    int backend = pgl_native_call(pgl_backend_main, argc, argv);
+    if (backend != 99) {
+        fprintf(stderr, "Embedded backend startup returned %d (expected 99)\n", backend);
+        return 1;
+    }
     pgl_startPGlite();
     static const char parameters[] =
         "user\0postgres\0database\0postgres\0client_encoding\0UTF8\0";
@@ -315,10 +338,20 @@ static int startup_call(int argc, char **argv)
     put32(input, (uint32_t)input_size);
     put32(input + 4, 196608u);
     memcpy(input + 8, parameters, sizeof(parameters));
-    if (ProcessStartupPacket(pgl_getMyProcPort(), true, true) != 0) return 2;
+    int packet = ProcessStartupPacket(pgl_getMyProcPort(), true, true);
+    if (packet != 0) {
+        fprintf(stderr, "ProcessStartupPacket returned %d (input %zu/%zu, output %zu)\n",
+                packet, input_offset, input_size, output_size);
+        return 2;
+    }
     pgl_sendConnData();
     pgl_pq_flush();
-    return response(true, NULL) ? CALL_OK : 3;
+    if (!response(true, NULL)) {
+        fprintf(stderr, "Startup protocol response invalid (input %zu/%zu, output %zu)\n",
+                input_offset, input_size, output_size);
+        return 3;
+    }
+    return CALL_OK;
 }
 
 static int pump_call(int closing, char **unused)
@@ -519,8 +552,8 @@ int main(int argc, char **argv)
         "-c", "dynamic_shared_memory_type=mmap", "-D", argv[3], "postgres", NULL
     };
     require(getcwd(host_cwd, sizeof(host_cwd)) != NULL && host_intact(), "capture real host cwd");
-    host_fd = open("host-relative.txt", O_RDONLY);
-    host_stream = fopen("host-relative.txt", "r");
+    host_fd = open("host-relative.txt", O_RDWR);
+    host_stream = fopen("host-relative.txt", "r+");
     host_directory = opendir(".");
     require(host_fd >= 0 && host_stream && host_directory, "persistent host resources");
     mode_t saved_umask = umask(0022);
@@ -600,6 +633,43 @@ int main(int argc, char **argv)
             "reject foreign stream buffering change");
     require(pginline_darwin_redirect_readdir(host_directory) == NULL && errno == EBADF,
             "reject foreign directory iteration");
+    char io_sentinel = 'X';
+    struct stat io_info;
+    require(pginline_darwin_redirect_read(host_fd, &io_sentinel, 1) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_pread(host_fd, &io_sentinel, 1, 0) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_write(host_fd, "X", 1) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_pwrite(host_fd, "X", 1, 0) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_ftruncate(host_fd, 0) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_fstat(host_fd, &io_info) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_lseek(host_fd, 1, SEEK_SET) == -1 && errno == EBADF &&
+            lseek(host_fd, 0, SEEK_CUR) == 0, "reject foreign raw fd I/O");
+    require(pginline_darwin_redirect_fgetc(host_stream) == EOF && errno == EBADF &&
+            pginline_darwin_redirect_fwrite("X", 1, 1, host_stream) == 0 && errno == EBADF &&
+            pginline_darwin_redirect_fileno(host_stream) == -1 && errno == EBADF &&
+            ftell(host_stream) == 0, "reject foreign stdio operations");
+    struct pollfd poll_host = {.fd = host_fd, .events = POLLIN};
+    fd_set read_set;
+    require(host_fd < FD_SETSIZE, "select probe descriptor range");
+    FD_ZERO(&read_set); FD_SET(host_fd, &read_set);
+    struct timeval nonblocking = {0,0};
+    require(pginline_darwin_redirect_poll(&poll_host, 1, 0) == -1 && errno == EBADF &&
+            pginline_darwin_redirect_select(host_fd+1, &read_set, NULL, NULL, &nonblocking) == -1 &&
+            errno == EBADF, "reject foreign descriptor waits");
+    require(pginline_darwin_redirect_pread(private_fd, &io_sentinel, 1, 0) == 1 &&
+            io_sentinel == '1' &&
+            pginline_darwin_redirect_fstat(private_stream_fd, &io_info) == 0 &&
+            io_info.st_size > 0, "owned descriptor and stream fileno I/O");
+    int sockets[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "caller-owned local socket pair");
+    require(send(sockets[0], "H", 1, 0) == 1, "caller sends socket sentinel");
+    pgl_set_rw_cbs(NULL, NULL);
+    require(pgl_recv(sockets[1], &io_sentinel, 1, MSG_DONTWAIT) == -1 && errno == EPERM &&
+            pgl_send(sockets[1], "X", 1, 0) == -1 && errno == EPERM &&
+            pginline_darwin_redirect_socket(AF_UNIX, SOCK_STREAM, 0) == -1 && errno == EPERM &&
+            recv(sockets[1], &io_sentinel, 1, MSG_DONTWAIT) == 1 && io_sentinel == 'H' &&
+            recv(sockets[0], &io_sentinel, 1, MSG_DONTWAIT) == -1 &&
+            (errno == EAGAIN || errno == EWOULDBLOCK), "raw callback fallback cannot consume host sockets");
+    require(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close caller-owned socket pair");
     require(host_intact(), "foreign resource probes changed host state");
     pthread_t monitor;
     require(pthread_create(&monitor, NULL, monitor_host, NULL) == 0, "start independent host monitor");
@@ -623,8 +693,10 @@ int main(int argc, char **argv)
     pgl_set_pclose_fn(deny_pclose);
     pgl_set_rw_cbs(receive, send_output);
     pgl_setPGliteActive(1);
-    require(pgl_native_call(startup_call, (int)(sizeof(args)/sizeof(args[0]) - 1), args) == CALL_OK,
-            "native archive startup and wire handshake");
+    int startup_status = pgl_native_call(startup_call, (int)(sizeof(args)/sizeof(args[0]) - 1), args);
+    if (startup_status != CALL_OK)
+        fprintf(stderr, "Native startup trampoline returned %d (errno=%d)\n", startup_status, errno);
+    require(startup_status == CALL_OK, "native archive startup and wire handshake");
     char pid[32];
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     query("SELECT pg_backend_pid()::text", pid);
@@ -646,6 +718,22 @@ int main(int argc, char **argv)
     expected_error = NULL;
     query("SELECT count(*)::text FROM native_port_probe", "1");
     query("DO $$ BEGIN IF 6 * 7 <> 42 THEN RAISE EXCEPTION 'bad result'; END IF; END $$", NULL);
+    query("CREATE TEMP TABLE plpgsql_static_probe(v integer)", NULL);
+    query("DO $$ BEGIN INSERT INTO plpgsql_static_probe VALUES (6*7); END $$", NULL);
+    query("SELECT v::text FROM plpgsql_static_probe", "42");
+    pginline_darwin_loader_counts loaded;
+    pginline_darwin_loader_snapshot(&loaded);
+    require(loaded.opens == 1 && loaded.symbols >= 3, "real static PL/pgSQL registry used exactly once");
+    expected_error = "42501";
+    query("LOAD '$libdir/pginline_unreviewed'", NULL);
+    expected_error = NULL;
+    query("SELECT 42::text", "42");
+    pginline_darwin_loader_snapshot(&loaded);
+    require(loaded.rejected >= 1 && loaded.opens == 1, "reject unreviewed library through real SQL LOAD");
+    printf("Darwin static loader: opens=%llu symbols=%llu rejected=%llu\n",
+           (unsigned long long)loaded.opens, (unsigned long long)loaded.symbols,
+           (unsigned long long)loaded.rejected);
+    puts("PASS: macos-engine-static-plpgsql");
     puts("PASS: macos-engine-plpgsql-and-error-recovery");
     require(pginline_darwin_redirect_raise(SIGALRM) == -1 && errno == EPERM &&
             pginline_darwin_redirect_kill(getpid(), SIGTERM) == -1 && errno == EPERM,
@@ -748,6 +836,14 @@ int main(int argc, char **argv)
     printf("Darwin resources: opened=%llu closed=%llu cleanup=%llu rejected=%llu\n",
            (unsigned long long)stats.resources_opened, (unsigned long long)stats.resources_closed,
            (unsigned long long)stats.cleanup_closed, (unsigned long long)stats.foreign_rejected);
+    require(stats.io_calls > 10 && stats.io_rejected >= 12 &&
+            stats.network_rejected >= 3 && stats.local_socketpairs == 1 &&
+            lseek(host_fd, 0, SEEK_CUR) == 0,
+            "actual private descriptor/stream I/O accounting");
+    printf("Darwin I/O: calls=%llu rejected=%llu raw_network_denied=%llu local_socketpairs=%llu\n",
+           (unsigned long long)stats.io_calls, (unsigned long long)stats.io_rejected,
+           (unsigned long long)stats.network_rejected, (unsigned long long)stats.local_socketpairs);
+    puts("PASS: macos-engine-private-descriptor-io");
     puts("PASS: macos-engine-owned-file-resources");
     require(host_intact() && !atomic_load(&host_bad) && atomic_load(&observations) > 1,
             "independent host cwd or relative I/O changed");

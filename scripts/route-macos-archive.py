@@ -16,7 +16,7 @@ PATH_NAMES = {
 # Resource creators and destructive operations in both #62 inventories.
 RESOURCE_NAMES = {
     "close", "closedir", "fclose", "readdir", "dup", "dup2", "pipe",
-    "kqueue", "socket", "accept", "shm_open", "fcntl", "fflush", "setvbuf",
+    "kqueue", "socket", "socketpair", "accept", "shm_open", "fcntl", "fflush", "setvbuf",
 }
 # The actual #63 inventories contain these environment and parser imports.
 # Plain data symbols are redirected too; never use TLS replacements for
@@ -35,12 +35,28 @@ MEMORY_PROCESS_NAMES = {"mmap", "munmap", "shm_unlink", "umask", "fork", "waitpi
 # Actual #66 residual imports on both architectures. _exit in C has
 # Mach-O spelling __exit; exit is the native trampoline's fatal fallback.
 IPC_PROCESS_NAMES = {"semget", "semctl", "semop", "openlog", "closelog", "syslog", "popen", "pclose", "_exit"}
+# Exact remaining descriptor, stream, network and loader calls in #67.
+IO_NAMES = {
+    "read", "write", "pread", "pwrite", "preadv", "pwritev", "lseek",
+    "fstat", "fsync", "fdatasync", "ftruncate", "isatty", "fileno",
+    "backtrace_symbols_fd", "poll", "select", "clearerr", "feof", "ferror",
+    "fgetc", "getc", "fgets", "fread", "fseek", "fseeko", "ftell",
+    "fputc", "fputs", "fwrite", "fprintf", "fscanf",
+}
+NETWORK_NAMES = {
+    "bind", "connect", "listen", "recv", "send", "recvfrom", "sendto",
+    "getsockname", "getsockopt", "setsockopt", "getpeereid",
+}
+LOADER_NAMES = {"dlopen", "dlsym", "dlclose", "dlerror"}
+OTHER_IO_NAMES = {"readv", "writev", "fgetpos", "fsetpos", "rewind",
+                  "fchmod", "fchown", "flock", "ioctl", "shutdown",
+                  "getpeername", "dladdr", "dlopen_preflight", "dlopen_from"}
 OTHER_IPC_PROCESS_NAMES = {"semtimedop", "sem_open", "sem_close", "sem_unlink", "sem_wait", "sem_post", "sem_init", "sem_destroy", "vsyslog", "setlogmask"}
 OTHER_MEMORY_PROCESS_NAMES = {"mprotect", "mremap", "madvise", "msync", "vfork", "posix_spawn", "posix_spawnp", "execve", "execv", "execvp", "wait", "wait4", "setpgid", "random", "srandomdev"}
 # A new creator/ownership-transfer API must be reviewed before it can
 # bypass the registry. Dynamic modules remain a separate boundary.
 OTHER_RESOURCE_NAMES = {
-    "fdopen", "fdopendir", "socketpair", "accept4", "pipe2", "dup3",
+    "fdopen", "fdopendir", "accept4", "pipe2", "dup3",
     "closefrom", "close_range", "fcloseall", "kqueue1", "freopen64",
 }
 # Unexpected additions fail instead of silently using process cwd.
@@ -53,7 +69,7 @@ OTHER_PATH_NAMES = {
 }
 VARIANTS = {
     "stat": {"INODE64"}, "lstat": {"INODE64"}, "opendir": {"INODE64"},
-    "realpath": {"DARWIN_EXTSN"}, "readdir": {"INODE64"}, "syslog": {"DARWIN_EXTSN"},
+    "realpath": {"DARWIN_EXTSN"}, "readdir": {"INODE64"}, "syslog": {"DARWIN_EXTSN"}, "fstat": {"INODE64"}, "select": {"1050"},
 }
 
 
@@ -75,9 +91,9 @@ def mapping_for(external, adapter):
     mapping = {}
     for name in sorted(external):
         base, sep, variant = name.removeprefix("_").partition("$")
-        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES | OTHER_SIGNAL_NAMES | OTHER_MEMORY_PROCESS_NAMES | OTHER_IPC_PROCESS_NAMES:
+        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES | OTHER_SIGNAL_NAMES | OTHER_MEMORY_PROCESS_NAMES | OTHER_IPC_PROCESS_NAMES | OTHER_IO_NAMES:
             raise SystemExit(f"Unreviewed pathname reference: {name}")
-        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES:
+        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES | IO_NAMES | NETWORK_NAMES | LOADER_NAMES:
             continue
         if sep and variant not in VARIANTS.get(base, set()):
             raise SystemExit(f"Unreviewed Darwin pathname ABI: {name}")
@@ -86,7 +102,7 @@ def mapping_for(external, adapter):
             raise SystemExit(f"Missing private pathname adapter: {target}")
         mapping[name] = target
     present = {target.removeprefix(PREFIX) for target in mapping.values()}
-    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES) - present
+    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES | IO_NAMES | NETWORK_NAMES | LOADER_NAMES) - present
     if missing:
         raise SystemExit(f"Expected pathname/resource/environment references absent: {sorted(missing)}")
     return mapping

@@ -62,6 +62,7 @@ test -x "$install/bin/postgres"
 test -x "$install/bin/initdb"
 test -x "$install/bin/pg_controldata"
 test -f "$install/share/postgresql/postgres.bki"
+test -f "$install/lib/postgresql/plpgsql.dylib"
 [[ "$("$install/bin/postgres" --version)" == "postgres (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$("$install/bin/initdb" --version)" == "initdb (PostgreSQL) $POSTGRES_VERSION" ]]
 [[ "$(lipo -archs "$engine/libpglite.a")" == "$arch" ]]
@@ -78,6 +79,19 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$engine/build/src/include" -I"$platform" \
     -c "$platform/darwin_process.c" -o "$output/darwin_process.o"
+clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
+    -I"$platform" -c "$platform/darwin_loader.c" -o "$output/darwin_loader.o"
+# The exact PL/pgSQL objects were built by the same PG configuration/COPT.
+# Merge them before routing imports so extension code cannot bypass the
+# archive's host isolation. Leave the standalone build/install untouched.
+plpgsql="$engine/build/src/pl/plpgsql/src"
+pl_objects=()
+for member in pl_comp pl_exec pl_funcs pl_gram pl_handler pl_scanner; do
+    test -f "$plpgsql/$member.o"
+    pl_objects+=("$plpgsql/$member.o")
+done
+libtool -static -o "$output/libpglite-with-plpgsql.a" \
+    "$engine/libpglite.a" "${pl_objects[@]}"
 # Reuse PostgreSQL's own licensed getopt implementation with private globals.
 # The Darwin configuration provides libc getopt variables, so getopt.c must
 # not define a second copy: our adapter owns those data symbols instead.
@@ -89,21 +103,22 @@ clang -O2 -fPIC -D_DARWIN_C_SOURCE \
     -Doptreset=pginline_darwin_redirect_optreset \
     -I"$engine/build/src/include" -I"$upstream/postgres-pglite/src/include" \
     -c "$upstream/postgres-pglite/src/port/getopt.c" -o "$output/darwin_getopt.o"
-python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
+python3 "$root/scripts/route-macos-archive.py" "$output/libpglite-with-plpgsql.a" \
     "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
     --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
     --extra-adapter "$output/darwin_signals.o" --extra-adapter "$output/darwin_process.o" \
+    --extra-adapter "$output/darwin_loader.o" \
     --objcopy "$objcopy"
-# Dynamic lookup for extensions is acceptable only in this disposable test.
+# PL/pgSQL is now statically linked and needs no export-dynamic or OS loader.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$engine/build/src/include" -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
-    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" "$output/darwin_process.o" \
+    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" "$output/darwin_process.o" "$output/darwin_loader.o" \
     -Wl,-force_load,"$output/libpglite-scoped.a" \
-    -Wl,-export_dynamic -lz -pthread -o "$output/macos_engine_probe"
+    -lz -pthread -o "$output/macos_engine_probe"
 [[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]
 otool -hv "$output/macos_engine_probe" > "$output/macho-header.log"
 otool -L "$output/macos_engine_probe" > "$output/macho-dependencies.log"
-nm -u "$engine/libpglite.a" > "$output/archive-undefined-symbols.log"
+nm -u "$output/libpglite-with-plpgsql.a" > "$output/archive-undefined-symbols.log"
 nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
 {
     cat "$root/native/upstream.lock"
@@ -116,7 +131,7 @@ nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch upstream/*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
+    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
     "$objcopy" --version
     cat "$output/macho-dependencies.log"
 } > "$output/build-info.txt"

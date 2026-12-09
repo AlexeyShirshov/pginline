@@ -21,6 +21,10 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/uio.h>
+#include <sys/select.h>
+#include <poll.h>
+#include <execinfo.h>
 
 static _Thread_local char cwd[PATH_MAX];
 static _Thread_local bool active;
@@ -405,15 +409,36 @@ int pginline_darwin_redirect_kqueue(void)
     return reserve(1) ? record_fd(kqueue()) : -1;
 }
 
+/* The embedded Port needs an owned readiness descriptor for libpq's
+ * normal WaitEventSet. Only a local, unnamed socketpair is permitted.
+ * It never carries PostgreSQL wire bytes, which travel via callbacks. */
+int pginline_darwin_redirect_socketpair(int domain, int type, int protocol, int fds[2])
+{
+    if (!active || domain != AF_UNIX || type != SOCK_STREAM || protocol != 0) {
+        ++counts.network_rejected;
+        errno = EPERM;
+        return -1;
+    }
+    if (!reserve(2)) return -1;
+    if (socketpair(domain, type, protocol, fds)) return -1;
+    record_fd(fds[0]);
+    record_fd(fds[1]);
+    ++counts.local_socketpairs;
+    return 0;
+}
+
 int pginline_darwin_redirect_socket(int domain, int type, int protocol)
 {
-    return reserve(1) ? record_fd(socket(domain, type, protocol)) : -1;
+    (void)domain; (void)type; (void)protocol;
+    ++counts.network_rejected;
+    errno = EPERM; return -1;
 }
 
 int pginline_darwin_redirect_accept(int fd, struct sockaddr *address, socklen_t *length)
 {
-    if (!owns_fd(fd)) { foreign(); return -1; }
-    return reserve(1) ? record_fd(accept(fd, address, length)) : -1;
+    (void)fd; (void)address; (void)length;
+    ++counts.network_rejected;
+    errno = EPERM; return -1;
 }
 
 /* Embedded Darwin selects file-backed DSM (mmap), not the global
@@ -491,6 +516,10 @@ int pginline_darwin_redirect_kevent(int fd, const struct kevent *changes,
     struct kevent translated[2];
     for (int i = 0; i < nchanges; ++i) {
         translated[i] = changes[i];
+        if ((changes[i].filter == EVFILT_READ || changes[i].filter == EVFILT_WRITE) &&
+            (changes[i].ident > INT_MAX || !owns_fd((int)changes[i].ident))) {
+            foreign(); return -1;
+        }
         if (changes[i].filter == EVFILT_USER) { errno = EPERM; return -1; }
         if (changes[i].filter == EVFILT_SIGNAL) {
             if (changes[i].ident != SIGURG) { errno = EPERM; return -1; }
@@ -583,4 +612,164 @@ void pginline_darwin_redirect_srandom(unsigned int seed)
     /* Core uses pg_prng; the archive has no external random() caller.
      * Never reseed the host libc generator for a dormant postmaster. */
     ++counts.denied_process_ops;
+}
+
+
+/* Real archive fd/stream I/O references must also obey ownership, not
+ * just open and close. FILE owns its underlying descriptor, so fstat
+ * and other nondestructive descriptor access through fileno are valid.
+ * No raw reads from caller stdin; explicit stdout/stderr diagnostics
+ * remain supported. The registry does not own those streams. */
+static bool owned_io_fd(int fd)
+{
+    if (!active || fd < 0) return false;
+    if (owns_fd(fd)) return true;
+    for (size_t i = 0; i < used; ++i) {
+        if (owned[i].kind == OWN_FILE && fileno((FILE *)owned[i].value) == fd)
+            return true;
+        if (owned[i].kind == OWN_DIR && dirfd((DIR *)owned[i].value) == fd)
+            return true;
+    }
+    return false;
+}
+static bool checked_fd(int fd)
+{
+    if (!owned_io_fd(fd)) { ++counts.io_rejected; return foreign(); }
+    ++counts.io_calls;
+    return true;
+}
+static bool diagnostic_fd(int fd)
+{
+    return active && fd >= 0 && (fd == fileno(stderr) || fd == fileno(stdout));
+}
+static bool checked_stream(FILE *stream, bool diagnostic)
+{
+    if (!active || (!owns_stream(stream) &&
+                    !(diagnostic && (stream == stderr || stream == stdout)))) {
+        ++counts.io_rejected;
+        return foreign();
+    }
+    ++counts.io_calls;
+    return true;
+}
+
+#define FD_IO(ret, name, decl, call) \
+    ret pginline_darwin_redirect_##name decl { \
+        return checked_fd(fd) ? name call : (ret)-1; \
+    }
+FD_IO(ssize_t, read, (int fd, void *buf, size_t n), (fd, buf, n))
+FD_IO(ssize_t, pread, (int fd, void *buf, size_t n, off_t off), (fd, buf, n, off))
+FD_IO(ssize_t, pwrite, (int fd, const void *buf, size_t n, off_t off), (fd, buf, n, off))
+FD_IO(ssize_t, preadv, (int fd, const struct iovec *iov, int n, off_t off), (fd, iov, n, off))
+FD_IO(ssize_t, pwritev, (int fd, const struct iovec *iov, int n, off_t off), (fd, iov, n, off))
+FD_IO(off_t, lseek, (int fd, off_t off, int whence), (fd, off, whence))
+FD_IO(int, fstat, (int fd, struct stat *info), (fd, info))
+FD_IO(int, fsync, (int fd), (fd))
+FD_IO(int, fdatasync, (int fd), (fd))
+FD_IO(int, ftruncate, (int fd, off_t length), (fd, length))
+
+ssize_t pginline_darwin_redirect_write(int fd, const void *buffer, size_t length)
+{
+    if (!diagnostic_fd(fd) && !checked_fd(fd)) return -1;
+    return write(fd, buffer, length);
+}
+int pginline_darwin_redirect_isatty(int fd)
+{
+    if (active && (fd == fileno(stdin) || diagnostic_fd(fd))) return isatty(fd);
+    return checked_fd(fd) ? isatty(fd) : 0;
+}
+int pginline_darwin_redirect_fileno(FILE *stream)
+{
+    if (active && stream == stdin) return fileno(stream);
+    return checked_stream(stream, true) ? fileno(stream) : -1;
+}
+void pginline_darwin_redirect_backtrace_symbols_fd(void *const *frames, int n, int fd)
+{
+    if (diagnostic_fd(fd) || checked_fd(fd))
+        backtrace_symbols_fd(frames, n, fd);
+}
+int pginline_darwin_redirect_poll(struct pollfd *fds, nfds_t n, int timeout)
+{
+    if (!active || (n && !fds)) { errno = EINVAL; return -1; }
+    for (nfds_t i = 0; i < n; ++i)
+        if (fds[i].fd >= 0 && !checked_fd(fds[i].fd)) return -1;
+    return poll(fds, n, timeout);
+}
+int pginline_darwin_redirect_select(int n, fd_set *reads, fd_set *writes,
+                                    fd_set *errors, struct timeval *timeout)
+{
+    if (!active || n < 0 || n > FD_SETSIZE) { errno = EINVAL; return -1; }
+    for (int fd = 0; fd < n; ++fd)
+        if (((reads && FD_ISSET(fd, reads)) || (writes && FD_ISSET(fd, writes)) ||
+             (errors && FD_ISSET(fd, errors))) && !checked_fd(fd))
+            return -1;
+    return select(n, reads, writes, errors, timeout);
+}
+
+/* The embedded wire protocol uses the installed callbacks, not actual
+ * sockets. Raw socket APIs are only in standalone/authentication/fallback
+ * code. Deny them rather than allowing host/network side effects. */
+#define DENY_NET(ret, name, decl, unused) \
+    ret pginline_darwin_redirect_##name decl { \
+        unused; ++counts.network_rejected; errno = EPERM; return (ret)-1; \
+    }
+DENY_NET(int, bind, (int fd, const struct sockaddr *addr, socklen_t len),
+         (void)fd; (void)addr; (void)len)
+DENY_NET(int, connect, (int fd, const struct sockaddr *addr, socklen_t len),
+         (void)fd; (void)addr; (void)len)
+DENY_NET(int, listen, (int fd, int backlog), (void)fd; (void)backlog)
+DENY_NET(ssize_t, recv, (int fd, void *buf, size_t n, int flags),
+         (void)fd; (void)buf; (void)n; (void)flags)
+DENY_NET(ssize_t, send, (int fd, const void *buf, size_t n, int flags),
+         (void)fd; (void)buf; (void)n; (void)flags)
+DENY_NET(ssize_t, recvfrom, (int fd, void *buf, size_t n, int flags, struct sockaddr *addr, socklen_t *len),
+         (void)fd; (void)buf; (void)n; (void)flags; (void)addr; (void)len)
+DENY_NET(ssize_t, sendto, (int fd, const void *buf, size_t n, int flags, const struct sockaddr *addr, socklen_t len),
+         (void)fd; (void)buf; (void)n; (void)flags; (void)addr; (void)len)
+DENY_NET(int, getsockname, (int fd, struct sockaddr *addr, socklen_t *len),
+         (void)fd; (void)addr; (void)len)
+DENY_NET(int, getsockopt, (int fd, int level, int name, void *value, socklen_t *len),
+         (void)fd; (void)level; (void)name; (void)value; (void)len)
+DENY_NET(int, setsockopt, (int fd, int level, int name, const void *value, socklen_t len),
+         (void)fd; (void)level; (void)name; (void)value; (void)len)
+DENY_NET(int, getpeereid, (int fd, uid_t *uid, gid_t *gid),
+         (void)fd; (void)uid; (void)gid)
+
+#define STREAM_IO(ret, name, decl, call, diagnostic, failure) \
+    ret pginline_darwin_redirect_##name decl { \
+        return checked_stream(stream, diagnostic) ? name call : failure; \
+    }
+STREAM_IO(int, feof, (FILE *stream), (stream), false, 0)
+STREAM_IO(int, ferror, (FILE *stream), (stream), false, 1)
+STREAM_IO(int, fgetc, (FILE *stream), (stream), false, EOF)
+STREAM_IO(int, getc, (FILE *stream), (stream), false, EOF)
+STREAM_IO(char *, fgets, (char *buf, int n, FILE *stream), (buf, n, stream), false, NULL)
+STREAM_IO(size_t, fread, (void *buf, size_t size, size_t n, FILE *stream), (buf, size, n, stream), false, 0)
+STREAM_IO(int, fseek, (FILE *stream, long off, int whence), (stream, off, whence), false, -1)
+STREAM_IO(int, fseeko, (FILE *stream, off_t off, int whence), (stream, off, whence), false, -1)
+STREAM_IO(long, ftell, (FILE *stream), (stream), false, -1L)
+STREAM_IO(int, fputc, (int c, FILE *stream), (c, stream), true, EOF)
+STREAM_IO(int, fputs, (const char *str, FILE *stream), (str, stream), true, EOF)
+STREAM_IO(size_t, fwrite, (const void *buf, size_t size, size_t n, FILE *stream), (buf, size, n, stream), true, 0)
+void pginline_darwin_redirect_clearerr(FILE *stream)
+{
+    if (checked_stream(stream, false)) clearerr(stream);
+}
+int pginline_darwin_redirect_fprintf(FILE *stream, const char *format, ...)
+{
+    if (!checked_stream(stream, true)) return -1;
+    va_list args;
+    va_start(args, format);
+    int rc = vfprintf(stream, format, args);
+    va_end(args);
+    return rc;
+}
+int pginline_darwin_redirect_fscanf(FILE *stream, const char *format, ...)
+{
+    if (!checked_stream(stream, false)) return EOF;
+    va_list args;
+    va_start(args, format);
+    int rc = vfscanf(stream, format, args);
+    va_end(args);
+    return rc;
 }
