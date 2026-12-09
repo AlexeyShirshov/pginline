@@ -154,7 +154,7 @@ internal static class Program
         string link = data + "-symlink";
         Directory.CreateSymbolicLink(link, data + "-missing-target");
         try { Expect<IOException>(() => PgInline.Open(link, runtime)); }
-        finally { Directory.Delete(link); }
+        finally { File.Delete(link); }
     }
 
     private static void Expect<T>(Action action) where T : Exception
