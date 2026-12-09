@@ -59,6 +59,18 @@ static unsigned __stdcall worker(void *context)
     check(pginline_win_chdir(&files, "nested"), "change private cwd");
     char *before = pginline_win_getcwd(&files);
     check(before && strstr(before, "nested"), "read private cwd");
+    char *normalized = pginline_win_absolute_utf8(&files,"../nested/./child/../.");
+    check(normalized && !strcmp(normalized,before), "normalize absolute UTF-8 path without host cwd");
+    free(normalized);
+    check(pginline_win_path(&files,"trailing-dot.") == NULL &&
+          pginline_win_path(&files,"trailing-space ") == NULL,
+          "ambiguous extended path component accepted");
+    /* The OS prefix must not leak into PostgreSQL's path bookkeeping. */
+    wchar_t *extended = pginline_win_path(&files,"../nested/.");
+    check(extended && !wcsncmp(extended,L"\\\\?\\",4),
+          "extended filesystem path missing");
+    free(extended);
+    puts("PASS: windows-path-normalization");
     check(!pginline_win_close(&files, p->host_handle), "closed foreign host handle");
     check(pginline_win_close_fd(&files, p->host_fd) == -1, "closed foreign host descriptor");
     check(pginline_win_dup_fd(&files, p->host_fd) == -1, "duplicated foreign host descriptor");

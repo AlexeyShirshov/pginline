@@ -667,8 +667,10 @@ static bool absolute_path(const char *path)
 {
     if (!path || !*path) return false;
 #ifdef _WIN32
-    /* Initial Windows dev contract: fully-qualified local drive paths.
-     * No drive-relative paths, device namespaces or UNC fallback. */
+    /* The managed Windows root bound also applies to direct ABI callers:
+     * reserve room in PostgreSQL's fixed MAXPGPATH buffers. Local drive
+     * paths only; no drive-relative, device or UNC fallback. */
+    if (strlen(path) > 700) return false;
     return ((path[0] >= 'A' && path[0] <= 'Z') ||
             (path[0] >= 'a' && path[0] <= 'z')) &&
         path[1] == ':' && (path[2] == '/' || path[2] == '\\');

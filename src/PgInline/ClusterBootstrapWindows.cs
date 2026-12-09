@@ -2,6 +2,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using System.Text;
 using PgInline.Interop;
 
 namespace PgInline;
@@ -17,17 +18,33 @@ internal static partial class ClusterBootstrapWindows
 
     internal static void ValidateLocalPath(string path)
     {
-        // The actual engine's narrow MinGW directory enumeration is not
-        // fully Unicode/long-path safe yet. Fail explicitly, rather than
-        // claiming full Windows path coverage based on the Win32 adapter.
-        if (path.Length < 3 || path.Length > 180 ||
+        // PostgreSQL uses MAXPGPATH=1024-byte buffers, not Windows'
+        // extended 32767-character path limit. Keep room for internal
+        // suffixes, temporary files and the same-volume staging name.
+        if (path.Length < 3 ||
             !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
-            (path[2] != '\\' && path[2] != '/') || path.Any(c => c > 127 || c < 32))
-            throw new PlatformNotSupportedException("Experimental Windows requires a short absolute ASCII local-drive path.");
+            (path[2] != '\\' && path[2] != '/') || path.Any(c => c < 32))
+            throw new PlatformNotSupportedException("Experimental Windows requires an absolute local-drive path.");
+        try
+        {
+            if (new UTF8Encoding(false, true).GetByteCount(path) > 700)
+                throw new PathTooLongException("PgInline Windows paths must fit in 700 UTF-8 bytes to leave room for PostgreSQL's internal path suffixes.");
+        }
+        catch (EncoderFallbackException error)
+        {
+            throw new ArgumentException("The path contains an invalid Unicode sequence.", nameof(path), error);
+        }
+        string relative = path[3..].Replace('\\','/').TrimEnd('/');
+        if (relative.Length != 0 && !RuntimePackage.IsSafeRelativePath(relative))
+            throw new ArgumentException("Invalid or ambiguous Windows path component.", nameof(path));
         var drive = new DriveInfo(path[..3]);
         if (drive.DriveType != DriveType.Fixed)
             throw new PlatformNotSupportedException("Experimental Windows requires a local fixed drive.");
     }
+
+    // Use the explicit wide extended namespace for OS P/Invokes, without
+    // exposing this prefix to PostgreSQL's UTF-8 path bookkeeping.
+    internal static string ExtendedPath(string path) => @"\\?\" + path.Replace('/', '\\');
 
     internal static unsafe void EnsureInitialized(string dataPath, string runtimePath)
     {
@@ -78,10 +95,10 @@ internal static partial class ClusterBootstrapWindows
                 target.Refresh();
                 if (!target.Exists || target.LinkTarget is not null ||
                     (target.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                    !RemoveDirectory(dataPath))
+                    !RemoveDirectory(ExtendedPath(dataPath)))
                     throw new IOException("The original empty target changed before publication.");
             }
-            if (!MoveFileEx(staging, dataPath, MoveWriteThrough))
+            if (!MoveFileEx(ExtendedPath(staging), ExtendedPath(dataPath), MoveWriteThrough))
                 throw IoError("Cannot publish initialized Windows cluster without replacing a target");
             moved = true;
             // Windows has no general directory fsync equivalent. The file
@@ -110,7 +127,7 @@ internal static partial class ClusterBootstrapWindows
                 Descriptor = descriptor,
                 InheritHandle = 0
             };
-            if (!CreateDirectory(path, in attributes))
+            if (!CreateDirectory(ExtendedPath(path), in attributes))
                 throw IoError("Cannot create an exclusive private PostgreSQL staging directory");
         }
         finally { _ = LocalFree(descriptor); }

@@ -70,6 +70,49 @@ if ((System-Id 'jit-write') -ne (System-Id 'aot-reopen') -or
     (System-Id 'jit-write') -eq (System-Id 'aot-write')) {
     throw 'Windows cluster identity/persistence mismatch'
 }
+# Copy the exact manifest-bound runtime and DLL to Unicode paths that
+# exceed legacy MAX_PATH. Use .NET filesystem APIs for setup and cleanup,
+# not codepage-dependent shell copying. Keep the original ASCII cases.
+$originalNative = $env:PGINLINE_NATIVE_PATH
+$originalRuntime = $env:PGINLINE_RUNTIME_PATH
+$longRoot = $fixture
+for ($i=0; $longRoot.Length -lt 285; $i++) {
+    $longRoot = Join-Path $longRoot ("каталог-東京-$i-" + ('x' * 28))
+}
+[System.IO.Directory]::CreateDirectory($longRoot) | Out-Null
+function Copy-Tree([string]$Source,[string]$Destination) {
+    [System.IO.Directory]::CreateDirectory($Destination) | Out-Null
+    foreach ($dir in [System.IO.Directory]::EnumerateDirectories($Source,'*',[System.IO.SearchOption]::AllDirectories)) {
+        [System.IO.Directory]::CreateDirectory([System.IO.Path]::Combine($Destination,[System.IO.Path]::GetRelativePath($Source,$dir))) | Out-Null
+    }
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($Source,'*',[System.IO.SearchOption]::AllDirectories)) {
+        [System.IO.File]::Copy($file,[System.IO.Path]::Combine($Destination,[System.IO.Path]::GetRelativePath($Source,$file)))
+    }
+}
+$unicodeRuntime = Join-Path $longRoot 'ресурсы-日本語'
+$unicodeNative = Join-Path $longRoot 'движок-東京'
+$unicodeData = Join-Path $longRoot 'база-данных-東京'
+Copy-Tree $originalRuntime $unicodeRuntime
+[System.IO.Directory]::CreateDirectory($unicodeNative) | Out-Null
+[System.IO.File]::Copy($originalNative,(Join-Path $unicodeNative 'pginline.dll'))
+$env:PGINLINE_NATIVE_PATH = Join-Path $unicodeNative 'pginline.dll'
+$env:PGINLINE_RUNTIME_PATH = $unicodeRuntime
+try {
+    Run-Host 'write' 'jit' $unicodeData 'unicode-long-jit'
+    Run-Host 'read' 'aot' $unicodeData 'unicode-long-aot'
+    foreach ($label in @('unicode-long-jit','unicode-long-aot')) {
+        $lines = Get-Content "$build/managed-$label.log"
+        foreach ($marker in @('windows-dll-unicode-paths','windows-dll-long-paths')) {
+            if ($lines -notcontains "PASS: $marker") { throw "Missing $marker in $label" }
+        }
+    }
+    if ((System-Id 'unicode-long-jit') -ne (System-Id 'unicode-long-aot')) {
+        throw 'Unicode long-path cluster identity mismatch'
+    }
+} finally {
+    $env:PGINLINE_NATIVE_PATH = $originalNative
+    $env:PGINLINE_RUNTIME_PATH = $originalRuntime
+}
 $bad = Join-Path $fixture 'bad-startup'
 Copy-Item $first $bad -Recurse
 Add-Content (Join-Path $bad 'postgresql.conf') 'pginline_invalid_config_setting = 1'

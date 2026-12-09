@@ -13,7 +13,15 @@ internal unsafe struct NativeBuffer
 internal static unsafe partial class NativeMethods
 {
     internal const string LibraryName = "pginline";
-    private static readonly Lazy<nint> s_library = new(() => NativeLibrary.Load(RuntimePackage.ResolveNativeLibrary()));
+    private static readonly Lazy<nint> s_library = new(() =>
+    {
+        string path = RuntimePackage.ResolveNativeLibrary();
+#if PGINLINE_EXPERIMENTAL_WINDOWS
+        if (OperatingSystem.IsWindows())
+            return NativeLibrary.Load(ClusterBootstrapWindows.ExtendedPath(path));
+#endif
+        return NativeLibrary.Load(path);
+    });
 
     static NativeMethods()
     {

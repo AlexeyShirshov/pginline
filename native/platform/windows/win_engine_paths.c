@@ -46,6 +46,24 @@ typedef struct {
 static _Thread_local owned_file *resources;
 static _Thread_local size_t resource_count, resource_capacity;
 
+/* DIR is opaque at all routed PG call sites. The result uses the actual
+ * MinGW struct dirent ABI; the iterator itself is private and wide. */
+typedef struct {
+    HANDLE search;
+    WIN32_FIND_DATAW current;
+    struct dirent entry;
+    bool first, exhausted;
+} scoped_directory;
+
+static int destroy_directory(scoped_directory *dir)
+{
+    BOOL closed = dir->search == INVALID_HANDLE_VALUE || FindClose(dir->search);
+    DWORD error = GetLastError();
+    free(dir);
+    if (!closed) { SetLastError(error); errno = EIO; return -1; }
+    return 0;
+}
+
 static size_t resource_index(owned_kind kind, uintptr_t value)
 {
     for (size_t i = 0; i < resource_count; ++i)
@@ -102,7 +120,7 @@ static bool cleanup_resources(void)
             case OWN_FILE: closed = !!CloseHandle((HANDLE)r.value); break;
             case OWN_FD: closed = _close((int)r.value) == 0; break;
             case OWN_STREAM: closed = fclose((FILE *)r.value) == 0; break;
-            case OWN_DIR: closed = closedir((DIR *)r.value) == 0; break;
+            case OWN_DIR: closed = destroy_directory((scoped_directory *)r.value) == 0; break;
             case OWN_FIND: closed = !!FindClose((HANDLE)r.value); break;
             case OWN_KERNEL: closed = !!CloseHandle((HANDLE)r.value); break;
             case OWN_WSA_EVENT: closed = !!WSACloseEvent((WSAEVENT)r.value); break;
@@ -448,6 +466,19 @@ static DWORD WINAPI scoped_GetFullPathNameA(LPCSTR name, DWORD size, LPSTR buffe
     free(path);
     return (DWORD)n;
 }
+/* cleanup_path() only requests short names to invoke shell commands.
+ * Those commands are disabled for this embedded archive. Retain the
+ * normalized UTF-8 path instead of using the process ANSI codepage. */
+static DWORD WINAPI scoped_GetShortPathNameA(LPCSTR name,LPSTR buffer,DWORD size)
+{
+    char *path = normal_path(name);
+    if (!path) return 0;
+    size_t n = strlen(path);
+    if (!buffer || size <= n) { free(path); return (DWORD)n+1; }
+    memcpy(buffer,path,n+1);
+    free(path);
+    return (DWORD)n;
+}
 static BOOL WINAPI scoped_SetCurrentDirectoryA(LPCSTR name)
 {
     return scoped_chdir(name) == 0;
@@ -615,38 +646,38 @@ static int scoped_open(const char *name, int flags, int mode)
     return result;
 }
 
-/* The MinGW CRT's narrow DIR layout is used by the compiled PG archive.
- * Preserve it in this increment. Convert the absolute path losslessly to
- * the active codepage; reject rather than silently open another path. Full
- * Unicode directory enumeration is a separate port requirement. */
+/* Enumerate with wide Win32 calls on the extended absolute path, rather
+ * than passing UTF-8 through the MinGW ANSI dirent implementation. */
 static DIR *scoped_opendir(const char *name)
 {
-    /* MinGW's narrow dirent layer may internally append a search pattern
-     * and canonicalize its argument. Give it a normal absolute path. */
-    wchar_t *path = in_scope(name) ? pginline_win_absolute_wide(&scope, name) : NULL;
+    wchar_t *path = wide_path(name);
     if (!path) { dos_error(); return NULL; }
-    BOOL substituted = FALSE;
-    UINT cp = GetACP();
-    DWORD flags = cp == CP_UTF8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
-    LPBOOL used = cp == CP_UTF8 ? NULL : &substituted;
-    int n = WideCharToMultiByte(cp, flags, path, -1, NULL, 0, NULL, used);
-    if (n <= 0 || substituted) { free(path); errno = EILSEQ; return NULL; }
-    char *native = malloc((size_t)n);
-    if (!native) { free(path); errno = ENOMEM; return NULL; }
-    if (!WideCharToMultiByte(cp, flags, path, -1, native, n, NULL, used) || substituted) {
-        free(native); free(path); errno = EILSEQ; return NULL;
+    DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        DWORD error = attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
+        free(path); SetLastError(error); dos_error(); return NULL;
     }
-    free(path);
-    if (!reserve_resource()) { release(native); return NULL; }
-    DIR *result = opendir(native);
-    release(native);
-    if (result) {
-        add_resource(OWN_DIR, (uintptr_t)result, -1);
-        ++counts.directory_opens;
+    if (!reserve_resource()) { release(path); return NULL; }
+    size_t n = wcslen(path);
+    wchar_t *pattern = realloc(path,(n+3)*sizeof(*path));
+    if (!pattern) { free(path); errno = ENOMEM; return NULL; }
+    if (n && pattern[n-1] != L'\\') pattern[n++] = L'\\';
+    pattern[n++] = L'*'; pattern[n] = 0;
+    scoped_directory *dir = calloc(1,sizeof(*dir));
+    if (!dir) { free(pattern); errno = ENOMEM; return NULL; }
+    dir->search = FindFirstFileW(pattern,&dir->current);
+    DWORD error = GetLastError();
+    free(pattern);
+    if (dir->search == INVALID_HANDLE_VALUE && error != ERROR_FILE_NOT_FOUND) {
+        free(dir); SetLastError(error); dos_error(); return NULL;
     }
-    return result;
+    dir->first = dir->search != INVALID_HANDLE_VALUE;
+    dir->exhausted = !dir->first;
+    add_resource(OWN_DIR,(uintptr_t)dir,-1);
+    ++counts.directory_opens;
+    errno = 0;
+    return (DIR *)dir;
 }
-
 
 static BOOL WINAPI scoped_CloseHandle(HANDLE handle)
 {
@@ -695,6 +726,44 @@ static HANDLE WINAPI scoped_CreateSemaphoreA(LPSECURITY_ATTRIBUTES attrs, LONG i
     SECURITY_ATTRIBUTES copy;
     return register_kernel(CreateSemaphoreA(noninheriting(attrs, &copy), initial, maximum, name));
 }
+/* The pinned Win32 shmem implementation constructs "Global/PostgreSQL:"
+ * plus the absolute data path. Kernel object names have their own much
+ * shorter length limit, and interpreting UTF-8 as ANSI is incorrect.
+ * For that specific PostgreSQL name use the local volume/file identity,
+ * so differing path spelling/case for the same directory stays locked to
+ * the same short name. This is not a cross-server compatibility promise. */
+static bool mapping_name(const char *name,wchar_t *result,size_t capacity)
+{
+    static const char prefix[] = "Global/PostgreSQL:";
+    static const char native_prefix[] = "Global\\PostgreSQL:";
+    if (!name) return true;
+    if (!strncmp(name,prefix,sizeof(prefix)-1) ||
+        !strncmp(name,native_prefix,sizeof(native_prefix)-1)) {
+        wchar_t *path = wide_path(name+sizeof(prefix)-1);
+        if (!path) return false;
+        HANDLE dir = CreateFileW(path,FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,NULL);
+        DWORD error = GetLastError();
+        free(path);
+        if (dir == INVALID_HANDLE_VALUE) { SetLastError(error); return false; }
+        BY_HANDLE_FILE_INFORMATION info;
+        BOOL ok = GetFileInformationByHandle(dir,&info);
+        error = GetLastError();
+        CloseHandle(dir);
+        if (!ok) { SetLastError(error); return false; }
+        if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            SetLastError(ERROR_DIRECTORY); return false;
+        }
+        int n = swprintf(result,capacity,L"Local\\PgInline-%08lX-%08lX%08lX",
+            (unsigned long)info.dwVolumeSerialNumber,(unsigned long)info.nFileIndexHigh,
+            (unsigned long)info.nFileIndexLow);
+        if (n < 0 || (size_t)n >= capacity) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return false; }
+        return true;
+    }
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name,-1,result,(int)capacity) != 0;
+}
+
 static HANDLE WINAPI scoped_CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES attrs,
     DWORD protection, DWORD hi, DWORD lo, LPCSTR name)
 {
@@ -704,13 +773,19 @@ static HANDLE WINAPI scoped_CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTE
     }
     if (!kernel_slot()) return NULL;
     SECURITY_ATTRIBUTES copy;
-    return register_kernel(CreateFileMappingA(file, noninheriting(attrs, &copy), protection, hi, lo, name));
+    wchar_t mapped[260];
+    if (!mapping_name(name,mapped,260)) return NULL;
+    SetLastError(ERROR_SUCCESS);
+    return register_kernel(CreateFileMappingW(file,noninheriting(attrs,&copy),
+        protection,hi,lo,name ? mapped : NULL));
 }
 static HANDLE WINAPI scoped_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
 {
     (void)inherit;
     if (!kernel_slot()) return NULL;
-    return register_kernel(OpenFileMappingA(access, FALSE, name));
+    wchar_t mapped[260];
+    if (!name || !mapping_name(name,mapped,260)) return NULL;
+    return register_kernel(OpenFileMappingW(access,FALSE,mapped));
 }
 static HANDLE WINAPI scoped_OpenProcess(DWORD access, BOOL inherit, DWORD pid)
 {
@@ -973,14 +1048,34 @@ static struct dirent *scoped_readdir(DIR *dir)
     if (!active || resource_index(OWN_DIR, (uintptr_t)dir) == SIZE_MAX) {
         reject_resource(); return NULL;
     }
-    return readdir(dir);
+    scoped_directory *own = (scoped_directory *)dir;
+    if (own->exhausted) { errno = 0; return NULL; }
+    if (!own->first && !FindNextFileW(own->search,&own->current)) {
+        DWORD error = GetLastError();
+        own->exhausted = true;
+        if (error == ERROR_NO_MORE_FILES) errno = 0;
+        else { SetLastError(error); dos_error(); }
+        return NULL;
+    }
+    own->first = false;
+    memset(&own->entry,0,sizeof(own->entry));
+    int n = WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,
+        own->current.cFileName,-1,own->entry.d_name,(int)sizeof(own->entry.d_name),NULL,NULL);
+    if (!n) {
+        /* MinGW's public dirent ABI has a bounded UTF-8 name field.
+         * Do not truncate or substitute a name. */
+        errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EILSEQ;
+        return NULL;
+    }
+    own->entry.d_namlen = (unsigned short)(n-1);
+    errno = 0;
+    return &own->entry;
 }
 static int scoped_closedir(DIR *dir)
 {
     size_t index = resource_index(OWN_DIR, (uintptr_t)dir);
     if (!active || index == SIZE_MAX) { reject_resource(); return -1; }
-    int result = closedir(dir);
-    /* MinGW closedir releases its DIR storage even if the OS close fails. */
+    int result = destroy_directory((scoped_directory *)dir);
     retire_resource(index);
     return result;
 }
@@ -1024,6 +1119,7 @@ REDIRECT(BOOL, WINAPI, MoveFileExA, scoped_MoveFileExA,(LPCSTR a,LPCSTR b,DWORD 
 REDIRECT(BOOL, WINAPI, MoveFileA, scoped_MoveFileA,(LPCSTR a,LPCSTR b),(a,b));
 REDIRECT(BOOL, WINAPI, CopyFileA, scoped_CopyFileA,(LPCSTR a,LPCSTR b,BOOL f),(a,b,f));
 REDIRECT(DWORD, WINAPI, GetFullPathNameA, scoped_GetFullPathNameA,(LPCSTR p,DWORD n,LPSTR b,LPSTR *f),(p,n,b,f));
+REDIRECT(DWORD, WINAPI, GetShortPathNameA, scoped_GetShortPathNameA,(LPCSTR p,LPSTR b,DWORD n),(p,b,n));
 REDIRECT(BOOL, WINAPI, SetCurrentDirectoryA, scoped_SetCurrentDirectoryA,(LPCSTR p),(p));
 REDIRECT(DWORD, WINAPI, GetCurrentDirectoryA, scoped_GetCurrentDirectoryA,(DWORD n,LPSTR p),(n,p));
 REDIRECT(HANDLE, WINAPI, FindFirstFileA, scoped_FindFirstFileA,(LPCSTR p,LPWIN32_FIND_DATAA d),(p,d));
