@@ -210,24 +210,25 @@ int pgl_native_setitimer(int which,const struct itimerval *value,struct itimerva
 bool pginline_win_signals_shutdown(void);
 bool pginline_win_signals_shutdown(void)
 {
+    bool ok = true;
     if (timer_initialized) {
         if (!SetEvent(timer_stop) || WaitForSingleObject(timer_thread,10000) != WAIT_OBJECT_0)
             return false;
         DWORD code;
-        bool ok = GetExitCodeThread(timer_thread,&code) && code == 0;
-        CloseHandle(timer_thread); CloseHandle(timer_stop); CloseHandle(timer_changed);
+        ok = GetExitCodeThread(timer_thread,&code) && code == 0;
+        if (!CloseHandle(timer_thread)) ok = false;
+        if (!CloseHandle(timer_stop)) ok = false;
+        if (!CloseHandle(timer_changed)) ok = false;
         DeleteCriticalSection(&timer_lock);
         timer_initialized = false;
         timer_thread = timer_stop = timer_changed = NULL;
-        if (!ok) return false;
     }
     if (initialized) {
-        bool ok = !!CloseHandle(pgwin32_signal_event);
+        if (!CloseHandle(pgwin32_signal_event)) ok = false;
         pgwin32_signal_event = NULL;
         DeleteCriticalSection(&signal_lock);
         pg_signal_mask = pg_signal_queue = 0;
         initialized = false;
-        return ok;
     }
-    return true;
+    return ok;
 }

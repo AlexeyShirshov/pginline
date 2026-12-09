@@ -32,6 +32,7 @@ int pginline_worker_release(void)
      * attempts from the provider. Any rejected resource close is a defect. */
     return ok && counts.resources_opened == counts.resources_closed &&
            counts.kernel_opened == counts.kernel_closed &&
+           counts.memory_opened == counts.memory_closed &&
            counts.foreign_rejected == 0 && counts.untracked_nonfile_closes == 0
         ? 0 : EIO;
 }

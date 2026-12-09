@@ -329,6 +329,28 @@ static int32_t fail(pginline_buffer *out, int32_t status, const char *message)
     (void)buffer_copy(out, message, strlen(message));
     return status;
 }
+/* Preserve the first startup/shutdown diagnostic if cleanup also fails.
+ * An error in the scope must not silently disappear behind a PG error.
+ * Never reenter a poisoned backend to attempt a normal SQL shutdown. */
+static int32_t cleanup_fail(pginline_buffer *out,int32_t status)
+{
+    static const char suffix[] = "PostgreSQL worker resource cleanup failed";
+    if (status == PGINLINE_OK)
+        return fail(out, PGINLINE_ISOLATION_FAILED, suffix);
+    if (!out || !out->data || !out->length)
+        return fail(out, PGINLINE_ISOLATION_FAILED, suffix);
+    if (out->length > SIZE_MAX - sizeof(suffix) - 2)
+        return PGINLINE_ISOLATION_FAILED;
+    size_t old = out->length, length = old+2+sizeof(suffix)-1;
+    uint8_t *joined = realloc(out->data,length);
+    if (joined) {
+        memcpy(joined+old,"; ",2);
+        memcpy(joined+old+2,suffix,sizeof(suffix)-1);
+        out->data = joined;
+        out->length = length;
+    }
+    return PGINLINE_ISOLATION_FAILED;
+}
 static int32_t engine_fail(pginline_buffer *out, int32_t status, const char *fallback)
 {
     const char *message = pginline_diagnostic();
@@ -570,8 +592,7 @@ static void *worker_main(void *unused)
         bool stop = req.op == OP_CLOSE || req.op == OP_STOP || (req.op == OP_OPEN && rc != PGINLINE_OK);
         if (stop) {
             int cleanup = release_bridge_resources();
-            if (cleanup && rc == PGINLINE_OK)
-                rc = fail(req.out, PGINLINE_ISOLATION_FAILED, "PostgreSQL worker resource cleanup failed");
+            if (cleanup) rc = cleanup_fail(req.out, rc);
         }
         pginline_mutex_lock(&work_lock);
         slot.result = rc; finished = true; pginline_cond_broadcast(&work_changed);
