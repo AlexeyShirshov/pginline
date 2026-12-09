@@ -1,5 +1,4 @@
 using System.Globalization;
-using PgInline;
 
 namespace PgInline.MacOSSmoke;
 
