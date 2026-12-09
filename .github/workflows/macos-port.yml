@@ -8,6 +8,10 @@ on:
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/route-macos-archive.py'
+      - 'scripts/build-pgvector-macos.sh'
+      - 'scripts/generate-vector-registry.py'
+      - 'tests/native/abi_smoke.c'
+      - 'tests/PgInline.Smoke/CopyVectorSmoke.cs'
       - 'scripts/create-seed-archive.py'
       - 'src/PgInline/**'
       - 'tests/PgInline.MacOSSmoke/**'
@@ -20,6 +24,10 @@ on:
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/route-macos-archive.py'
+      - 'scripts/build-pgvector-macos.sh'
+      - 'scripts/generate-vector-registry.py'
+      - 'tests/native/abi_smoke.c'
+      - 'tests/PgInline.Smoke/CopyVectorSmoke.cs'
       - 'scripts/create-seed-archive.py'
       - 'src/PgInline/**'
       - 'tests/PgInline.MacOSSmoke/**'
@@ -51,7 +59,8 @@ jobs:
         run: |
           bash -n scripts/build-native-macos-port.sh
           bash -n scripts/smoke-macos-port.sh
-          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py
+          bash -n scripts/build-pgvector-macos.sh
+          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py
       - name: Install native parser build tools
         shell: bash
         run: |
@@ -99,6 +108,11 @@ jobs:
           dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
           dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- write "$data" "$runtime" | tee artifacts/macos-port/managed-jit-write.log
           dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- read "$data" "$runtime" | tee artifacts/macos-port/managed-jit-read.log
+          for mode in write read; do
+            for marker in macos-managed-static-pgvector vector-codecs-distance vector-hnsw-ivfflat-persistence extension-discovery; do
+              grep -Fx "PASS: $marker" "artifacts/macos-port/managed-jit-$mode.log"
+            done
+          done
           write_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-write.log)"
           read_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-read.log)"
           [[ -n "$write_id" && "$write_id" == "$read_id" ]]

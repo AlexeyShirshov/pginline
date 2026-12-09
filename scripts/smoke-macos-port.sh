@@ -26,6 +26,7 @@ trap 'status=$?; mv -f "$original" "$pkglib/plpgsql.dylib"; rm -f "$pkglib/pginl
 printf 'PgInline static PL/pgSQL locator\n' > "$pkglib/plpgsql.dylib"
 printf 'Unreviewed non-executable module locator\n' > "$pkglib/pginline_unreviewed.dylib"
 chmod 0644 "$pkglib/plpgsql.dylib" "$pkglib/pginline_unreviewed.dylib"
+grep -Fx 'PgInline static pgvector 0.8.2 locator' "$pkglib/vector.dylib"
 for mode in write read; do
     host="$fixture/host-$mode"
     mkdir "$host"
@@ -41,6 +42,7 @@ PY
     grep -Fx 'PASS: macos-engine-owned-file-resources' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-descriptor-io' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-static-plpgsql' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-static-pgvector' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-environment-locale-argv' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-statement-timeout' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-owned-memory-and-process-state' "$build/archive-$mode.log"
@@ -85,6 +87,8 @@ done
 for marker in macos-abi-private-timeout-and-plpgsql extended-frame-validation native-stream-transport native-request-cancellation native-copy-transport native-owned-buffers host-signal-timer-isolation; do
     grep -Fx "PASS: $marker" "$build/abi-normal.log"
 done
+grep -Fx 'PASS: macos-abi-static-pgvector' "$build/abi-normal.log"
+grep -Fx 'PASS: macos-abi-static-pgvector' "$build/abi-reopen.log"
 grep -Fx 'PASS: macos-abi-reopen' "$build/abi-reopen.log"
 grep -Fx 'PASS: fatal-protocol-contained' "$build/abi-fatal.log"
 grep -Fx 'PASS: native-startup-fd-isolation' "$build/abi-startup.log"

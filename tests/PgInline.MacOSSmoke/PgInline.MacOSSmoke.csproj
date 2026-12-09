@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/PgInline/PgInline.csproj" />
+    <Compile Include="../PgInline.Smoke/CopyVectorSmoke.cs" Link="CopyVectorSmoke.cs" />
   </ItemGroup>
 </Project>

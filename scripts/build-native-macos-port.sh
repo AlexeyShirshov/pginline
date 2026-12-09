@@ -105,6 +105,12 @@ for member in pl_comp pl_exec pl_funcs pl_gram pl_handler pl_scanner; do
 done
 libtool -static -o "$output/libpglite-with-plpgsql.a" \
     "$engine/libpglite.a" "${pl_objects[@]}"
+checkout_pinned "$PGVECTOR_REPOSITORY" "$PGVECTOR_REVISION" "$output/pgvector"
+if ! bash "$root/scripts/build-pgvector-macos.sh" "$output" > "$output/vector-build.log" 2>&1; then
+    cat "$output/vector-build.log" >&2
+    exit 1
+fi
+cat "$output/vector-build.log"
 # Reuse PostgreSQL's own licensed getopt implementation with private globals.
 # The Darwin configuration provides libc getopt variables, so getopt.c must
 # not define a second copy: our adapter owns those data symbols instead.
@@ -116,13 +122,13 @@ clang -O2 -fPIC -D_DARWIN_C_SOURCE \
     -Doptreset=pginline_darwin_redirect_optreset \
     -I"$engine/build/src/include" -I"$upstream/postgres-pglite/src/include" \
     -c "$upstream/postgres-pglite/src/port/getopt.c" -o "$output/darwin_getopt.o"
-python3 "$root/scripts/route-macos-archive.py" "$output/libpglite-with-plpgsql.a" \
+python3 "$root/scripts/route-macos-archive.py" "$output/libpglite-with-extensions.a" \
     "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
     --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
     --extra-adapter "$output/darwin_signals.o" --extra-adapter "$output/darwin_process.o" \
     --extra-adapter "$output/darwin_loader.o" \
     --objcopy "$objcopy"
-# PL/pgSQL is now statically linked and needs no export-dynamic or OS loader.
+# Both reviewed extensions are static and need no OS loader.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$engine/build/src/include" -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
     "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" "$output/darwin_process.o" "$output/darwin_loader.o" \
@@ -131,7 +137,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
 [[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]
 otool -hv "$output/macos_engine_probe" > "$output/macho-header.log"
 otool -L "$output/macos_engine_probe" > "$output/macho-dependencies.log"
-nm -u "$output/libpglite-with-plpgsql.a" > "$output/archive-undefined-symbols.log"
+nm -u "$output/libpglite-with-extensions.a" > "$output/archive-undefined-symbols.log"
 nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
 
 # Build the actual shared common ABI, not an alternative protocol bridge.
@@ -156,7 +162,7 @@ otool -L "$output/bridge/libpginline.dylib" > "$output/provider-macho-dependenci
 nm -gjU "$output/bridge/libpginline.dylib" | LC_ALL=C sort > "$output/provider-exports.log"
 diff -u "$platform/exports.txt" "$output/provider-exports.log"
 # No executable PL/pgSQL or dynamic lookup requirement.
-if grep -Eq 'plpgsql|pglite-rs|/opt/homebrew/|/usr/local/Cellar/' "$output/provider-macho-dependencies.log"; then
+if grep -Eq 'plpgsql|vector\.dylib|pglite-rs|/opt/homebrew/|/usr/local/Cellar/' "$output/provider-macho-dependencies.log"; then
     echo "Unexpected private or development dependency in the ABI dylib" >&2
     exit 1
 fi
@@ -175,7 +181,8 @@ echo "PASS: macos-provider-dylib-abi8"
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch upstream/*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe" "$install/pginline-template.zip"
+    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-with-extensions.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe" "$install/pginline-template.zip"
+    cat "$output/vector-objects.log"
     "$objcopy" --version
     cat "$output/macho-dependencies.log"
     shasum -a 256 "$output/bridge/libpginline.dylib" "$output/macos_abi_smoke"

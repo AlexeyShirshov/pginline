@@ -759,6 +759,24 @@ int main(int argc, char **argv)
            (unsigned long long)loaded.rejected);
     puts("PASS: macos-engine-static-plpgsql");
     puts("PASS: macos-engine-plpgsql-and-error-recovery");
+    if (write) {
+        query("CREATE EXTENSION vector", NULL);
+        query("CREATE TABLE native_vector_probe(id integer PRIMARY KEY, embedding vector(3))", NULL);
+        query("INSERT INTO native_vector_probe VALUES (1,'[1,2,3]'),(2,'[3,2,1]')", NULL);
+        query("CREATE INDEX native_vector_hnsw ON native_vector_probe USING hnsw(embedding vector_l2_ops)", NULL);
+    }
+    query("SELECT extversion FROM pg_extension WHERE extname='vector'", "0.8.2");
+    query("SELECT ('[1,2,3]'::vector <-> '[1,2,4]'::vector)::text", "1");
+    query("SELECT ('[1,2]'::halfvec <-> '[1,3]'::halfvec)::text", "1");
+    query("SELECT ('{1:1}/3'::sparsevec <-> '{1:2}/3'::sparsevec)::text", "1");
+    query("SELECT ('001'::bit(3) <~> '011'::bit(3))::text", "1");
+    query("SET enable_seqscan=off", NULL);
+    query("SELECT id::text FROM native_vector_probe ORDER BY embedding <-> '[1,2,3]'::vector LIMIT 1", "1");
+    query("RESET enable_seqscan", NULL);
+    pginline_darwin_loader_snapshot(&loaded);
+    require(loaded.opens == 2 && loaded.symbols >= 10,
+            "real static vector registry used exactly once beside PL/pgSQL");
+    puts("PASS: macos-engine-static-pgvector");
     require(pginline_darwin_redirect_raise(SIGALRM) == -1 && errno == EPERM &&
             pginline_darwin_redirect_kill(getpid(), SIGTERM) == -1 && errno == EPERM,
             "reject attempts to signal the application");

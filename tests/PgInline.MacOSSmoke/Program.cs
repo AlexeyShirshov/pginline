@@ -77,6 +77,11 @@ internal static class Program
                     "Statically linked PL/pgSQL did not execute through the managed ABI.");
                 Console.WriteLine("PASS: macos-managed-jit-sql-plpgsql");
 
+                // Reuse exactly the existing provider COPY/vector regression,
+                // including managed codecs, arrays and real index plans.
+                global::PgInline.Smoke.CopyVectorSmoke.RunAsync(db, mode == "write").GetAwaiter().GetResult();
+                Console.WriteLine("PASS: macos-managed-static-pgvector");
+
                 db.Execute("SET statement_timeout = '200ms'");
                 try
                 {
