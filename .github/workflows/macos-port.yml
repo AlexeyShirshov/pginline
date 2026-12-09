@@ -12,7 +12,10 @@ on:
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
       - 'tests/native/abi_smoke.c'
-      - 'tests/PgInline.Smoke/CopyVectorSmoke.cs'
+      - 'tests/PgInline.Smoke/**'
+      - 'scripts/stage-runtime-macos-package.sh'
+      - 'scripts/verify-nuget-package.py'
+      - 'scripts/tests/test_package_macho.py'
       - 'scripts/create-seed-archive.py'
       - 'src/PgInline/**'
       - 'tests/PgInline.MacOSSmoke/**'
@@ -29,7 +32,10 @@ on:
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
       - 'tests/native/abi_smoke.c'
-      - 'tests/PgInline.Smoke/CopyVectorSmoke.cs'
+      - 'tests/PgInline.Smoke/**'
+      - 'scripts/stage-runtime-macos-package.sh'
+      - 'scripts/verify-nuget-package.py'
+      - 'scripts/tests/test_package_macho.py'
       - 'scripts/create-seed-archive.py'
       - 'src/PgInline/**'
       - 'tests/PgInline.MacOSSmoke/**'
@@ -62,6 +68,8 @@ jobs:
           bash -n scripts/build-native-macos-port.sh
           bash -n scripts/smoke-macos-port.sh
           bash -n scripts/build-pgvector-macos.sh
+          bash -n scripts/stage-runtime-macos-package.sh
+          python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
           python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py scripts/smoke-macos-crash.py
       - name: Install native parser build tools
         shell: bash
@@ -136,7 +144,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: macos-port-evidence-${{ matrix.rid }}
+          name: macos-port-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/macos-build.log
             artifacts/macos-smoke.log

@@ -2,14 +2,15 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental preview: Linux x64/ARM64 and Windows x64 (0.1.8 candidate). Not production-ready. Windows distribution is subject to the full installed-package CI gate.
+**Status:** Experimental preview: Linux x64/ARM64, Windows x64 and macOS x64/ARM64 (0.1.8 candidate). Not production-ready. Distribution requires the full native and installed-package CI gates on every advertised RID.
 
 ## Requirements
 
 - Linux x64 or ARM64 with glibc 2.39 or later (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
 - Windows x64 on a local fixed drive (Windows Server 2022 is the CI reference). Windows preview path roots are limited to 700 UTF-8 bytes; no UNC/reparse-point database directories.
+- macOS 13.0+ on native Apple Silicon or Intel (macOS 15 is the CI reference). Local filesystem, 700 UTF-8-byte path limit; no arbitrary native extensions or parallel backend workers. Ordinary ad-hoc signed hosts are tested, not hardened/notarized app bundles.
 - .NET 10, regular JIT by default; Native AOT is optional. On Linux install the system zlib shared library (`zlib1g` on Ubuntu).
-- Run as an unprivileged user with a writable data directory. macOS, Windows ARM64, musl, arbitrary native extensions and single-file packaging are not supported by this candidate.
+- Run as an unprivileged user with a writable data directory. Windows ARM64, musl, arbitrary native extensions and single-file packaging are not supported by this candidate.
 
 ## Install
 
@@ -19,7 +20,7 @@ Once the package is published on [NuGet](https://www.nuget.org/packages/PgInline
 dotnet add package PgInline
 ```
 
-See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes native Linux x64, Linux ARM64 and Windows x64 engines, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
+See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes native Linux x64, Linux ARM64, Windows x64, macOS Intel x64 and macOS ARM64 engines, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
 
 ## Quick start
 
@@ -116,7 +117,7 @@ The package ships the pinned pgvector 0.8.2 extension, including HNSW and IVFFla
 
 ## Native AOT validation (0.1.8 development)
 
-The release candidate runs the same managed regression suite against the actual multi-RID NuGet package published as a Native AOT executable for Linux x64 and ARM64. JIT remains the default. Native AOT support is conditional on the corresponding CI execution gate; no Windows/macOS or Nextorm parity claim is made by this increment. See [runtime and regression validation](docs/runtime-validation.md).
+The release candidate requires native execution of the installed multi-RID NuGet package under JIT and Native AOT on Linux x64/ARM64, Windows x64, and macOS x64/ARM64. JIT remains the default. Each architecture must pass its own CI gate. This does not establish Nextorm provider parity. See [runtime and regression validation](docs/runtime-validation.md).
 
 ## Current limitations
 
@@ -132,9 +133,10 @@ See the [native source build](https://github.com/AlexeyShirshov/pginline/blob/ma
 bash scripts/build-native-linux.sh artifacts/native-local
 bash scripts/smoke-linux.sh artifacts/native-local
 # On a packaging host, collect the tested package/ directory from each real RID runner
-# under artifacts/combined/linux-x64 and artifacts/combined/linux-arm64.
-bash scripts/pack-linux.sh artifacts/combined 0.1.7 artifacts/nupkgs
-bash scripts/smoke-nuget-linux.sh artifacts/nupkgs 0.1.7
+# under artifacts/combined/<rid> for linux-x64, linux-arm64, win-x64,
+# osx-x64 and osx-arm64. The historical pack-linux.sh name is retained.
+bash scripts/pack-linux.sh artifacts/combined 0.1.8 artifacts/nupkgs
+bash scripts/smoke-nuget-linux.sh artifacts/nupkgs 0.1.8
 ```
 
 ## License

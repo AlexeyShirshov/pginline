@@ -50,3 +50,7 @@ macOS and Windows do not share the Linux CLONE_FILES isolation mechanism. A corr
 ## Nextorm boundary
 
 The standalone provider remains free of Npgsql/ADO.NET. Nextorm #461 must establish its provider-native execution seam, and #462 must implement and exercise nextorm.pginline on that seam. The current pinned inventory remains a living acceptance contract, not evidence that existing Nextorm LINQ, query planning, materialization and provider tests work through PgInline. Keep #21 and #22 open until actual integration and the agreed platform coverage are verified.
+
+## Five-RID release candidate
+
+The platform-specific ports now have a common ABI 8 and explicit staged package gates for Linux x64/ARM64, Windows x64, and macOS x64/ARM64. The macOS gate uses a thin signed dylib, static PL/pgSQL and pgvector, native resource ownership adapters, private in-process seed bootstrap, and actual JIT source crash-recovery tests. Clean installed macOS package JIT and Native AOT run the shared parameter, complex type, lifecycle, COPY/vector and version-gate tests with strict warning handling. The final release is conditional on every required job passing. The historical remaining-port table above describes the original requirements rather than a claim that those implementations are still absent. Windows ARM64, arbitrary extension loading, hardened app bundle signing, physical power loss and actual Nextorm integration are outside the verified preview scope.

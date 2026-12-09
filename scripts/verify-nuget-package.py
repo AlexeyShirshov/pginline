@@ -1,4 +1,4 @@
-"""Verify the exact Linux x64, Linux ARM64 and Windows x64 release payload before NuGet deployment."""
+"""Verify the exact five-RID Linux, Windows and macOS release payload before NuGet deployment."""
 import argparse
 import hashlib
 import io
@@ -6,6 +6,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -45,11 +46,13 @@ def verify_seed(package, path, major):
         require(seed.testzip() is None, "Template CRC verification failed.")
 
 
-RIDS = {"linux-x64": 62, "linux-arm64": 183, "win-x64": 0x8664}
+RIDS = {"linux-x64": 62, "linux-arm64": 183, "win-x64": 0x8664,
+        "osx-x64": 0x01000007, "osx-arm64": 0x0100000C}
 
 
 def native_path(rid):
-    return f"runtimes/{rid}/native/" + ("pginline_native.dll" if rid == "win-x64" else "libpginline.so")
+    name = "pginline_native.dll" if rid == "win-x64" else "libpginline.dylib" if rid.startswith("osx-") else "libpginline.so"
+    return f"runtimes/{rid}/native/{name}"
 
 
 def verify_publish_names(native, managed):
@@ -84,12 +87,61 @@ def verify_elf(package, path, machine):
             f"Wrong ELF architecture or file type: {path}")
 
 
+def verify_macho_data(data, path, machine):
+    # Thin little-endian MH_MAGIC_64 + exact CPU + MH_DYLIB. Reject a
+    # universal binary in a per-RID slot and executable/bundle impostors.
+    require(len(data) >= 32, f"Truncated Mach-O header: {path}")
+    magic, cpu, subtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<8I", data)
+    require(magic == 0xfeedfacf and cpu == machine and filetype == 6,
+            f"Wrong Mach-O architecture or file type: {path}")
+    require(ncmds > 0 and ncmds <= sizeofcmds // 8 and sizeofcmds <= len(data) - 32,
+            f"Invalid Mach-O load commands: {path}")
+    offset, end = 32, 32 + sizeofcmds
+    identity = None
+    minimum = None
+    signature = False
+    for _ in range(ncmds):
+        require(offset + 8 <= end, f"Truncated Mach-O load command: {path}")
+        cmd, size = struct.unpack_from("<2I", data, offset)
+        require(size >= 8 and size % 8 == 0 and size <= end - offset,
+                f"Invalid Mach-O command length: {path}")
+        if cmd == 0x0d:  # LC_ID_DYLIB
+            require(size >= 24 and identity is None, f"Invalid Mach-O dylib ID: {path}")
+            name_offset = struct.unpack_from("<I", data, offset + 8)[0]
+            require(24 <= name_offset < size, f"Invalid Mach-O dylib name offset: {path}")
+            name = data[offset + name_offset:offset + size]
+            require(b"\0" in name, f"Unterminated Mach-O dylib name: {path}")
+            identity = name.split(b"\0", 1)[0]
+        elif cmd == 0x32:  # LC_BUILD_VERSION
+            require(size >= 24 and minimum is None, f"Invalid Mach-O build version: {path}")
+            platform, minimum = struct.unpack_from("<2I", data, offset + 8)
+            require(platform == 1, f"Mach-O is not a macOS binary: {path}")
+        elif cmd == 0x24:  # LC_VERSION_MIN_MACOSX
+            require(size >= 16 and minimum is None, f"Invalid Mach-O minimum version: {path}")
+            minimum = struct.unpack_from("<I", data, offset + 8)[0]
+        elif cmd == 0x1d:  # LC_CODE_SIGNATURE
+            require(size >= 16 and not signature, f"Invalid Mach-O signature command: {path}")
+            start, length = struct.unpack_from("<2I", data, offset + 8)
+            require(start >= end and length > 0 and start <= len(data) and length <= len(data) - start,
+                    f"Missing Mach-O signature data: {path}")
+            signature = True
+        offset += size
+    require(offset == end and identity == b"@rpath/libpginline.dylib" and
+            minimum is not None and 0 < minimum <= (13 << 16) and signature,
+            f"Wrong Mach-O install name, minimum OS or signature: {path}")
+
+
+def verify_macho(package, path, machine):
+    verify_macho_data(package.read(path), path, machine)
+
+
 def verify_rid(package, names, rid, machine):
     prefix = f"pginline-runtime/{rid}/"
     native = native_path(rid)
     windows = rid == "win-x64"
-    plpgsql = "plpgsql" if windows else "plpgsql.so"
-    vector = "vector" if windows else "vector.so"
+    macos = rid.startswith("osx-")
+    plpgsql = "plpgsql" if windows else "plpgsql.dylib" if macos else "plpgsql.so"
+    vector = "vector" if windows else "vector.dylib" if macos else "vector.so"
     notice = f"notices/{rid}/"
     required = {
         native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
@@ -108,6 +160,7 @@ def verify_rid(package, names, rid, machine):
     require(manifest["schema"] == 1 and manifest["rid"] == rid
             and manifest["abi"] == 8 and manifest["postgresql"] == "17.5"
             and (manifest.get("windows_experimental") is True if windows
+                 else manifest.get("macos_min") == "13.0" if macos
                  else manifest.get("glibc_min") == "2.39"),
             f"Publication blocked: incompatible {rid} runtime manifest.")
     require(digest(package, native) == manifest["native_sha256"],
@@ -131,6 +184,17 @@ def verify_rid(package, names, rid, machine):
                 "Missing Windows PE/toolchain provenance.")
         require(any(name.startswith(notice + "toolchain/") and name.endswith("/COPYING.RUNTIME") for name in names),
                 "Missing GCC Runtime Library Exception.")
+    elif macos:
+        verify_macho(package, native, machine)
+        require(package.read(prefix + "lib/postgresql/" + plpgsql) ==
+                b"PgInline static PL/pgSQL; linked into libpginline.dylib, not an executable module.\n",
+                "Unexpected executable PL/pgSQL payload in macOS runtime.")
+        require(package.read(prefix + "lib/postgresql/" + vector) ==
+                b"PgInline static pgvector 0.8.2 locator\n",
+                "Unexpected executable pgvector payload in macOS runtime.")
+        require({notice + "macos-dependencies.txt", notice + "macos-exports.txt",
+                 notice + "macos-load-commands.txt", notice + "macos-signature.txt"} <= names,
+                "Missing Darwin link/signature provenance.")
     else:
         for binary in (native, prefix + "lib/postgresql/" + plpgsql, prefix + "lib/postgresql/" + vector):
             verify_elf(package, binary, machine)
@@ -175,7 +239,7 @@ def main():
                             and not any(name.startswith(f"{prefix}{rid}/") for rid in RIDS)
                             for name in names), f"Unexpected RID in {prefix}")
         if args.release:
-            require(native_names == expected_native, "Publication blocked: all three native RIDs are required.")
+            require(native_names == expected_native, "Publication blocked: all five native RIDs are required.")
             require({"buildTransitive/PgInline.targets", "THIRD-PARTY-NOTICES.txt", "build-info.txt"} <= names,
                     "Publication blocked: missing root package metadata.")
             for rid, machine in RIDS.items():

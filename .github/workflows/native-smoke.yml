@@ -39,7 +39,7 @@ jobs:
           run=false
           while IFS= read -r -d '' path; do
             case "$path" in
-              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/linux-rid.sh|scripts/build-native-*|scripts/build-pgvector-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-aot-smoke.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml|.github/workflows/native-candidate.yml|.github/workflows/release-milestone.yml|.github/workflows/publish-nuget.yml)
+              src/*|native/*|tests/*|*.sln|*.slnx|Directory.Build.*|Directory.Packages.props|global.json|NuGet.Config|nuget.config|.editorconfig|.gitmodules|LICENSE|scripts/linux-rid.sh|scripts/build-native-*|scripts/build-pgvector-*|scripts/stage-runtime-*|scripts/create-runtime-manifest.py|scripts/create-seed-archive.py|scripts/generate-vector-registry.py|scripts/route-macos-archive.py|scripts/route-windows-archive.py|scripts/tests/*|scripts/audit-bootstrap-source.py|scripts/pack-*|scripts/smoke-*|scripts/compare-host-fds.py|scripts/verify-host-trace.py|scripts/verify-aot-smoke.py|scripts/verify-parity.py|scripts/verify-nuget-package.py|buildTransitive/*|README.md|docs/parity-matrix.json|.github/workflows/native-smoke.yml|.github/workflows/native-candidate.yml|.github/workflows/release-milestone.yml|.github/workflows/publish-nuget.yml)
                 run=true
                 break
                 ;;
@@ -56,7 +56,9 @@ jobs:
     uses: ./.github/workflows/native-candidate.yml
     with:
       commit: ${{ github.sha }}
-      version: 0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
+      # A failed consumer may be retried against the existing immutable
+      # ci-nupkg. run_attempt changes on retry; run_id does not.
+      version: 0.0.0-ci.${{ github.run_id }}
       artifact_prefix: ci
 
   # Preserve the existing required status check; now both RID tests must pass.
