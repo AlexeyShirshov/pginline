@@ -10,7 +10,8 @@ internal static class ClusterSeedArchive
 
     private static void CreateDirectory(string path)
     {
-        if (OperatingSystem.IsLinux()) Directory.CreateDirectory(path, DirectoryMode);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            Directory.CreateDirectory(path, DirectoryMode);
         else Directory.CreateDirectory(path);
     }
 
@@ -18,7 +19,7 @@ internal static class ClusterSeedArchive
     {
         using var archive = ZipFile.OpenRead(seed);
         long total = 0;
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var entry in archive.Entries)
         {
             bool directory = entry.FullName.EndsWith('/');
@@ -44,6 +45,8 @@ internal static class ClusterSeedArchive
             CreateDirectory(Path.GetDirectoryName(destination)!);
             using var input = entry.Open();
             using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                File.SetUnixFileMode(destination, FileMode0600);
             // Enforce actual decompressed size as well as advertised metadata.
             byte[] buffer = new byte[81920];
             long remaining = entry.Length;
@@ -56,7 +59,6 @@ internal static class ClusterSeedArchive
             }
             if (input.ReadByte() != -1)
                 throw new InvalidDataException("PostgreSQL seed entry is larger than advertised.");
-            if (OperatingSystem.IsLinux()) File.SetUnixFileMode(destination, FileMode0600);
             output.Flush(flushToDisk: true);
         }
         if (File.ReadAllText(Path.Combine(staging, "PG_VERSION")).Trim() != RuntimePackage.MajorVersion ||

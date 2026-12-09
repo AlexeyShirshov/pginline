@@ -8,6 +8,9 @@ on:
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/route-macos-archive.py'
+      - 'scripts/create-seed-archive.py'
+      - 'src/PgInline/**'
+      - 'tests/PgInline.MacOSSmoke/**'
       - '.github/workflows/macos-port.yml'
   push:
     branches: [main]
@@ -17,6 +20,9 @@ on:
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
       - 'scripts/route-macos-archive.py'
+      - 'scripts/create-seed-archive.py'
+      - 'src/PgInline/**'
+      - 'tests/PgInline.MacOSSmoke/**'
       - '.github/workflows/macos-port.yml'
   workflow_dispatch:
 
@@ -45,7 +51,7 @@ jobs:
         run: |
           bash -n scripts/build-native-macos-port.sh
           bash -n scripts/smoke-macos-port.sh
-          python3 -m py_compile scripts/route-macos-archive.py
+          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py
       - name: Install native parser build tools
         shell: bash
         run: |
@@ -78,6 +84,27 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/smoke-macos-port.sh artifacts/macos-port 2>&1 | tee artifacts/macos-smoke.log
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Managed JIT in-process bootstrap, SQL and reopen
+        shell: bash
+        env:
+          PGINLINE_NATIVE_PATH: ${{ github.workspace }}/artifacts/macos-port/bridge/libpginline.dylib
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
+          data="$RUNNER_TEMP/pginline-managed-jit-cluster"
+          rm -rf -- "$data" "$data-nonempty" "$data-incompatible" "$data-symlink" "$data-missing-target"
+          dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
+          dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- write "$data" "$runtime" | tee artifacts/macos-port/managed-jit-write.log
+          dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- read "$data" "$runtime" | tee artifacts/macos-port/managed-jit-read.log
+          write_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-write.log)"
+          read_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-read.log)"
+          [[ -n "$write_id" && "$write_id" == "$read_id" ]]
+          "$runtime/bin/pg_controldata" "$data" > artifacts/macos-port/managed-jit-control.log
+          grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' artifacts/macos-port/managed-jit-control.log
+          echo "PASS: macos-managed-jit-write-reopen"
       - name: Upload port evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
