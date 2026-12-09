@@ -75,6 +75,9 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$platform" -c "$platform/darwin_environment.c" -o "$output/darwin_environment.o"
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$platform" -c "$platform/darwin_signals.c" -o "$output/darwin_signals.o"
+clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
+    -I"$engine/build/src/include" -I"$platform" \
+    -c "$platform/darwin_process.c" -o "$output/darwin_process.o"
 # Reuse PostgreSQL's own licensed getopt implementation with private globals.
 # The Darwin configuration provides libc getopt variables, so getopt.c must
 # not define a second copy: our adapter owns those data symbols instead.
@@ -89,12 +92,12 @@ clang -O2 -fPIC -D_DARWIN_C_SOURCE \
 python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
     "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
     --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
-    --extra-adapter "$output/darwin_signals.o" \
+    --extra-adapter "$output/darwin_signals.o" --extra-adapter "$output/darwin_process.o" \
     --objcopy "$objcopy"
 # Dynamic lookup for extensions is acceptable only in this disposable test.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
-    -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
-    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" \
+    -I"$engine/build/src/include" -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
+    "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" "$output/darwin_signals.o" "$output/darwin_process.o" \
     -Wl,-force_load,"$output/libpglite-scoped.a" \
     -Wl,-export_dynamic -lz -pthread -o "$output/macos_engine_probe"
 [[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]

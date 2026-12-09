@@ -32,6 +32,10 @@ OTHER_SIGNAL_NAMES = {"signal", "pthread_kill", "alarm", "ualarm", "sigqueue", "
 # Both verified #65 architectures import mmap, umask and these process APIs.
 # The native pgl_munmap patch introduces the previously missing real munmap.
 MEMORY_PROCESS_NAMES = {"mmap", "munmap", "shm_unlink", "umask", "fork", "waitpid", "setsid", "srandom"}
+# Actual #66 residual imports on both architectures. _exit in C has
+# Mach-O spelling __exit; exit is the native trampoline's fatal fallback.
+IPC_PROCESS_NAMES = {"semget", "semctl", "semop", "openlog", "closelog", "syslog", "popen", "pclose", "_exit"}
+OTHER_IPC_PROCESS_NAMES = {"semtimedop", "sem_open", "sem_close", "sem_unlink", "sem_wait", "sem_post", "sem_init", "sem_destroy", "vsyslog", "setlogmask"}
 OTHER_MEMORY_PROCESS_NAMES = {"mprotect", "mremap", "madvise", "msync", "vfork", "posix_spawn", "posix_spawnp", "execve", "execv", "execvp", "wait", "wait4", "setpgid", "random", "srandomdev"}
 # A new creator/ownership-transfer API must be reviewed before it can
 # bypass the registry. Dynamic modules remain a separate boundary.
@@ -49,7 +53,7 @@ OTHER_PATH_NAMES = {
 }
 VARIANTS = {
     "stat": {"INODE64"}, "lstat": {"INODE64"}, "opendir": {"INODE64"},
-    "realpath": {"DARWIN_EXTSN"}, "readdir": {"INODE64"},
+    "realpath": {"DARWIN_EXTSN"}, "readdir": {"INODE64"}, "syslog": {"DARWIN_EXTSN"},
 }
 
 
@@ -71,9 +75,9 @@ def mapping_for(external, adapter):
     mapping = {}
     for name in sorted(external):
         base, sep, variant = name.removeprefix("_").partition("$")
-        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES | OTHER_SIGNAL_NAMES | OTHER_MEMORY_PROCESS_NAMES:
+        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES | OTHER_SIGNAL_NAMES | OTHER_MEMORY_PROCESS_NAMES | OTHER_IPC_PROCESS_NAMES:
             raise SystemExit(f"Unreviewed pathname reference: {name}")
-        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES:
+        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES:
             continue
         if sep and variant not in VARIANTS.get(base, set()):
             raise SystemExit(f"Unreviewed Darwin pathname ABI: {name}")
@@ -82,7 +86,7 @@ def mapping_for(external, adapter):
             raise SystemExit(f"Missing private pathname adapter: {target}")
         mapping[name] = target
     present = {target.removeprefix(PREFIX) for target in mapping.values()}
-    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES) - present
+    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES | SIGNAL_NAMES | MEMORY_PROCESS_NAMES | IPC_PROCESS_NAMES) - present
     if missing:
         raise SystemExit(f"Expected pathname/resource/environment references absent: {sorted(missing)}")
     return mapping

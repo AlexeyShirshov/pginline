@@ -6,6 +6,8 @@
 #include "darwin_paths.h"
 #include "darwin_environment.h"
 #include "darwin_signals.h"
+#include "darwin_process.h"
+#include <syslog.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -117,6 +119,30 @@ static bool host_permissions_intact(void)
     return ok;
 }
 
+static int host_semaphore = -1;
+static const int host_semaphore_value = 43;
+static void release_host_semaphore(void)
+{
+    if (host_semaphore >= 0) {
+        union semun unused = {.val = 0};
+        (void)semctl(host_semaphore, 0, IPC_RMID, unused);
+        host_semaphore = -1;
+    }
+}
+
+static bool host_semaphore_intact(void)
+{
+    union semun unused = {.val = 0};
+    return host_semaphore < 0 ||
+        semctl(host_semaphore, 0, GETVAL, unused) == host_semaphore_value;
+}
+
+static int contained_exit_probe(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    pginline_darwin_redirect__exit(37);
+}
+
 static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
@@ -147,7 +173,8 @@ static bool host_intact(void)
         *_NSGetArgv() != host_process_argv || *_NSGetEnviron() != host_process_environ ||
         optarg != host_option || optind != 11 || opterr != 0 || optopt != 42 || optreset != 1)
         return false;
-    return ok && host_signals_intact() && (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
+    return ok && host_signals_intact() && host_semaphore_intact() &&
+        (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
         host_stream && fcntl(fileno(host_stream), F_GETFD) >= 0 &&
         host_directory && fcntl(dirfd(host_directory), F_GETFD) >= 0));
 }
@@ -417,6 +444,44 @@ int main(int argc, char **argv)
     require(setitimer(ITIMER_REAL, &host_timer, &saved_timer) == 0 &&
             pthread_sigmask(SIG_SETMASK, NULL, &host_mask) == 0,
             "initialize real caller timer/mask");
+    /* Keep a real kernel semaphore alive beside the private PG sets.
+     * Test cleanup is registered with the host libc, not the archive. */
+    host_semaphore = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+    require(host_semaphore >= 0 && atexit(release_host_semaphore) == 0, "create caller semaphore");
+    union semun host_value = {.val = host_semaphore_value};
+    require(semctl(host_semaphore, 0, SETVAL, host_value) == 0 && host_semaphore_intact(),
+            "initialize caller semaphore");
+    require(pginline_darwin_process_begin() == 0, "initialize private semaphore/process scope");
+    require(pginline_darwin_redirect_semctl(host_semaphore, 0, IPC_RMID, host_value) == -1 &&
+            errno == EINVAL && host_semaphore_intact(), "reject removing caller semaphore");
+    int retained_set = pginline_darwin_redirect_semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+    require(retained_set >= 0 && retained_set != host_semaphore, "private semaphore namespace");
+    union semun value = {.val = 2};
+    require(pginline_darwin_redirect_semctl(retained_set, 0, SETVAL, value) == 0,
+            "private SETVAL");
+    struct sembuf change = {.sem_num = 0, .sem_op = -1, .sem_flg = 0};
+    require(pginline_darwin_redirect_semop(retained_set, &change, 1) == 0 &&
+            pginline_darwin_redirect_semctl(retained_set, 0, GETVAL, value) == 1 &&
+            pginline_darwin_redirect_semctl(retained_set, 0, GETPID, value) == (int)getpid(),
+            "private semaphore acquire/PID");
+    require(pginline_darwin_redirect_semop(retained_set, &change, 1) == 0,
+            "consume final private semaphore count");
+    change.sem_flg = IPC_NOWAIT;
+    require(pginline_darwin_redirect_semop(retained_set, &change, 1) == -1 &&
+            errno == EAGAIN, "private try-lock must not succeed on zero");
+    change.sem_flg = 0;
+    require(pginline_darwin_redirect_semop(retained_set, &change, 1) == -1 &&
+            errno == EDEADLK, "unsupported blocking wait must not hang single owner");
+    change.sem_op = 1;
+    require(pginline_darwin_redirect_semop(retained_set, &change, 1) == 0,
+            "private semaphore release");
+    int keyed = pginline_darwin_redirect_semget((key_t)123456, 1, IPC_CREAT|IPC_EXCL|0600);
+    require(keyed >= 0 && pginline_darwin_redirect_semget((key_t)123456, 1, 0) == keyed &&
+            pginline_darwin_redirect_semget((key_t)123456, 1, IPC_CREAT|IPC_EXCL|0600) == -1 &&
+            errno == EEXIST && pginline_darwin_redirect_semctl(keyed, 0, IPC_RMID, value) == 0 &&
+            pginline_darwin_redirect_semctl(keyed, 0, GETVAL, value) == -1 &&
+            errno == EINVAL, "private key and removal semantics");
+    require(pgl_native_call(contained_exit_probe, 0, NULL) == 37, "contain native _exit in trampoline");
     require(pginline_darwin_signals_begin() == 0, "initialize private signal state");
     require(pginline_darwin_environment_begin() == 0, "initialize private environment/locale");
     require(!pginline_darwin_redirect_getenv("PGUSER"), "host environment leaked into engine");
@@ -447,6 +512,7 @@ int main(int argc, char **argv)
         argv[2], "--single", "-O", "-j",
         "-c", "search_path=public", "-c", "exit_on_error=false",
         "-c", "log_checkpoints=false", "-c", "update_process_title=off",
+        "-c", "log_destination=stderr,syslog",
         "-c", "max_worker_processes=0", "-c", "max_parallel_workers=0",
         "-c", "max_parallel_workers_per_gather=0",
         "-c", "max_parallel_maintenance_workers=0",
@@ -544,6 +610,15 @@ int main(int argc, char **argv)
     pgl_native_setup();
     pginline_interrupt_hook = pginline_darwin_poll_signals;
     pgl_set_system_fn(deny_system);
+    /* The raw upstream fallback must also be private when no callback is
+     * installed. Do not create a process or close a caller-owned stream. */
+    extern FILE *pgl_popen(const char *, const char *);
+    extern int pgl_pclose(FILE *);
+    pgl_set_popen_fn(NULL);
+    pgl_set_pclose_fn(NULL);
+    require(pgl_popen(":", "r") == NULL && errno == EPERM &&
+            pgl_pclose(host_stream) == -1 && errno == EPERM && host_intact(),
+            "upstream program fallback must not use host process services");
     pgl_set_popen_fn(deny_popen);
     pgl_set_pclose_fn(deny_pclose);
     pgl_set_rw_cbs(receive, send_output);
@@ -597,6 +672,7 @@ int main(int argc, char **argv)
     require(atomic_load(&host_alarms) > host_ticks && atomic_load(&host_urgs) == 0 &&
             host_signals_intact(), "engine interfered with real host signals/timer");
     puts("PASS: macos-engine-private-statement-timeout");
+    require(host_semaphore_intact(), "caller semaphore survived real SQL");
     require(pgl_native_call(shutdown_call, 0, NULL) == CALL_OK, "native archive shutdown");
     pginline_interrupt_hook = NULL;
     pginline_darwin_signal_counts signal_stats;
@@ -613,6 +689,23 @@ int main(int argc, char **argv)
            (unsigned long long)signal_stats.actions, (unsigned long long)signal_stats.masks,
            (unsigned long long)signal_stats.arms, (unsigned long long)signal_stats.fires,
            atomic_load(&host_alarms));
+    pginline_darwin_process_counts process_stats;
+    require(pginline_darwin_process_end(&process_stats) == 0 &&
+            process_stats.sets_created > 2 &&
+            process_stats.sets_removed == process_stats.sets_created &&
+            process_stats.sets_cleanup >= 1 && process_stats.operations > 3 &&
+            process_stats.controls > 5 && process_stats.would_block >= 2 &&
+            process_stats.logging > 0 && process_stats.program_denied >= 2 &&
+            process_stats.contained_exits >= 1,
+            "actual private semaphore/process accounting");
+    require(pginline_darwin_redirect_semctl(retained_set, 0, GETVAL, value) == -1 &&
+            errno == EPERM && host_semaphore_intact(), "private cleanup must not remove caller semaphore");
+    printf("Darwin process: sem_sets=%llu removed=%llu cleanup=%llu operations=%llu controls=%llu log=%llu programs_denied=%llu exits=%llu\n",
+           (unsigned long long)process_stats.sets_created, (unsigned long long)process_stats.sets_removed,
+           (unsigned long long)process_stats.sets_cleanup, (unsigned long long)process_stats.operations,
+           (unsigned long long)process_stats.controls, (unsigned long long)process_stats.logging,
+           (unsigned long long)process_stats.program_denied, (unsigned long long)process_stats.contained_exits);
+    puts("PASS: macos-engine-private-semaphores-and-process-services");
     pginline_darwin_path_counts stats;
     atomic_store(&stop_monitor, true);
     require(pthread_join(monitor, NULL) == 0, "join host monitor");
@@ -672,6 +765,8 @@ int main(int argc, char **argv)
     require(setitimer(ITIMER_REAL, &saved_timer, NULL) == 0 &&
             sigaction(SIGALRM, &saved_alarm, NULL) == 0 &&
             sigaction(SIGURG, &saved_urg, NULL) == 0, "restore test host signal state");
+    require(host_semaphore_intact(), "caller semaphore after shutdown");
+    release_host_semaphore();
     puts("PASS: macos-engine-private-paths");
     puts(write ? "PASS: macos-native-archive-write" : "PASS: macos-native-archive-reopen");
     return 0;
