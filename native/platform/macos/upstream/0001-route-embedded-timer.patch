@@ -16,7 +16,7 @@ diff --git a/native/pglite_native.c b/native/pglite_native.c
 +#ifdef __APPLE__
 +    /* Preserve the standalone stub; the private archive rewrites
 +     * the actual embedded libc timer reference. */
-+    extern int is_pglite_active;
++    extern volatile int is_pglite_active;
 +    if (is_pglite_active)
 +        return setitimer(which, (const struct itimerval *)new_value,
 +                         (struct itimerval *)old_value);
