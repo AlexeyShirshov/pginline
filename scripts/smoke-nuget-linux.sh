@@ -58,9 +58,11 @@ for dir in "$fixture/built app" "$fixture/portable publish"; do
         test -f "$dir/pginline-runtime/$rid/pginline-manifest.json"
         test -f "$dir/runtimes/$rid/native/libpginline.so"
     done
+    test -f "$dir/pginline-runtime/win-x64/pginline-manifest.json"
+    test -f "$dir/runtimes/win-x64/native/pginline_native.dll"
 done
 test -f "$fixture/rid publish/libpginline.so"
-for rid in linux-x64 linux-arm64; do
+for rid in linux-x64 linux-arm64 win-x64; do
     if [[ "$rid" != "$PGINLINE_RID" ]]; then
         test ! -e "$fixture/rid publish/pginline-runtime/$rid"
     fi

@@ -16,10 +16,8 @@ internal static unsafe partial class NativeMethods
     private static readonly Lazy<nint> s_library = new(() =>
     {
         string path = RuntimePackage.ResolveNativeLibrary();
-#if PGINLINE_EXPERIMENTAL_WINDOWS
         if (OperatingSystem.IsWindows())
             return NativeLibrary.Load(ClusterBootstrapWindows.ExtendedPath(path));
-#endif
         return NativeLibrary.Load(path);
     });
 
