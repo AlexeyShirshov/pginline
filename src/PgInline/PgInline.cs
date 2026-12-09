@@ -47,10 +47,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             var runtimePath = RuntimePackage.Resolve(runtimeDirectory);
             if (OperatingSystem.IsLinux())
                 ClusterBootstrap.EnsureInitialized(dataPath, runtimePath);
-#if PGINLINE_EXPERIMENTAL_WINDOWS
             else if (OperatingSystem.IsWindows())
                 ClusterBootstrapWindows.EnsureInitialized(dataPath, runtimePath);
-#endif
             else
                 throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
             // Argument/preparation failures do not consume the native lifetime.

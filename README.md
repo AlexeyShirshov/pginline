@@ -2,13 +2,14 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental Linux x64 and ARM64 preview (0.1.7). Not production-ready.
+**Status:** Experimental preview: Linux x64/ARM64 and Windows x64 (0.1.8 candidate). Not production-ready. Windows distribution is subject to the full installed-package CI gate.
 
 ## Requirements
 
 - Linux x64 or ARM64 with glibc 2.39 or later (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
-- .NET 10, regular JIT execution. Install the system zlib shared library (`zlib1g` on Ubuntu).
-- Run as an unprivileged user with a writable data directory. Windows, macOS, musl, Native AOT, arbitrary extensions and single-file packaging are not validated.
+- Windows x64 on a local fixed drive (Windows Server 2022 is the CI reference). Windows preview path roots are limited to 700 UTF-8 bytes; no UNC/reparse-point database directories.
+- .NET 10, regular JIT by default; Native AOT is optional. On Linux install the system zlib shared library (`zlib1g` on Ubuntu).
+- Run as an unprivileged user with a writable data directory. macOS, Windows ARM64, musl, arbitrary native extensions and single-file packaging are not supported by this candidate.
 
 ## Install
 
@@ -18,7 +19,7 @@ Once the package is published on [NuGet](https://www.nuget.org/packages/PgInline
 dotnet add package PgInline
 ```
 
-See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes both native Linux x64 and ARM64 engines, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
+See the [GitHub releases](https://github.com/AlexeyShirshov/pginline/releases) for exact versions and update commands. The package includes native Linux x64, Linux ARM64 and Windows x64 engines, PostgreSQL runtime resources, the clean cluster template and third-party notices. No native compiler or PostgreSQL installation is required by the consumer.
 
 ## Quick start
 

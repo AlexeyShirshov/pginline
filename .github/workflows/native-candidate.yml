@@ -24,6 +24,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       multi: ${{ steps.matrix.outputs.multi }}
       aot: ${{ steps.matrix.outputs.aot }}
+      windows: ${{ steps.matrix.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,6 +41,11 @@ jobs:
             echo 'aot=true' >> "$GITHUB_OUTPUT"
           else
             echo 'aot=false' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f scripts/stage-runtime-windows-package.sh ]]; then
+            echo 'windows=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'windows=false' >> "$GITHUB_OUTPUT"
           fi
           if [[ -f scripts/pack-linux.sh ]]; then
             echo 'multi=true' >> "$GITHUB_OUTPUT"
@@ -126,9 +132,58 @@ jobs:
             ${{ runner.temp }}/pginline-candidate/*.nupkg
           if-no-files-found: warn
 
+  windows-build:
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    env:
+      VERIFIED_COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Preserve source patch line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          pacboy: toolchain:p zlib:p
+          install: bison flex make perl git diffutils python
+      - name: Build and test the native Windows source
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          mkdir -p artifacts
+          bash scripts/build-native-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-build.log
+          bash scripts/smoke-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-smoke.log
+          bash scripts/stage-runtime-windows-dev.sh artifacts/windows-port
+          bash scripts/stage-runtime-windows-package.sh artifacts/windows-port
+          tar -C artifacts/windows-port/package -czf artifacts/stage.tar.gz .
+      - name: Upload exact Windows native staging payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-stage-win-x64
+          path: artifacts/stage.tar.gz
+          if-no-files-found: error
+      - name: Upload Windows native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-native-evidence-win-x64
+          path: |
+            artifacts/windows-build.log
+            artifacts/windows-smoke.log
+            artifacts/windows-port/*.log
+            artifacts/windows-port/build-info.txt
+          if-no-files-found: warn
+
   package:
-    needs: [plan, build]
-    if: needs.plan.outputs.multi == 'true'
+    needs: [plan, build, windows-build]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.multi == 'true' && (needs.windows-build.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.windows-build.result == 'skipped'))"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -149,12 +204,15 @@ jobs:
           PREFIX: ${{ inputs.artifact_prefix }}
           PACKAGE_VERSION: ${{ inputs.version }}
           VERIFIED_COMMIT: ${{ inputs.commit }}
+          WINDOWS: ${{ needs.plan.outputs.windows }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
           python3 scripts/smoke-package-layout.py
-          for rid in linux-x64 linux-arm64; do
+          rids=(linux-x64 linux-arm64)
+          if [[ "$WINDOWS" == true ]]; then rids+=(win-x64); fi
+          for rid in "${rids[@]}"; do
             mkdir -p "$RUNNER_TEMP/combined/$rid"
             tar -xzf "$RUNNER_TEMP/stages/$PREFIX-stage-$rid/stage.tar.gz" -C "$RUNNER_TEMP/combined/$rid"
           done
@@ -257,4 +315,35 @@ jobs:
             ${{ runner.temp }}/pginline-aot.*/**/*.log
             ${{ runner.temp }}/pginline-aot.*/**/*.trace
             ${{ runner.temp }}/pginline-aot.*/reference.jsonl
+          if-no-files-found: warn
+
+  windows-consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.windows == 'true' && needs.package.result == 'success'
+    name: Installed package (win-x64 JIT and Native AOT)
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Install and execute the same immutable candidate without MSYS2
+        shell: pwsh
+        run: ./scripts/smoke-nuget-windows.ps1 -Packages artifacts/nupkgs -Version $env:PACKAGE_VERSION
+      - name: Upload installed Windows consumer evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-win-x64
+          path: ${{ runner.temp }}/pginline-win-consumer-*/*.log
           if-no-files-found: warn

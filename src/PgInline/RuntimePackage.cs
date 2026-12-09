@@ -21,19 +21,23 @@ internal static partial class RuntimePackage
 
     private static string DetectRid()
     {
-#if PGINLINE_EXPERIMENTAL_WINDOWS
         if (OperatingSystem.IsWindows())
         {
-            if (RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-                Environment.GetEnvironmentVariable("PGINLINE_EXPERIMENTAL_WINDOWS") != "1" ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH")) ||
-                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")))
-                throw new PlatformNotSupportedException("Experimental Windows requires x64, explicit native/runtime development paths and opt-in.");
+            if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+                throw new PlatformNotSupportedException("PgInline Windows requires a native x64 process.");
+            bool hasDevelopmentOverride =
+                Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is not null ||
+                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is not null ||
+                Environment.GetEnvironmentVariable("PGINLINE_EXPERIMENTAL_WINDOWS") is not null;
+            if (hasDevelopmentOverride &&
+                (Environment.GetEnvironmentVariable("PGINLINE_EXPERIMENTAL_WINDOWS") != "1" ||
+                 string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH")) ||
+                 string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH"))))
+                throw new PlatformNotSupportedException("Windows development overrides require both explicit paths and opt-in.");
             return "win-x64";
         }
-#endif
         if (!OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException("This PgInline release requires Linux with glibc.");
+            throw new PlatformNotSupportedException("PgInline supports Linux with glibc and Windows x64.");
         string rid = RuntimeInformation.ProcessArchitecture switch
         {
             Architecture.X64 => "linux-x64",
@@ -68,7 +72,6 @@ internal static partial class RuntimePackage
         if (!string.IsNullOrEmpty(developmentPath))
         {
             string path = Path.GetFullPath(developmentPath);
-#if PGINLINE_EXPERIMENTAL_WINDOWS
             if (OperatingSystem.IsWindows())
             {
                 ClusterBootstrapWindows.ValidateLocalPath(path);
@@ -83,10 +86,10 @@ internal static partial class RuntimePackage
                     developmentManifest.RootElement.GetProperty("native_sha256").GetString(), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Experimental Windows native library hash mismatch.");
             }
-#endif
             return path;
         }
 
+        if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(PackagedRuntime);
         string manifest = Path.Combine(PackagedRuntime, ManifestName);
         if (!File.Exists(manifest))
             throw new InvalidDataException($"Missing PgInline runtime manifest for {CurrentRid}.");
@@ -102,6 +105,7 @@ internal static partial class RuntimePackage
         foreach (string candidate in candidates)
         {
             if (!File.Exists(candidate)) continue;
+            if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(candidate);
             if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException($"Linked native PgInline library: {candidate}.");
             using var input = File.OpenRead(candidate);
@@ -128,9 +132,7 @@ internal static partial class RuntimePackage
         var developmentOverride = runtimeDirectory ??
             Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
         var path = Path.GetFullPath(developmentOverride ?? PackagedRuntime);
-#if PGINLINE_EXPERIMENTAL_WINDOWS
         if (OperatingSystem.IsWindows()) ClusterBootstrapWindows.ValidateLocalPath(path);
-#endif
 
         if (path.Contains('\0'))
             throw new ArgumentException("Runtime directory contains a NUL character.", nameof(runtimeDirectory));

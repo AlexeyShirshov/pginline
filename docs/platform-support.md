@@ -13,3 +13,7 @@ Windows and macOS do not offer the Linux private descriptor table and working-di
 ## 0.1.8 increment and port acceptance
 
 The Linux Native AOT gate is being added independently of the remaining ports. Windows and macOS must pass the same native engine and installed-package tests on real runners before their RID payloads can be added. See [runtime validation](runtime-validation.md#remaining-platform-ports). Do not use a successful ABI-only probe, a Linux compatibility layer, or an emulated package as evidence of platform completion.
+
+## 0.1.8 Windows x64 package candidate
+
+The candidate contains win-x64 alongside both Linux RIDs. Actual installed-package JIT/AOT, source-native tests and cross-runtime persistence are required on Windows Server 2022. Windows uses local fixed-drive paths, a conservative 700-byte UTF-8 root bound, private handles/CRT state and statically linked reviewed PL/pgSQL/pgvector. See [Windows port](windows-port.md) for its preview limits. macOS and Windows ARM64 remain unsupported. No candidate platform is declared verified until CI passes.

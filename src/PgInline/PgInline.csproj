@@ -6,7 +6,7 @@
     <PackageId>PgInline</PackageId>
     <Authors>Alexey Shirshov</Authors>
     <Description>Native in-process PostgreSQL for .NET.</Description>
-    <PackageTags>postgresql;embedded;database;dotnet;linux-x64;linux-arm64</PackageTags>
+    <PackageTags>postgresql;embedded;database;dotnet;linux-x64;linux-arm64;win-x64</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/AlexeyShirshov/pginline</PackageProjectUrl>
@@ -31,15 +31,20 @@
     <None Include="$(PgInlinePackageRoot)/linux-arm64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/linux-arm64/" />
     <None Include="$(PgInlinePackageRoot)/linux-arm64/notices/**/*" Pack="true" PackagePath="notices/linux-arm64/" />
     <None Include="$(PgInlinePackageRoot)/linux-arm64/build-info.txt" Pack="true" PackagePath="notices/linux-arm64/build-info.txt" />
+    <None Include="$(PgInlinePackageRoot)/win-x64/native/pginline.dll" Pack="true" PackagePath="runtimes/win-x64/native/pginline.dll" />
+    <None Include="$(PgInlinePackageRoot)/win-x64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/win-x64/" />
+    <None Include="$(PgInlinePackageRoot)/win-x64/notices/**/*" Pack="true" PackagePath="notices/win-x64/" />
+    <None Include="$(PgInlinePackageRoot)/win-x64/build-info.txt" Pack="true" PackagePath="notices/win-x64/build-info.txt" />
     <None Include="$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />
     <None Include="$(PgInlinePackageRoot)/build-info.txt" Pack="true" PackagePath="/" />
     <None Include="../../buildTransitive/PgInline.targets" Pack="true" PackagePath="buildTransitive/PgInline.targets" />
   </ItemGroup>
   <Target Name="RequirePgInlineNativePayload" BeforeTargets="GenerateNuspec">
     <Error Condition="'$(PgInlineExperimentalWindows)' == 'true'" Text="The experimental Windows development build must not be packed or published." />
-    <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build both matching Linux native runtimes and use scripts/pack-linux.sh. Managed-only packages are not supported." />
+    <Error Condition="'$(PgInlinePackageRoot)' == ''" Text="Build all three matching native runtimes and use scripts/pack-linux.sh. Managed-only packages are not supported." />
     <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-x64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-x64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-x64/build-info.txt')" Text="The PgInline linux-x64 staging directory is incomplete." />
     <Error Condition="!Exists('$(PgInlinePackageRoot)/linux-arm64/native/libpginline.so') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/linux-arm64/build-info.txt')" Text="The PgInline linux-arm64 staging directory is incomplete." />
+    <Error Condition="!Exists('$(PgInlinePackageRoot)/win-x64/native/pginline.dll') Or !Exists('$(PgInlinePackageRoot)/win-x64/runtime/pginline-manifest.json') Or !Exists('$(PgInlinePackageRoot)/win-x64/runtime/pginline-template.zip') Or !Exists('$(PgInlinePackageRoot)/win-x64/build-info.txt')" Text="The PgInline win-x64 staging directory is incomplete." />
     <Error Condition="!Exists('$(PgInlinePackageRoot)/THIRD-PARTY-NOTICES.txt') Or !Exists('$(PgInlinePackageRoot)/build-info.txt')" Text="Missing combined package notices or build provenance." />
   </Target>
 </Project>

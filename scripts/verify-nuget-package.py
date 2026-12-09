@@ -1,4 +1,4 @@
-"""Verify the exact Linux x64 and ARM64 release payload before NuGet deployment."""
+"""Verify the exact Linux x64, Linux ARM64 and Windows x64 release payload before NuGet deployment."""
 import argparse
 import hashlib
 import io
@@ -45,7 +45,25 @@ def verify_seed(package, path, major):
         require(seed.testzip() is None, "Template CRC verification failed.")
 
 
-RIDS = {"linux-x64": 62, "linux-arm64": 183}
+RIDS = {"linux-x64": 62, "linux-arm64": 183, "win-x64": 0x8664}
+
+
+def native_path(rid):
+    return f"runtimes/{rid}/native/" + ("pginline.dll" if rid == "win-x64" else "libpginline.so")
+
+
+def verify_pe(package, path, machine):
+    with package.open(path) as stream:
+        data = stream.read()
+    require(len(data) >= 64 and data[:2] == b"MZ", f"Missing DOS header: {path}")
+    offset = int.from_bytes(data[60:64], "little")
+    require(offset >= 64 and offset + 26 <= len(data)
+            and data[offset:offset+4] == b"PE\\0\\0"
+            and int.from_bytes(data[offset+4:offset+6], "little") == machine
+            and int.from_bytes(data[offset+24:offset+26], "little") == 0x20b
+            and int.from_bytes(data[offset+22:offset+24], "little") & 0x2000,
+            f"Wrong PE architecture or DLL type: {path}")
+
 
 
 def verify_elf(package, path, machine):
@@ -59,12 +77,15 @@ def verify_elf(package, path, machine):
 
 def verify_rid(package, names, rid, machine):
     prefix = f"pginline-runtime/{rid}/"
-    native = f"runtimes/{rid}/native/libpginline.so"
+    native = native_path(rid)
+    windows = rid == "win-x64"
+    plpgsql = "plpgsql.dll" if windows else "plpgsql.so"
+    vector = "vector" if windows else "vector.so"
     notice = f"notices/{rid}/"
     required = {
         native, prefix + "pginline-manifest.json", prefix + "pginline-template.zip",
         prefix + "share/postgresql/postgres.bki",
-        prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so",
+        prefix + "lib/postgresql/" + plpgsql, prefix + "lib/postgresql/" + vector,
         prefix + "share/postgresql/extension/vector.control",
         prefix + "share/postgresql/extension/vector--0.8.2.sql",
         notice + "pgvector-LICENSE", notice + "upstream.lock",
@@ -77,7 +98,8 @@ def verify_rid(package, names, rid, machine):
     manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
     require(manifest["schema"] == 1 and manifest["rid"] == rid
             and manifest["abi"] == 8 and manifest["postgresql"] == "17.5"
-            and manifest["glibc_min"] == "2.39",
+            and (manifest.get("windows_experimental") is True if windows
+                 else manifest.get("glibc_min") == "2.39"),
             f"Publication blocked: incompatible {rid} runtime manifest.")
     require(digest(package, native) == manifest["native_sha256"],
             f"Publication blocked: {rid} native engine checksum mismatch.")
@@ -88,8 +110,19 @@ def verify_rid(package, names, rid, machine):
         require(safe_path(relative) and re.fullmatch(r"[a-f0-9]{64}", expected)
                 and digest(package, prefix + relative) == expected,
                 f"Publication blocked: invalid {rid} runtime file {relative}.")
-    for binary in (native, prefix + "lib/postgresql/plpgsql.so", prefix + "lib/postgresql/vector.so"):
-        verify_elf(package, binary, machine)
+    if windows:
+        verify_pe(package, native, machine)
+        require(package.read(prefix + "lib/postgresql/" + plpgsql).startswith(b"PgInline static PL/pgSQL"),
+                "Unexpected executable PL/pgSQL payload in Windows runtime.")
+        require(package.read(prefix + "lib/postgresql/" + vector).startswith(b"PgInline static pgvector"),
+                "Unexpected executable pgvector payload in Windows runtime.")
+        require({notice + "windows-pe-imports.txt", notice + "toolchain-licenses.txt"} <= names,
+                "Missing Windows PE/toolchain provenance.")
+        require(any(name.startswith(notice + "toolchain/") and name.endswith("/COPYING.RUNTIME") for name in names),
+                "Missing GCC Runtime Library Exception.")
+    else:
+        for binary in (native, prefix + "lib/postgresql/" + plpgsql, prefix + "lib/postgresql/" + vector):
+            verify_elf(package, binary, machine)
     require(f"RID={rid}" in package.read(notice + "build-info.txt").decode("utf-8").splitlines(),
             f"Missing {rid} native build provenance.")
     verify_seed(package, prefix + "pginline-template.zip", "17")
@@ -121,19 +154,19 @@ def main():
         require("README.md" in names and "LICENSE" in names, "Missing README or LICENSE.")
         require("lib/net10.0/PgInline.dll" in names, "Missing managed provider assembly.")
         native_names = {name for name in names if name.startswith("runtimes/") and not name.endswith("/")}
-        expected_native = {f"runtimes/{rid}/native/libpginline.so" for rid in RIDS}
+        expected_native = {native_path(rid) for rid in RIDS}
         require(native_names <= expected_native, "Unexpected native RID or payload.")
         for prefix in ("pginline-runtime/", "notices/"):
             require(not any(name.startswith(prefix) and not name.endswith("/")
                             and not any(name.startswith(f"{prefix}{rid}/") for rid in RIDS)
                             for name in names), f"Unexpected RID in {prefix}")
         if args.release:
-            require(native_names == expected_native, "Publication blocked: both Linux native architectures are required.")
+            require(native_names == expected_native, "Publication blocked: all three native RIDs are required.")
             require({"buildTransitive/PgInline.targets", "THIRD-PARTY-NOTICES.txt", "build-info.txt"} <= names,
                     "Publication blocked: missing root package metadata.")
             for rid, machine in RIDS.items():
                 verify_rid(package, names, rid, machine)
-            require(not any(PurePosixPath(name).name in ("postgres", "initdb", "pg_ctl")
+            require(not any(PurePosixPath(name).name.lower() in ("postgres", "initdb", "pg_ctl", "postgres.exe", "initdb.exe", "pg_ctl.exe")
                             for name in names), "External database executables must not be shipped.")
             readme = package.read("README.md").decode("utf-8")
             require("dotnet add package PgInline" in readme and "Linux x64" in readme and "ARM64" in readme

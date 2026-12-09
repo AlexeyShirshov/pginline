@@ -27,6 +27,12 @@ def main():
     }
     fixtures = {f"{rid}/{path}": rid.encode() + b":" + content
                 for rid in ("linux-x64", "linux-arm64") for path, content in fixtures.items()}
+    for path, content in list(fixtures.items()):
+        if path.startswith("linux-x64/"):
+            name = path.removeprefix("linux-x64/")
+            name = name.replace("native/libpginline.so", "native/pginline.dll").replace("runtime/lib/postgresql/plpgsql.so", "runtime/lib/postgresql/plpgsql.dll")
+            fixtures["win-x64/" + name] = b"win-x64:" + content
+    fixtures["win-x64/runtime/lib/postgresql/vector"] = b"static vector locator"
     fixtures["THIRD-PARTY-NOTICES.txt"] = b"combined notices"
     fixtures["build-info.txt"] = b"combined provenance"
     with tempfile.TemporaryDirectory(prefix="pginline-pack-layout-") as directory:

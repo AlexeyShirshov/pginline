@@ -1,4 +1,3 @@
-#if PGINLINE_EXPERIMENTAL_WINDOWS
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -167,4 +166,3 @@ internal static partial class ClusterBootstrapWindows
     [LibraryImport("kernel32.dll")]
     private static partial nint LocalFree(nint memory);
 }
-#endif

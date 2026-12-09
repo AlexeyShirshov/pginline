@@ -11,6 +11,14 @@ internal static partial class Program
     {
         Require(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64,
             "Expected actual Windows x64 runtime.");
+        bool packaged = Environment.GetEnvironmentVariable("PGINLINE_EXPECT_PACKAGED") == "1";
+        if (packaged)
+            Require(Environment.GetEnvironmentVariable("PGINLINE_EXPERIMENTAL_WINDOWS") is null &&
+                Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is null &&
+                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is null,
+                "Installed package must not use development overrides.");
+        string runtime = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") ??
+            Path.Combine(AppContext.BaseDirectory, "pginline-runtime", "win-x64");
         bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
         Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
@@ -98,10 +106,10 @@ internal static partial class Program
                 Encoding.UTF8.GetByteCount(unicodeContent), "Unicode file stat failed.");
             File.Delete(Path.Combine(data, unicodeFile));
             if (data.Any(c => c > 127) &&
-                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")!.Any(c => c > 127))
+                runtime.Any(c => c > 127))
                 Console.WriteLine("PASS: windows-dll-unicode-paths");
             if (data.Length > 260 &&
-                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")!.Length > 260)
+                runtime.Length > 260)
                 Console.WriteLine("PASS: windows-dll-long-paths");
             db.Execute("DO $$ BEGIN IF 1 <> 1 THEN RAISE EXCEPTION 'unexpected'; END IF; END $$");
             ParameterSmoke.Run(db);

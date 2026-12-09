@@ -66,7 +66,7 @@ app="$fixture/published/PgInlineAotSmoke"
 test -x "$app"
 test -f "$fixture/published/libpginline.so"
 test -f "$fixture/published/pginline-runtime/$PGINLINE_RID/pginline-manifest.json"
-for other in linux-x64 linux-arm64; do
+for other in linux-x64 linux-arm64 win-x64; do
     if [[ "$other" != "$PGINLINE_RID" ]]; then
         test ! -e "$fixture/published/pginline-runtime/$other"
     fi
