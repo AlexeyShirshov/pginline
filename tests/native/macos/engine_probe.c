@@ -165,6 +165,7 @@ static void reset(size_t n)
 /* Return terminal protocol evidence, check full frame boundaries, and
  * extract exactly one scalar if the SQL test expects one. */
 static const char *expected_error;
+static const char *expected_error_message;
 static bool response(bool startup, const char *scalar)
 {
     size_t pos = 0;
@@ -184,6 +185,7 @@ static bool response(bool startup, const char *scalar)
             case 'E':
                 if (expected_error) {
                     size_t offset = 0;
+                    bool matched_message = !expected_error_message;
                     while (offset < body_len && body[offset]) {
                         unsigned char code = body[offset++];
                         const unsigned char *terminator = memchr(body + offset, 0, body_len - offset);
@@ -191,9 +193,18 @@ static bool response(bool startup, const char *scalar)
                         size_t n = (size_t)(terminator - (body + offset));
                         if (code == 'C' && n == strlen(expected_error) &&
                             !memcmp(body + offset, expected_error,n)) matched_error = true;
+                        if (code == 'M' && expected_error_message &&
+                            n == strlen(expected_error_message) &&
+                            !memcmp(body + offset, expected_error_message, n)) matched_message = true;
                         offset += n + 1;
                     }
-                    if (!matched_error) return false;
+                    if (!matched_error || !matched_message) {
+                        fprintf(stderr, "Unexpected SQL error: ");
+                        for (size_t i = 0; i < body_len; ++i)
+                            fputc(body[i] ? body[i] : ' ', stderr);
+                        fputc('\n', stderr);
+                        return false;
+                    }
                     break;
                 }
                 fprintf(stderr, "PostgreSQL ErrorResponse:");
@@ -272,7 +283,16 @@ static void query(const char *sql, const char *scalar)
     put32(input + 1, (uint32_t)(n + 4));
     memcpy(input + 5, sql, n);
     require(pgl_native_call(pump_call, 0, NULL) == CALL_OK, "native PostgreSQL query trampoline");
-    require(response(false, scalar), sql);
+    if (!response(false, scalar)) {
+        pginline_darwin_signal_counts current;
+        pginline_darwin_signals_snapshot(&current);
+        fprintf(stderr, "Failed SQL response: expected SQLSTATE=%s message=%s; private timer arms=%llu fires=%llu denied=%llu wakeups=%llu\n",
+                expected_error ? expected_error : "(none)",
+                expected_error_message ? expected_error_message : "(any)",
+                (unsigned long long)current.arms, (unsigned long long)current.fires,
+                (unsigned long long)current.denied, (unsigned long long)current.wakeups);
+        require(false, sql);
+    }
     require(host_intact() && !atomic_load(&host_bad), "archive changed host cwd or relative I/O");
 
 }
@@ -454,6 +474,8 @@ int main(int argc, char **argv)
             "reject attempts to signal the application");
     unsigned host_ticks = atomic_load(&host_alarms);
     query("SET statement_timeout = '150ms'", NULL);
+    query("SHOW statement_timeout", "150ms");
+    expected_error_message = "canceling statement due to statement timeout";
     uint64_t before = elapsed_ms();
     expected_error = "57014";
     query("SELECT pg_sleep(3)", NULL);
@@ -466,6 +488,7 @@ int main(int argc, char **argv)
     duration = elapsed_ms() - before;
     expected_error = NULL;
     require(duration >= 100 && duration < 2500, "private timeout did not interrupt active execution");
+    expected_error_message = NULL;
     query("SET statement_timeout = 0", NULL);
     query("SELECT 42::text", "42");
     require(atomic_load(&host_alarms) > host_ticks && atomic_load(&host_urgs) == 0 &&

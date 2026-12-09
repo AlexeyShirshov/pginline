@@ -8,4 +8,5 @@ typedef struct {
 int pginline_darwin_signals_begin(void);
 int pginline_darwin_signals_end(pginline_darwin_signal_counts *out);
 void pginline_darwin_poll_signals(void);
+void pginline_darwin_signals_snapshot(pginline_darwin_signal_counts *out);
 #endif

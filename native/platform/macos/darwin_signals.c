@@ -138,6 +138,11 @@ int pginline_darwin_redirect_setitimer(int which, const struct itimerval *value,
     return 0;
 }
 
+void pginline_darwin_signals_snapshot(pginline_darwin_signal_counts *out)
+{
+    if (out) *out = counts;
+}
+
 void pginline_darwin_poll_signals(void)
 {
     if (!active || !armed || sigismember(&mask, SIGALRM) == 1) return;
