@@ -30,17 +30,36 @@ cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
 # GCC Runtime Library Exception and the license for statically linked zlib.
 mkdir "$stage/notices/toolchain"
 : > "$stage/notices/toolchain-licenses.txt"
-for package in mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gcc-libs mingw-w64-ucrt-x86_64-zlib; do
+# MSYS2 split gcc-libs into libgcc and other individual libraries.
+# Accept the installed layout, but never skip the runtime's license.
+prefix=mingw-w64-ucrt-x86_64
+if pacman -Q "$prefix-libgcc" >/dev/null 2>&1; then
+    gcc_runtime="$prefix-libgcc"
+else
+    gcc_runtime="$prefix-gcc-libs"
+fi
+for package in "$prefix-gcc" "$gcc_runtime" "$prefix-crt" "$prefix-zlib"; do
     pacman -Q "$package" >> "$stage/notices/toolchain-licenses.txt"
     mkdir "$stage/notices/toolchain/$package"
+    inventory="$(pacman -Qlq "$package")"
+    copied=0
     while IFS= read -r file; do
         if [[ -f "$file" && "$file" == */share/licenses/* ]]; then
             cp "$file" "$stage/notices/toolchain/$package/$(basename "$file")"
+            copied=$((copied + 1))
         fi
-    done < <(pacman -Qlq "$package")
+    done <<< "$inventory"
+    if [[ "$copied" == 0 ]]; then
+        echo "Missing original license files for $package" >&2
+        exit 1
+    fi
 done
-find "$stage/notices/toolchain" -name COPYING.RUNTIME -type f | grep -q .
-find "$stage/notices/toolchain/mingw-w64-ucrt-x86_64-zlib" -type f | grep -q .
+for package in "$prefix-gcc" "$gcc_runtime"; do
+    test -f "$stage/notices/toolchain/$package/COPYING.RUNTIME"
+    test -f "$stage/notices/toolchain/$package/COPYING3"
+done
+test -f "$stage/notices/toolchain/$prefix-crt/COPYING.MinGW-w64-runtime.txt"
+test -f "$stage/notices/toolchain/$prefix-zlib/LICENSE"
 objdump -p "$stage/native/pginline.dll" > "$stage/notices/windows-pe-imports.txt"
 python3 - "$stage" <<'PY'
 import hashlib
