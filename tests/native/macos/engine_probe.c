@@ -1,0 +1,281 @@
+/* Disposable native macOS feasibility host, not a consumer provider.
+ * The pinned upstream engine can still mutate process-wide state.
+ * Never load it in an application; host isolation is separate work.
+ */
+#include "pglite_native.h"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CAP (1024u * 1024u)
+#define CALL_OK 0x5047
+static unsigned char input[CAP], output[CAP];
+static size_t input_size, input_offset, output_size;
+static int overflow;
+extern char my_exec_path[];
+extern volatile bool send_ready_for_query;
+extern volatile bool ignore_till_sync;
+
+static void require(bool value, const char *description)
+{
+    if (!value) {
+        fprintf(stderr, "FAIL: %s\n", description);
+        exit(1);
+    }
+}
+
+static void put32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static uint32_t get32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+        ((uint32_t)p[2] << 8) | p[3];
+}
+
+static ssize_t receive(void *buffer, size_t count)
+{
+    size_t n = input_size - input_offset;
+    if (n > count) n = count;
+    memcpy(buffer, input + input_offset, n);
+    input_offset += n;
+    return (ssize_t)n;
+}
+
+static ssize_t send_output(void *buffer, size_t count)
+{
+    if (count > sizeof(output) - output_size) {
+        overflow = 1;
+        return -1;
+    }
+    memcpy(output + output_size, buffer, count);
+    output_size += count;
+    return (ssize_t)count;
+}
+
+static void reset(size_t n)
+{
+    input_offset = output_size = 0;
+    input_size = n;
+    overflow = 0;
+}
+
+/* Return terminal protocol evidence, check full frame boundaries, and
+ * extract exactly one scalar if the SQL test expects one. */
+static const char *expected_error;
+static bool response(bool startup, const char *scalar)
+{
+    size_t pos = 0;
+    bool authentication = false, completed = false, ready = false, matched_error = false;
+    unsigned rows = 0;
+    if (overflow) return false;
+    while (pos < output_size) {
+        if (ready || output_size - pos < 5) return false;
+        uint32_t len = get32(output + pos + 1);
+        if (len < 4 || len > output_size - pos - 1) return false;
+        const unsigned char *body = output + pos + 5;
+        size_t body_len = len - 4;
+        switch (output[pos]) {
+            case 'R':
+                authentication = true;
+                break;
+            case 'E':
+                if (expected_error) {
+                    size_t offset = 0;
+                    while (offset < body_len && body[offset]) {
+                        unsigned char code = body[offset++];
+                        const unsigned char *terminator = memchr(body + offset, 0, body_len - offset);
+                        if (!terminator) return false;
+                        size_t n = (size_t)(terminator - (body + offset));
+                        if (code == 'C' && n == strlen(expected_error) &&
+                            !memcmp(body + offset, expected_error,n)) matched_error = true;
+                        offset += n + 1;
+                    }
+                    if (!matched_error) return false;
+                    break;
+                }
+                fprintf(stderr, "PostgreSQL ErrorResponse:");
+                for (size_t i = 0; i < body_len; ++i)
+                    fputc(body[i] ? body[i] : ' ', stderr);
+                fputc('\n', stderr);
+                return false;
+            case 'D':
+                ++rows;
+                if (!scalar || body_len < 6 || body[0] || body[1] != 1)
+                    return false;
+                uint32_t field_len = get32(body + 2);
+                if (field_len != strlen(scalar) || body_len != 6u + field_len ||
+                    memcmp(body + 6, scalar, field_len))
+                    return false;
+                break;
+            case 'C':
+                completed = true;
+                break;
+            case 'Z':
+                if (body_len != 1 || body[0] != 'I') return false;
+                ready = true;
+                break;
+        }
+        pos += 1u + len;
+    }
+    return ready && (expected_error ? matched_error : (startup ? authentication : completed)) &&
+        rows == (scalar ? 1u : 0u);
+}
+
+static int startup_call(int argc, char **argv)
+{
+    if (pgl_native_call(pgl_backend_main, argc, argv) != 99) return 1;
+    pgl_startPGlite();
+    static const char parameters[] =
+        "user\0postgres\0database\0postgres\0client_encoding\0UTF8\0";
+    reset(8 + sizeof(parameters));
+    put32(input, (uint32_t)input_size);
+    put32(input + 4, 196608u);
+    memcpy(input + 8, parameters, sizeof(parameters));
+    if (ProcessStartupPacket(pgl_getMyProcPort(), true, true) != 0) return 2;
+    pgl_sendConnData();
+    pgl_pq_flush();
+    return response(true, NULL) ? CALL_OK : 3;
+}
+
+static int pump_call(int closing, char **unused)
+{
+    (void)unused;
+    unsigned loops = 0;
+    while (input_offset < input_size || pq_buffer_remaining_data() > 0) {
+        if (++loops > 10000 || overflow) return 4;
+        int rc = pgl_native_pump();
+        if (rc == 100) {
+            PostgresMainLongJmp();
+            send_ready_for_query = !ignore_till_sync;
+        } else if (rc != -1) {
+            if (closing && rc == 99 && input_offset == input_size && !overflow)
+                return CALL_OK;
+            return 5;
+        }
+    }
+    if (!closing) {
+        PostgresSendReadyForQueryIfNecessary();
+        pgl_pq_flush();
+    }
+    return overflow || closing ? 6 : CALL_OK;
+}
+
+static void query(const char *sql, const char *scalar)
+{
+    size_t n = strlen(sql) + 1;
+    require(n + 5 <= sizeof(input), "query length");
+    reset(n + 5);
+    input[0] = 'Q';
+    put32(input + 1, (uint32_t)(n + 4));
+    memcpy(input + 5, sql, n);
+    require(pgl_native_call(pump_call, 0, NULL) == CALL_OK, "native PostgreSQL query trampoline");
+    require(response(false, scalar), sql);
+
+}
+
+
+static void environment(const char *name, const char *value)
+{
+    require(setenv(name, value, 1) == 0, "set disposable host environment");
+}
+static ssize_t deny_system(const char *command)
+{
+    (void)command;
+    errno = EPERM;
+    return -1;
+}
+static FILE *deny_popen(const char *command, const char *mode)
+{
+    (void)command;
+    (void)mode;
+    errno = EPERM;
+    return NULL;
+}
+static int deny_pclose(FILE *stream)
+{
+    (void)stream;
+    errno = EPERM;
+    return -1;
+}
+
+static int shutdown_call(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    reset(5);
+    input[0] = 'X';
+    put32(input + 1, 4);
+    if (pump_call(1, NULL) != CALL_OK)
+        return 1;
+    pgl_setPGliteActive(0);
+    pgl_run_atexit_funcs();
+    pgl_native_reset();
+    return CALL_OK;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 5 || (strcmp(argv[1], "write") && strcmp(argv[1], "read"))) {
+        fprintf(stderr, "Usage: macos_engine_probe write|read absolute-postgres-path absolute-data-path expected-system-id\n");
+        return 2;
+    }
+    const bool write = !strcmp(argv[1], "write");
+    require(argv[2][0] == '/' && argv[3][0] == '/' && strlen(argv[2]) < 1024,
+            "absolute runtime/data paths and MAXPGPATH");
+    memcpy(my_exec_path, argv[2], strlen(argv[2]) + 1);
+    environment("PGDATA", argv[3]);
+    environment("PGUSER", "postgres");
+    environment("PGDATABASE", "postgres");
+    environment("TZ", "UTC");
+    environment("PGTZ", "UTC");
+    environment("PGCLIENTENCODING", "UTF8");
+    environment("LC_ALL", "C");
+    environment("LANG", "C");
+    char *args[] = {
+        argv[2], "--single", "-O", "-j",
+        "-c", "search_path=public", "-c", "exit_on_error=false",
+        "-c", "log_checkpoints=false", "-c", "update_process_title=off",
+        "-c", "max_worker_processes=0", "-c", "max_parallel_workers=0",
+        "-c", "max_parallel_workers_per_gather=0",
+        "-c", "max_parallel_maintenance_workers=0", "-D", argv[3], "postgres", NULL
+    };
+    pgl_native_setup();
+    pgl_set_system_fn(deny_system);
+    pgl_set_popen_fn(deny_popen);
+    pgl_set_pclose_fn(deny_pclose);
+    pgl_set_rw_cbs(receive, send_output);
+    pgl_setPGliteActive(1);
+    require(pgl_native_call(startup_call, (int)(sizeof(args)/sizeof(args[0]) - 1), args) == CALL_OK,
+            "native archive startup and wire handshake");
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%ld", (long)getpid());
+    query("SELECT pg_backend_pid()::text", pid);
+    query("SELECT current_setting('server_version_num')", "170005");
+    query("SELECT system_identifier::text FROM pg_control_system()", argv[4]);
+    puts("PASS: macos-engine-same-process");
+    if (write) {
+        query("CREATE TABLE native_port_probe(id int PRIMARY KEY, label text NOT NULL)", NULL);
+        query("INSERT INTO native_port_probe VALUES(42, 'Привет 東京')", NULL);
+    }
+    query("SELECT id::text || ':' || label FROM native_port_probe", "42:Привет 東京");
+    query("SELECT btrim(pg_read_file('PG_VERSION'), chr(13) || chr(10))", "17");
+    query("SELECT (count(*) >= 3)::text FROM pg_ls_dir('base') AS x(name) WHERE name ~ '^[0-9]+$'", "true");
+    expected_error = "23505";
+    query("INSERT INTO native_port_probe VALUES(42, 'duplicate')", NULL);
+    expected_error = NULL;
+    query("SELECT count(*)::text FROM native_port_probe", "1");
+    query("DO $$ BEGIN IF 6 * 7 <> 42 THEN RAISE EXCEPTION 'bad result'; END IF; END $$", NULL);
+    puts("PASS: macos-engine-plpgsql-and-error-recovery");
+    require(pgl_native_call(shutdown_call, 0, NULL) == CALL_OK, "native archive shutdown");
+    puts(write ? "PASS: macos-native-archive-write" : "PASS: macos-native-archive-reopen");
+    return 0;
+}
