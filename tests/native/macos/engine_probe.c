@@ -9,6 +9,8 @@
 #include "darwin_process.h"
 #include "darwin_loader.h"
 #include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
 #include <sys/select.h>
 #include <poll.h>
 #include <syslog.h>
@@ -69,6 +71,9 @@ extern int pginline_darwin_redirect_fgetc(FILE *);
 extern size_t pginline_darwin_redirect_fwrite(const void *, size_t, size_t, FILE *);
 extern int pginline_darwin_redirect_fileno(FILE *);
 extern int pginline_darwin_redirect_socket(int, int, int);
+extern int pginline_darwin_redirect_getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+extern void pginline_darwin_redirect_freeaddrinfo(struct addrinfo *);
+extern int pginline_darwin_redirect_getnameinfo(const struct sockaddr *, socklen_t, char *, socklen_t, char *, socklen_t, int);
 extern ssize_t pgl_recv(int, void *, size_t, int);
 extern ssize_t pgl_send(int, const void *, size_t, int);
 
@@ -670,6 +675,24 @@ int main(int argc, char **argv)
             recv(sockets[0], &io_sentinel, 1, MSG_DONTWAIT) == -1 &&
             (errno == EAGAIN || errno == EWOULDBLOCK), "raw callback fallback cannot consume host sockets");
     require(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close caller-owned socket pair");
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_flags = AI_NUMERICHOST};
+    struct addrinfo *numeric = NULL;
+    char node[INET6_ADDRSTRLEN], service[8];
+    const char *addresses[] = {"127.0.0.1", "::1"};
+    const int families[] = {AF_INET, AF_INET6};
+    for (size_t i = 0; i < 2; ++i) {
+        require(pginline_darwin_redirect_getaddrinfo(addresses[i], "5432", &hints, &numeric) == 0 &&
+                numeric && numeric->ai_family == families[i] && !numeric->ai_next,
+                "private numeric address parsing");
+        require(pginline_darwin_redirect_getnameinfo(numeric->ai_addr, numeric->ai_addrlen,
+                node, sizeof(node), service, sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV) == 0 &&
+                !strcmp(node, addresses[i]) && !strcmp(service, "5432"),
+                "private numeric address formatting");
+        pginline_darwin_redirect_freeaddrinfo(numeric);
+    }
+    numeric = NULL;
+    require(pginline_darwin_redirect_getaddrinfo("example.invalid", NULL, NULL, &numeric) == EAI_NONAME &&
+            !numeric, "private resolver does not perform external hostname lookup");
     require(host_intact(), "foreign resource probes changed host state");
     pthread_t monitor;
     require(pthread_create(&monitor, NULL, monitor_host, NULL) == 0, "start independent host monitor");
@@ -702,6 +725,7 @@ int main(int argc, char **argv)
     query("SELECT pg_backend_pid()::text", pid);
     query("SELECT current_setting('server_version_num')", "170005");
     query("SELECT current_user::text", "postgres");
+    query("SELECT (count(*) >= 2)::text FROM pg_hba_file_rules WHERE address IN ('127.0.0.1','::1') AND error IS NULL", "true");
     query("SHOW dynamic_shared_memory_type", "mmap");
     query("SELECT to_char(DATE '2026-12-09', 'TMMonth')", "December");
     query("SELECT system_identifier::text FROM pg_control_system()", argv[4]);
@@ -843,6 +867,10 @@ int main(int argc, char **argv)
     printf("Darwin I/O: calls=%llu rejected=%llu raw_network_denied=%llu local_socketpairs=%llu\n",
            (unsigned long long)stats.io_calls, (unsigned long long)stats.io_rejected,
            (unsigned long long)stats.network_rejected, (unsigned long long)stats.local_socketpairs);
+    require(stats.address_calls > 5 && stats.address_rejected >= 1,
+            "actual HBA parser did not use the private numeric resolver");
+    printf("Darwin numeric addresses: calls=%llu rejected=%llu\n",
+           (unsigned long long)stats.address_calls, (unsigned long long)stats.address_rejected);
     puts("PASS: macos-engine-private-descriptor-io");
     puts("PASS: macos-engine-owned-file-resources");
     require(host_intact() && !atomic_load(&host_bad) && atomic_load(&observations) > 1,

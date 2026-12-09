@@ -205,8 +205,9 @@ static struct fd_inventory snapshot(const char *phase)
         (void)fstat(fd, &st);
         check(result.count < sizeof(result.item)/sizeof(result.item[0]), "Unexpected host fd inventory size");
         result.item[result.count++] = (struct fd_item){fd, flags, st.st_dev, st.st_ino};
-        printf("NATIVE-FD %s %d dev=%llu ino=%llu flags=%d\n",
-               phase, fd, (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, flags);
+        printf("NATIVE-FD %s %d type=%u dev=%llu ino=%llu flags=%d\n",
+               phase, fd, (unsigned)descriptors[i].proc_fdtype,
+               (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, flags);
     }
 #else
     DIR *dir = opendir("/proc/self/fd");
@@ -242,7 +243,14 @@ static void same_descriptors(const struct fd_inventory *before, const char *phas
 #ifdef __APPLE__
     if (strcmp(phase, "active") && strcmp(phase, "after-query"))
 #endif
+    {
+        if (actual.count != before->count) {
+            fprintf(stderr, "Descriptor inventory %s: expected %zu, actual %zu\n",
+                    phase, before->count, actual.count);
+            fflush(stdout);
+        }
         check(actual.count == before->count, "Native engine leaked a descriptor into the host table");
+    }
     for (size_t i = 0; i < before->count; i++) {
         const struct fd_item *expected = &before->item[i];
         int found = 0;

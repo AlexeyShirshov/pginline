@@ -46,6 +46,7 @@ IO_NAMES = {
 NETWORK_NAMES = {
     "bind", "connect", "listen", "recv", "send", "recvfrom", "sendto",
     "getsockname", "getsockopt", "setsockopt", "getpeereid",
+    "getaddrinfo", "freeaddrinfo", "getnameinfo",
 }
 LOADER_NAMES = {"dlopen", "dlsym", "dlclose", "dlerror"}
 OTHER_IO_NAMES = {"readv", "writev", "fgetpos", "fsetpos", "rewind",
