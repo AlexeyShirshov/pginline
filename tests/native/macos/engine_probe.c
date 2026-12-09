@@ -4,6 +4,9 @@
  */
 #include "pglite_native.h"
 #include "darwin_paths.h"
+#include "darwin_environment.h"
+#include <crt_externs.h>
+#include <locale.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <limits.h>
@@ -39,6 +42,10 @@ static void require(bool value, const char *description)
 static char host_cwd[PATH_MAX];
 static atomic_bool stop_monitor, host_bad;
 static atomic_uint observations;
+static char host_locale[128];
+static char **host_process_argv, **host_process_environ;
+static locale_t host_thread_locale;
+static char host_option[] = "host-option";
 static int host_fd = -1;
 static FILE *host_stream;
 static DIR *host_directory;
@@ -62,6 +69,13 @@ static bool host_intact(void)
     if (fd < 0) return false;
     bool ok = read(fd, &value, 1) == 1 && value == 'H';
     if (close(fd)) return false;
+    const char *user = getenv("PGUSER"), *all = getenv("LC_ALL"), *zone = getenv("TZ");
+    const char *locale = setlocale(LC_CTYPE, NULL);
+    if (!user || strcmp(user, "host-user") || !all || strcmp(all, "en_US.UTF-8") ||
+        !zone || strcmp(zone, "Pacific/Honolulu") || !locale || strcmp(locale, host_locale) ||
+        *_NSGetArgv() != host_process_argv || *_NSGetEnviron() != host_process_environ ||
+        optarg != host_option || optind != 11 || opterr != 0 || optopt != 42 || optreset != 1)
+        return false;
     return ok && (host_fd < 0 || (fcntl(host_fd, F_GETFD) >= 0 &&
         host_stream && fcntl(fileno(host_stream), F_GETFD) >= 0 &&
         host_directory && fcntl(dirfd(host_directory), F_GETFD) >= 0));
@@ -238,7 +252,7 @@ static void query(const char *sql, const char *scalar)
 
 static void environment(const char *name, const char *value)
 {
-    require(setenv(name, value, 1) == 0, "set disposable host environment");
+    require(pginline_darwin_redirect_setenv(name, value, 1) == 0, "set private engine environment");
 }
 static ssize_t deny_system(const char *command)
 {
@@ -285,6 +299,22 @@ int main(int argc, char **argv)
     require(argv[2][0] == '/' && argv[3][0] == '/' && strlen(argv[2]) < 1024,
             "absolute runtime/data paths and MAXPGPATH");
     memcpy(my_exec_path, argv[2], strlen(argv[2]) + 1);
+    /* Deliberately keep different process environment and libc globals.
+     * Only the reviewed engine archive sees the private copies. */
+    require(setenv("PGUSER", "host-user", 1) == 0 &&
+            setenv("LC_ALL", "en_US.UTF-8", 1) == 0 &&
+            setenv("TZ", "Pacific/Honolulu", 1) == 0,
+            "seed host environment");
+    const char *original = setlocale(LC_CTYPE, "en_US.UTF-8");
+    require(original && strcmp(original, "C") && strlen(original) < sizeof(host_locale),
+            "establish distinct host locale");
+    memcpy(host_locale, original, strlen(original)+1);
+    host_thread_locale = uselocale((locale_t)0);
+    host_process_argv = *_NSGetArgv();
+    host_process_environ = *_NSGetEnviron();
+    optarg = host_option; optind = 11; opterr = 0; optopt = 42; optreset = 1;
+    require(pginline_darwin_environment_begin() == 0, "initialize private environment/locale");
+    require(!pginline_darwin_redirect_getenv("PGUSER"), "host environment leaked into engine");
     environment("PGDATA", argv[3]);
     environment("PGUSER", "postgres");
     environment("PGDATABASE", "postgres");
@@ -293,6 +323,21 @@ int main(int argc, char **argv)
     environment("PGCLIENTENCODING", "UTF8");
     environment("LC_ALL", "C");
     environment("LANG", "C");
+    require(pginline_darwin_redirect_setenv("PGUSER", "ignored", 0) == 0 &&
+            !strcmp(pginline_darwin_redirect_getenv("PGUSER"), "postgres"),
+            "private overwrite semantics");
+    require(pginline_darwin_redirect_setenv("pguser", "case-sensitive", 1) == 0 &&
+            !strcmp(pginline_darwin_redirect_getenv("pguser"), "case-sensitive") &&
+            !strcmp(pginline_darwin_redirect_getenv("PGUSER"), "postgres"),
+            "private POSIX case sensitivity");
+    require(pginline_darwin_redirect_unsetenv("pguser") == 0 &&
+            !pginline_darwin_redirect_getenv("pguser") && !getenv("pguser"),
+            "private unset semantics");
+    require(pginline_darwin_redirect_setenv("BAD=NAME", "x", 1) == -1 && errno == EINVAL,
+            "reject invalid environment name");
+    require(pginline_darwin_redirect_setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
+            !strcmp(pginline_darwin_redirect_setlocale(LC_CTYPE, NULL), "C"),
+            "reject unsupported locale without modifying host");
     char *args[] = {
         argv[2], "--single", "-O", "-j",
         "-c", "search_path=public", "-c", "exit_on_error=false",
@@ -344,6 +389,8 @@ int main(int argc, char **argv)
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     query("SELECT pg_backend_pid()::text", pid);
     query("SELECT current_setting('server_version_num')", "170005");
+    query("SELECT current_user::text", "postgres");
+    query("SELECT to_char(DATE '2026-12-09', 'TMMonth')", "December");
     query("SELECT system_identifier::text FROM pg_control_system()", argv[4]);
     puts("PASS: macos-engine-same-process");
     if (write) {
@@ -363,6 +410,17 @@ int main(int argc, char **argv)
     pginline_darwin_path_counts stats;
     atomic_store(&stop_monitor, true);
     require(pthread_join(monitor, NULL) == 0, "join host monitor");
+    pginline_darwin_environment_counts env_stats;
+    require(pginline_darwin_environment_end(&env_stats) == 0 &&
+            uselocale((locale_t)0) == host_thread_locale,
+            "restore owner thread locale and free private environment");
+    require(env_stats.reads > 0 && env_stats.writes > 9 && env_stats.locale_calls > 2 &&
+            env_stats.utc_calls > 0 && host_intact(),
+            "actual archive private environment/locale evidence or host-state check failed");
+    printf("Darwin environment: reads=%llu writes=%llu locale=%llu utc=%llu\n",
+           (unsigned long long)env_stats.reads, (unsigned long long)env_stats.writes,
+           (unsigned long long)env_stats.locale_calls, (unsigned long long)env_stats.utc_calls);
+    puts("PASS: macos-engine-private-environment-locale-argv");
     require(pginline_darwin_paths_end(&stats) == 0, "release private archive pathname scope");
     int released[] = {private_fd, private_dup, private_stream_fd, private_dir_fd};
     for (size_t i = 0; i < sizeof(released)/sizeof(released[0]); ++i)
