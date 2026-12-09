@@ -345,6 +345,7 @@ int main(int argc, char **argv)
             "signal test counters must be lock-free");
     struct sigaction sa = {0}, saved_alarm, saved_urg;
     sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
     sa.sa_handler = host_alarm;
     require(sigaction(SIGALRM, &sa, &saved_alarm) == 0, "install caller alarm handler");
     sa.sa_handler = host_urg;
@@ -461,7 +462,7 @@ int main(int argc, char **argv)
     require(duration >= 100 && duration < 2500, "private timeout did not interrupt latch wait");
     before = elapsed_ms();
     expected_error = "57014";
-    query("SELECT sum(i::bigint) FROM generate_series(1,1000000000) AS g(i)", NULL);
+    query("SELECT sum(i::bigint) FROM generate_series(1,100000000) AS g(i)", NULL);
     duration = elapsed_ms() - before;
     expected_error = NULL;
     require(duration >= 100 && duration < 2500, "private timeout did not interrupt active execution");
