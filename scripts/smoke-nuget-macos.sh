@@ -3,15 +3,24 @@
 # Ordinary JIT remains default; Native AOT is an independent publish/run gate.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-[[ $# == 2 && "$(uname -s)" == Darwin ]] || { echo "Usage: $0 package-directory version" >&2; exit 2; }
+[[ $# == 3 && "$(uname -s)" == Darwin ]] || { echo "Usage: $0 package-directory version separate-control-tool-directory" >&2; exit 2; }
 packages="$(cd "$1" && pwd -P)"
 version="$2"
+control="$(cd "$3" && pwd -P)"
 case "$(uname -m)" in
     arm64) rid=osx-arm64; arch=arm64 ;;
     x86_64) rid=osx-x64; arch=x86_64 ;;
     *) exit 1 ;;
 esac
 [[ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1 ]]
+# The source runner built this read-only inspection utility from the exact
+# same commit as the packaged engine. It is never copied into the app.
+[[ "$(cat "$control/commit.txt")" == "$(git -C "$root" rev-parse HEAD)" ]]
+[[ "$(cat "$control/rid.txt")" == "$rid" ]]
+(cd "$control" && shasum -a 256 -c sha256.txt)
+test -x "$control/bin/pg_controldata"
+[[ "$(lipo -archs "$control/bin/pg_controldata")" == "$arch" ]]
+[[ "$("$control/bin/pg_controldata" --version)" == "pg_controldata (PostgreSQL) 17.5" ]]
 python3 "$root/scripts/verify-nuget-package.py" "$packages" "$version" --release
 fixture="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pginline-macos-consumer.XXXXXX")"
 trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture"; else echo "macOS installed-package evidence: $fixture" >&2; fi' EXIT
@@ -96,7 +105,7 @@ test ! -e "$fixture/aot/libcoreclr.dylib"
 for kind in build portable rid aot; do
     test -f "$fixture/$kind/pginline-runtime/$rid/pginline-manifest.json"
     test -f "$fixture/$kind/pginline-runtime/$rid/pginline-template.zip"
-    test -z "$(find "$fixture/$kind" -type f \( -name postgres -o -name initdb -o -name pg_ctl -o -name postgres.exe -o -name initdb.exe -o -name pg_ctl.exe \) -print -quit)"
+    test -z "$(find "$fixture/$kind" -type f \( -name postgres -o -name initdb -o -name pg_ctl -o -name postgres.exe -o -name initdb.exe -o -name pg_ctl.exe -o -name pg_controldata -o -name pg_controldata.exe \) -print -quit)"
 done
 # No project reference or build-tree native path in the installed host.
 # Each call is its own process, with an unrelated cwd.
@@ -149,4 +158,12 @@ e="$(sed -n 's/^SYSTEM_ID=//p' "$fixture/portable-reopen.log")"
 cp -pR "$first" "$fixture/bad startup"
 printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/bad startup/postgresql.conf"
 run_host aot bad-startup "$fixture/bad startup" aot-bad-startup
+# Real SIGKILL in both directions. The original lock, control and WAL are
+# not repaired by the supervisor. The third process verifies the new commit.
+python3 "$root/scripts/smoke-macos-crash.py" "$(command -v dotnet)" \
+    "$fixture/rid/Consumer.dll" "$control" "$fixture" \
+    --installed-aot "$fixture/aot/Consumer" 2>&1 | tee "$fixture/cross-runtime-crash.log"
+grep -Fx 'PASS: macos-installed-crash-jit-to-aot' "$fixture/cross-runtime-crash.log"
+grep -Fx 'PASS: macos-installed-crash-aot-to-jit' "$fixture/cross-runtime-crash.log"
+grep -Fx 'PASS: macos-installed-cross-runtime-crash-recovery' "$fixture/cross-runtime-crash.log"
 echo "PASS: installed-$rid-jit-aot"
