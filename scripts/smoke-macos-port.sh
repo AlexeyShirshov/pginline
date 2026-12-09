@@ -27,6 +27,7 @@ subprocess.run(args, cwd=cwd, check=True, timeout=120)
 PY
     grep -Fx 'PASS: macos-engine-same-process' "$build/archive-$mode.log"
     grep -Fx 'PASS: macos-engine-private-paths' "$build/archive-$mode.log"
+    grep -Fx 'PASS: macos-engine-owned-file-resources' "$build/archive-$mode.log"
     [[ "$(cat "$host/host-relative.txt")" == H ]]
     test ! -e "$host/PG_VERSION"
     test ! -e "$host/postmaster.pid"
