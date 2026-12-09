@@ -29,6 +29,10 @@ $escaped = [System.Security.SecurityElement]::Escape($packagesPath)
       <package pattern="Microsoft.NETCore.App.Runtime.*" />
       <package pattern="Microsoft.AspNetCore.App.Runtime.*" />
       <package pattern="Microsoft.NETCore.App.Host.*" />
+      <package pattern="Microsoft.NETCore.App.Ref" />
+      <package pattern="Microsoft.AspNetCore.App.Ref" />
+      <package pattern="Microsoft.WindowsDesktop.App.Ref" />
+      <package pattern="Microsoft.WindowsDesktop.App.Runtime.win-x64" />
       <package pattern="Microsoft.DotNet.ILCompiler" />
       <package pattern="runtime.win-x64.Microsoft.DotNet.ILCompiler" />
       <package pattern="Microsoft.NET.ILLink.Tasks" />
@@ -57,12 +61,13 @@ foreach ($file in @('ParameterSmoke.cs','BatchAndTypeSmoke.cs','LifecycleSmoke.c
 }
 Push-Location $project
 try {
-    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -p:UseAppHost=false
+    dotnet --info | Tee-Object "$fixture/sdk.log"
+    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -p:UseAppHost=false 2>&1 | Tee-Object "$fixture/restore-portable.log"
     dotnet build --no-restore -c Release -p:UseAppHost=false -o "$fixture/build"
     dotnet publish --no-restore -c Release -p:UseAppHost=false -o "$fixture/portable"
-    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -r win-x64 -p:SelfContained=false -p:UseAppHost=false
+    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -r win-x64 -p:SelfContained=false -p:UseAppHost=false 2>&1 | Tee-Object "$fixture/restore-rid.log"
     dotnet publish --no-restore -c Release -r win-x64 --self-contained false -p:UseAppHost=false -o "$fixture/rid"
-    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -r win-x64 -p:PublishAot=true -p:SelfContained=true
+    dotnet restore --configfile "$fixture/NuGet.Config" --packages $env:NUGET_PACKAGES -r win-x64 -p:PublishAot=true -p:SelfContained=true 2>&1 | Tee-Object "$fixture/restore-aot.log"
     dotnet publish --no-restore -c Release -r win-x64 -p:PublishAot=true -p:SelfContained=true -p:ILLinkTreatWarningsAsErrors=true -p:IlcTreatWarningsAsErrors=true -p:TrimmerSingleWarn=false -o "$fixture/aot" 2>&1 | Tee-Object "$fixture/aot-publish.log"
     if (Select-String "$fixture/aot-publish.log" -Pattern 'warning\s+IL\d+' -Quiet) { throw 'Unexpected AOT warning' }
 } finally { Pop-Location }
