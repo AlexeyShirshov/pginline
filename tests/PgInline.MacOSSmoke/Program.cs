@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace PgInline.MacOSSmoke;
 
@@ -20,15 +22,42 @@ internal static class Program
 
     private static void Run(string[] args)
     {
-        if (!OperatingSystem.IsMacOS() || args.Length != 3 ||
-            args[0] is not ("write" or "read" or "crash-write" or "crash-reopen" or "crash-verify"))
-            throw new ArgumentException("Usage: PgInline.MacOSSmoke write|read|crash-write|crash-reopen|crash-verify data-directory runtime-directory");
+        if (!OperatingSystem.IsMacOS() || args.Length is not (2 or 3) ||
+            args[0] is not ("write" or "write-empty" or "read" or "bad-startup" or "crash-write" or "crash-reopen" or "crash-verify"))
+            throw new ArgumentException("Usage: PgInline.MacOSSmoke mode data-directory [development-runtime-directory]");
 
         string mode = args[0];
         string data = Path.GetFullPath(args[1]);
-        string runtime = Path.GetFullPath(args[2]);
-        if (PgInlineRuntime.RuntimeIdentifier is not ("osx-arm64" or "osx-x64"))
-            throw new InvalidOperationException("The managed runtime did not detect a supported native macOS RID.");
+        bool packaged = args.Length == 2;
+        string? runtime = packaged ? null : Path.GetFullPath(args[2]);
+        bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
+        Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"),
+            "Wrong managed execution mode.");
+        Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
+        string markerPrefix = aot ? "macos-managed-aot-" : "macos-managed-jit-";
+        string rid = PgInlineRuntime.RuntimeIdentifier;
+        Require(rid is "osx-arm64" or "osx-x64" && PgInlineRuntime.AbiVersion == 8,
+            "Incorrect native macOS ABI/RID.");
+        if (packaged)
+        {
+            Require(Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is null &&
+                    Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is null,
+                "Installed package must not use development overrides.");
+            Require(rid == Environment.GetEnvironmentVariable("PGINLINE_EXPECT_RID") &&
+                    RuntimeInformation.ProcessArchitecture == (rid == "osx-x64" ? Architecture.X64 : Architecture.Arm64),
+                "Wrong installed-package RID or process architecture.");
+        }
+        if (mode == "bad-startup")
+        {
+            try { using var bad = PgInline.Open(data, runtime); }
+            catch (PgNativeException error) when (error.Status == 4)
+            {
+                Console.WriteLine("PASS: macos-managed-startup-error-contained");
+                return;
+            }
+            throw new InvalidOperationException("Invalid configuration unexpectedly opened.");
+        }
+        bool writing = mode is "write" or "write-empty";
 
         if (mode is "crash-write" or "crash-reopen" or "crash-verify")
         {
@@ -49,6 +78,9 @@ internal static class Program
             VerifyBootstrapRejections(data, runtime);
             if (mode == "write" && Directory.Exists(data))
                 throw new InvalidOperationException("The write smoke must start with a nonexistent data directory.");
+            if (mode == "write-empty")
+                Require(Directory.Exists(data) && !Directory.EnumerateFileSystemEntries(data).Any(),
+                    "The write-empty smoke requires an empty target.");
             if (mode == "read" && !File.Exists(Path.Combine(data, "PG_VERSION")))
                 throw new InvalidOperationException("The reopen smoke requires an existing cluster.");
 
@@ -64,9 +96,9 @@ internal static class Program
                 Require(identity.Rows[0][1] == "170005", "Unexpected PostgreSQL version.");
                 systemId = identity.Rows[0][2] ?? throw new InvalidDataException("Missing PostgreSQL system identifier.");
                 Console.WriteLine("SYSTEM_ID=" + systemId);
-                Console.WriteLine("PASS: macos-managed-jit-same-pid");
+                Console.WriteLine("PASS: " + markerPrefix + "same-pid");
 
-                if (mode == "write")
+                if (writing)
                 {
                     db.Execute("CREATE TABLE macos_managed_probe(id integer PRIMARY KEY, payload text NOT NULL)");
                     db.Execute("INSERT INTO macos_managed_probe VALUES (42, 'Привет macOS')");
@@ -81,12 +113,28 @@ internal static class Program
                     "Managed JIT could not read the persisted PostgreSQL row.");
                 Require(db.Query("SELECT macos_managed_answer()::text").Rows[0][0] == "42",
                     "Statically linked PL/pgSQL did not execute through the managed ABI.");
-                Console.WriteLine("PASS: macos-managed-jit-sql-plpgsql");
+                Console.WriteLine("PASS: " + markerPrefix + "sql-plpgsql");
 
                 // Reuse exactly the existing provider COPY/vector regression,
                 // including managed codecs, arrays and real index plans.
-                global::PgInline.Smoke.CopyVectorSmoke.RunAsync(db, mode == "write").GetAwaiter().GetResult();
+                global::PgInline.Smoke.CopyVectorSmoke.RunAsync(db, writing).GetAwaiter().GetResult();
                 Console.WriteLine("PASS: macos-managed-static-pgvector");
+
+                if (packaged)
+                {
+                    global::PgInline.Smoke.ParameterSmoke.Run(db);
+                    global::PgInline.Smoke.BatchAndTypeSmoke.RunAsync(db).GetAwaiter().GetResult();
+                    global::PgInline.Smoke.LifecycleSmoke.RunAsync(db, writing).GetAwaiter().GetResult();
+                    global::PgInline.Smoke.RegressionSmoke.VersionGates(db);
+                    if (writing)
+                        global::PgInline.Smoke.RegressionSmoke.Measure(db, aot ? "native-aot" : "jit");
+                    var host = NativeLibrary.GetMainProgramHandle();
+                    Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _) &&
+                            !NativeLibrary.TryGetExport(host, "plpgsql_call_handler", out _) &&
+                            !NativeLibrary.TryGetExport(host, "vector_in", out _),
+                        "Private PostgreSQL/extension symbols escaped into the host.");
+                    Console.WriteLine("PASS: macos-installed-managed-regressions");
+                }
 
                 db.Execute("SET statement_timeout = '200ms'");
                 try
@@ -98,7 +146,7 @@ internal static class Program
                     error.SqlState == "57014" &&
                     error.Message.Contains("statement timeout", StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine("PASS: macos-managed-jit-server-statement-timeout");
+                    Console.WriteLine("PASS: " + markerPrefix + "server-statement-timeout");
                 }
                 db.Execute("SET statement_timeout = 0");
 
@@ -113,7 +161,7 @@ internal static class Program
                     sql.SqlState == "57014" &&
                     sql.Message.Contains("user request", StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine("PASS: macos-managed-jit-command-cancellation");
+                    Console.WriteLine("PASS: " + markerPrefix + "command-cancellation");
                 }
                 Require(db.Query("SELECT 42::text").Rows[0][0] == "42",
                     "The managed session did not recover after timeout/cancellation.");
@@ -133,7 +181,7 @@ internal static class Program
                 hostIo.GetAwaiter().GetResult();
                 Require(CultureInfo.CurrentCulture == culture && CultureInfo.CurrentUICulture == uiCulture,
                     "PostgreSQL changed the managed thread cultures.");
-                Console.WriteLine("PASS: macos-managed-jit-host-isolation");
+                Console.WriteLine("PASS: " + markerPrefix + "host-isolation");
             }
 
             Require(File.Exists(Path.Combine(data, "PG_VERSION")) &&
@@ -147,9 +195,7 @@ internal static class Program
                     (controlMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead |
                                     UnixFileMode.OtherWrite)) == 0,
                 "The bootstrapped cluster permissions are not private.");
-            Console.WriteLine(mode == "write"
-                ? "PASS: macos-managed-jit-in-process-bootstrap"
-                : "PASS: macos-managed-jit-persisted-reopen");
+            Console.WriteLine("PASS: " + markerPrefix + (writing ? "in-process-bootstrap" : "persisted-reopen"));
         }
         finally
         {
@@ -161,7 +207,7 @@ internal static class Program
     // Only the parent regression runner terminates its own disposable writer.
     // The writer remains alive with an open transaction after the marker.
     // A normal Dispose/exit is not evidence of crash recovery.
-    private static void CrashRecovery(string mode, string data, string runtime)
+    private static void CrashRecovery(string mode, string data, string? runtime)
     {
         bool writing = mode == "crash-write";
         Require(writing ? !Directory.Exists(data) : File.Exists(Path.Combine(data, "PG_VERSION")),
@@ -238,7 +284,7 @@ internal static class Program
             : "PASS: macos-crash-persisted-recovery");
     }
 
-    private static void VerifyBootstrapRejections(string data, string runtime)
+    private static void VerifyBootstrapRejections(string data, string? runtime)
     {
         string nonempty = data + "-nonempty";
         Directory.CreateDirectory(nonempty);

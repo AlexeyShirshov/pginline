@@ -25,6 +25,7 @@ jobs:
       multi: ${{ steps.matrix.outputs.multi }}
       aot: ${{ steps.matrix.outputs.aot }}
       windows: ${{ steps.matrix.outputs.windows }}
+      macos: ${{ steps.matrix.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -44,6 +45,14 @@ jobs:
           fi
           if [[ -f scripts/tests/test_package_pe.py ]]; then
             python3 -m unittest discover -s scripts/tests -p 'test_package_pe.py'
+          fi
+          if [[ -f scripts/tests/test_package_macho.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
+          fi
+          if [[ -f scripts/stage-runtime-macos-package.sh ]]; then
+            echo 'macos=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'macos=false' >> "$GITHUB_OUTPUT"
           fi
           if [[ -f scripts/stage-runtime-windows-package.sh ]]; then
             echo 'windows=true' >> "$GITHUB_OUTPUT"
@@ -184,9 +193,88 @@ jobs:
             artifacts/windows-port/build-info.txt
           if-no-files-found: warn
 
+  macos-build:
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    name: Native source and staging (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      VERIFIED_COMMIT: ${{ inputs.commit }}
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install native Darwin build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          for tool in bison flex; do
+            if ! brew list --versions "$tool" >/dev/null 2>&1; then brew install "$tool"; fi
+            echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
+          done
+          if command -v llvm-objcopy >/dev/null 2>&1; then
+            echo "LLVM_OBJCOPY=$(command -v llvm-objcopy)" >> "$GITHUB_ENV"
+          elif xcrun --find llvm-objcopy >/dev/null 2>&1; then
+            echo "LLVM_OBJCOPY=$(xcrun --find llvm-objcopy)" >> "$GITHUB_ENV"
+          else
+            if ! brew list --versions llvm >/dev/null 2>&1; then brew install llvm; fi
+            echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
+          fi
+      - name: Build, smoke and stage the native macOS source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          mkdir -p artifacts
+          bash -n scripts/stage-runtime-macos-package.sh
+          bash scripts/build-native-macos-port.sh "$RID" artifacts/macos-port 2>&1 | tee artifacts/macos-build.log
+          bash scripts/smoke-macos-port.sh artifacts/macos-port 2>&1 | tee artifacts/macos-smoke.log
+          dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
+          export LC_ALL=C PGINLINE_EXPECT_AOT=0
+          export PGINLINE_NATIVE_PATH="$GITHUB_WORKSPACE/artifacts/macos-port/bridge/libpginline.dylib"
+          python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" \
+            "$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll" \
+            "$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install" \
+            artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
+          grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
+          bash scripts/stage-runtime-macos-package.sh artifacts/macos-port
+          tar -C artifacts/macos-port/package -czf artifacts/stage.tar.gz .
+      - name: Upload exact native Darwin staging payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-stage-${{ matrix.rid }}
+          path: artifacts/stage.tar.gz
+          if-no-files-found: error
+      - name: Upload Darwin native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}
+          path: |
+            artifacts/macos-build.log
+            artifacts/macos-smoke.log
+            artifacts/macos-port/*.log
+            artifacts/macos-port/build-info.txt
+          if-no-files-found: warn
+
   package:
-    needs: [plan, build, windows-build]
-    if: "!cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.multi == 'true' && (needs.windows-build.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.windows-build.result == 'skipped'))"
+    needs: [plan, build, windows-build, macos-build]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.multi == 'true' && (needs.windows-build.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.windows-build.result == 'skipped')) && (needs.macos-build.result == 'success' || (needs.plan.outputs.macos == 'false' && needs.macos-build.result == 'skipped'))"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -208,6 +296,7 @@ jobs:
           PACKAGE_VERSION: ${{ inputs.version }}
           VERIFIED_COMMIT: ${{ inputs.commit }}
           WINDOWS: ${{ needs.plan.outputs.windows }}
+          MACOS: ${{ needs.plan.outputs.macos }}
         shell: bash
         run: |
           set -euo pipefail
@@ -215,6 +304,7 @@ jobs:
           python3 scripts/smoke-package-layout.py
           rids=(linux-x64 linux-arm64)
           if [[ "$WINDOWS" == true ]]; then rids+=(win-x64); fi
+          if [[ "$MACOS" == true ]]; then rids+=(osx-x64 osx-arm64); fi
           for rid in "${rids[@]}"; do
             mkdir -p "$RUNNER_TEMP/combined/$rid"
             tar -xzf "$RUNNER_TEMP/stages/$PREFIX-stage-$rid/stage.tar.gz" -C "$RUNNER_TEMP/combined/$rid"
@@ -349,4 +439,48 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}-consumer-evidence-win-x64
           path: ${{ runner.temp }}/pginline-win-consumer-*/*.log
+          if-no-files-found: warn
+
+
+  macos-consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.macos == 'true' && needs.package.result == 'success'
+    name: Installed package (${{ matrix.rid }} JIT and Native AOT)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Install and execute the same immutable Darwin candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-nuget-macos.sh artifacts/nupkgs "$PACKAGE_VERSION" 2>&1 | tee "$RUNNER_TEMP/macos-consumer.log"
+      - name: Upload Darwin consumer evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}
+          path: |
+            ${{ runner.temp }}/macos-consumer.log
+            ${{ runner.temp }}/pginline-macos-consumer.*/*.log
           if-no-files-found: warn
