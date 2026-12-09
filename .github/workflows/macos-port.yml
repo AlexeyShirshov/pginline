@@ -7,6 +7,7 @@ on:
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
+      - 'scripts/route-macos-archive.py'
       - '.github/workflows/macos-port.yml'
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - 'tests/native/macos/**'
       - 'scripts/build-native-macos-port.sh'
       - 'scripts/smoke-macos-port.sh'
+      - 'scripts/route-macos-archive.py'
       - '.github/workflows/macos-port.yml'
   workflow_dispatch:
 
@@ -47,6 +49,16 @@ jobs:
             if ! brew list --versions "$tool" >/dev/null 2>&1; then brew install "$tool"; fi
             echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
           done
+          # Apple's toolchain may not ship llvm-objcopy. Use the installed
+          # Xcode tool if present, otherwise the Homebrew LLVM bottle.
+          if command -v llvm-objcopy >/dev/null 2>&1; then
+            echo "LLVM_OBJCOPY=$(command -v llvm-objcopy)" >> "$GITHUB_ENV"
+          elif xcrun --find llvm-objcopy >/dev/null 2>&1; then
+            echo "LLVM_OBJCOPY=$(xcrun --find llvm-objcopy)" >> "$GITHUB_ENV"
+          else
+            if ! brew list --versions llvm >/dev/null 2>&1; then brew install llvm; fi
+            echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
+          fi
       - name: Build the exact pinned PostgreSQL native archive
         shell: bash
         env:
