@@ -38,8 +38,6 @@ internal static partial class RuntimePackage
                 throw new PlatformNotSupportedException("Windows development overrides require both explicit paths and opt-in.");
             return "win-x64";
         }
-        if (!OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException("PgInline supports Linux with glibc and Windows x64.");
         if (OperatingSystem.IsMacOS())
         {
             if (!OperatingSystem.IsMacOSVersionAtLeast(13, 0))
@@ -51,6 +49,8 @@ internal static partial class RuntimePackage
                 _ => throw new PlatformNotSupportedException("PgInline macOS requires a native x64 or ARM64 process.")
             };
         }
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("PgInline supports Linux with glibc, Windows x64 and macOS x64/ARM64.");
         string rid = RuntimeInformation.ProcessArchitecture switch
         {
             Architecture.X64 => "linux-x64",
