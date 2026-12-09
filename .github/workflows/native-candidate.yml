@@ -42,6 +42,9 @@ jobs:
           else
             echo 'aot=false' >> "$GITHUB_OUTPUT"
           fi
+          if [[ -f scripts/tests/test_package_pe.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_package_pe.py'
+          fi
           if [[ -f scripts/stage-runtime-windows-package.sh ]]; then
             echo 'windows=true' >> "$GITHUB_OUTPUT"
           else

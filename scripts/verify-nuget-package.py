@@ -58,8 +58,10 @@ def verify_pe(package, path, machine):
     require(len(data) >= 64 and data[:2] == b"MZ", f"Missing DOS header: {path}")
     offset = int.from_bytes(data[60:64], "little")
     require(offset >= 64 and offset + 26 <= len(data)
-            and data[offset:offset+4] == b"PE\\0\\0"
+            and data[offset:offset+4] == bytes.fromhex("50 45 00 00")
             and int.from_bytes(data[offset+4:offset+6], "little") == machine
+            and int.from_bytes(data[offset+20:offset+22], "little") >= 2
+            and offset + 24 + int.from_bytes(data[offset+20:offset+22], "little") <= len(data)
             and int.from_bytes(data[offset+24:offset+26], "little") == 0x20b
             and int.from_bytes(data[offset+22:offset+24], "little") & 0x2000,
             f"Wrong PE architecture or DLL type: {path}")
