@@ -199,7 +199,7 @@ internal static partial class RuntimePackage
             if (!files.TryGetProperty(required, out _))
                 throw new InvalidDataException($"PgInline runtime manifest lacks {required}.");
 
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var entry in files.EnumerateObject())
         {
             string relative = entry.Name;
