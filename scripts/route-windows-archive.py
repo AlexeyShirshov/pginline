@@ -64,7 +64,8 @@ def main():
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
     for group in (("CreateEventA",), ("CreateSemaphoreA",), ("CreateFileMappingA",), ("OpenFileMappingA",),
-                  ("MapViewOfFileEx",), ("UnmapViewOfFile",), ("VirtualAlloc",), ("VirtualFree",),
+                  ("MapViewOfFile",), ("MapViewOfFileEx",), ("UnmapViewOfFile",),
+                  ("VirtualAlloc",), ("VirtualAllocEx",), ("VirtualFree",),
                   ("SetErrorMode",), ("SetUnhandledExceptionFilter",),
                   ("CreateProcessA",), ("TerminateProcess",), ("system",)):
         if not has(*group):

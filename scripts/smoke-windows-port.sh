@@ -112,7 +112,7 @@ for mode in startup fatal writer; do
     fi
     (
         cd "$fixture/failure-host-$mode"
-        "$failure" "$mode" "$(cygpath -am "$fixture/failure-data-$mode")" "$(cygpath -am "$(dirname "$bin")")"
+        timeout 90s "$failure" "$mode" "$(cygpath -am "$fixture/failure-data-$mode")" "$(cygpath -am "$(dirname "$bin")")"
     ) 2>&1 | tee "$build/failure-$mode.log"
     [[ "$(cat "$fixture/failure-host-$mode/failure-host.txt")" == AB ]]
 done
