@@ -49,6 +49,9 @@ jobs:
           if [[ -f scripts/tests/test_package_macho.py ]]; then
             python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
           fi
+          if [[ -f scripts/tests/test_candidate_retry.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_candidate_retry.py'
+          fi
           if [[ -f scripts/stage-runtime-macos-package.sh ]]; then
             echo 'macos=true' >> "$GITHUB_OUTPUT"
           else
@@ -133,7 +136,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/pginline-smoke.log
             artifacts/native-source.*/build-info.txt
@@ -185,7 +188,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.artifact_prefix }}-native-evidence-win-x64
+          name: ${{ inputs.artifact_prefix }}-native-evidence-win-x64-attempt-${{ github.run_attempt }}
           path: |
             artifacts/windows-build.log
             artifacts/windows-smoke.log
@@ -264,7 +267,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/macos-build.log
             artifacts/macos-smoke.log
@@ -355,7 +358,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/consumer.log
             ${{ runner.temp }}/pginline-consumer.*/**/*.log
@@ -402,7 +405,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-aot-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-aot-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/aot-consumer.log
             ${{ runner.temp }}/pginline-aot.*/**/*.log
@@ -437,7 +440,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.artifact_prefix }}-consumer-evidence-win-x64
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-win-x64-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pginline-win-consumer-*/*.log
           if-no-files-found: warn
 
@@ -479,7 +482,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/macos-consumer.log
             ${{ runner.temp }}/pginline-macos-consumer.*/*.log

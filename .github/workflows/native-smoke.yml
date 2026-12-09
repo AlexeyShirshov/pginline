@@ -56,7 +56,9 @@ jobs:
     uses: ./.github/workflows/native-candidate.yml
     with:
       commit: ${{ github.sha }}
-      version: 0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
+      # A failed consumer may be retried against the existing immutable
+      # ci-nupkg. run_attempt changes on retry; run_id does not.
+      version: 0.0.0-ci.${{ github.run_id }}
       artifact_prefix: ci
 
   # Preserve the existing required status check; now both RID tests must pass.
