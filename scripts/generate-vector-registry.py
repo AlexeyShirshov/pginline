@@ -10,25 +10,32 @@ import re
 import subprocess
 
 
-def defined(objects):
+def defined(objects, macho=False):
     result = set()
     for path in objects:
-        output = subprocess.check_output(["nm", "-g", "--defined-only", str(path)],
+        flags = ["-gU"] if macho else ["-g", "--defined-only"]
+        output = subprocess.check_output(["nm", *flags, str(path)],
                                          text=True, errors="strict")
         for line in output.splitlines():
             fields = line.split()
             if len(fields) >= 3 and fields[-2] == "T":
-                result.add(fields[-1])
+                name = fields[-1]
+                if macho:
+                    if not name.startswith("_"):
+                        raise SystemExit(f"Unexpected Mach-O C symbol: {name}")
+                    name = name[1:]
+                result.add(name)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--macho", action="store_true", help="Read Apple nm symbols")
     parser.add_argument("destination", type=Path)
     parser.add_argument("sql", type=Path)
     parser.add_argument("objects", nargs="+", type=Path)
     args = parser.parse_args()
-    names = defined(args.objects)
+    names = defined(args.objects, args.macho)
     if not {"pginline_vector_magic", "pginline_vector_init"} <= names:
         raise SystemExit("Missing renamed pgvector module magic/init")
     if {"Pg_magic_func", "_PG_init"} & names:
@@ -80,7 +87,8 @@ def main():
         "}",
     ]
     args.destination.write_text("\n".join(code) + "\n", encoding="ascii")
-    print(f"PASS: windows-pgvector-static-symbols ({len(functions)} SQL function pairs; {len(required)} installation functions)")
+    platform = "macos" if args.macho else "windows"
+    print(f"PASS: {platform}-pgvector-static-symbols ({len(functions)} SQL function pairs; {len(required)} installation functions)")
 
 
 if __name__ == "__main__":

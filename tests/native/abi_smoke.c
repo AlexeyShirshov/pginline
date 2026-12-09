@@ -364,6 +364,17 @@ int main(int argc, char **argv)
     check(memmem(identity.data, identity.length, pid_row, 11+pid_length) != NULL,
           "PostgreSQL backend is not in the caller process");
     pginline_free(identity.data);
+    /* The archive smoke creates the extension in the copied fixture.
+     * Exercise its code through the public shared-library ABI as well;
+     * exact descriptor restoration is still required after close. */
+    if (!strcmp(argv[1], "normal") || !strcmp(argv[1], "reopen")) {
+        pginline_buffer distance = query("SELECT ('[1,2,3]'::vector <-> '[1,2,4]'::vector)::text");
+        const uint8_t vector_row[] = {'D',0,0,0,11,0,1,0,0,0,1,'1'};
+        check(memmem(distance.data, distance.length, vector_row, sizeof(vector_row)) != NULL,
+              "Static vector distance through the shared ABI failed");
+        pginline_free(distance.data);
+        puts("PASS: macos-abi-static-pgvector");
+    }
     if (!strcmp(argv[1], "reopen")) {
         pginline_buffer persisted = query("SELECT v::text FROM macos_abi_probe");
         const uint8_t expected[] = {'D',0,0,0,12,0,1,0,0,0,2,'4','2'};

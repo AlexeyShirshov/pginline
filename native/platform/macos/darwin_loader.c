@@ -1,6 +1,6 @@
-/* The native archive includes the exact configured PostgreSQL PL/pgSQL
- * objects. Return only reviewed symbol addresses for the canonical
- * locator under pkglib_path. No fallback to dlopen/dlsym. */
+/* The native archive contains reviewed PL/pgSQL and pgvector objects.
+ * Return only reviewed symbols for canonical locators under pkglib_path.
+ * Never fall back to the operating system dynamic loader. */
 #include "darwin_loader.h"
 #include <errno.h>
 #include <stddef.h>
@@ -15,7 +15,8 @@ extern void plpgsql_validator(void);
 extern void pg_finfo_plpgsql_call_handler(void);
 extern void pg_finfo_plpgsql_inline_handler(void);
 extern void pg_finfo_plpgsql_validator(void);
-static char plpgsql_handle;
+extern void *pginline_vector_symbol(const char *name);
+static char plpgsql_handle, vector_handle;
 static _Thread_local char *error_text;
 static _Thread_local pginline_darwin_loader_counts counts;
 
@@ -42,17 +43,30 @@ void *pginline_darwin_redirect_dlopen(const char *file, int mode)
 {
     (void)mode;
     size_t prefix = strlen(pkglib_path);
-    if (!prefix || !file || strncmp(file, pkglib_path, prefix) ||
-        strcmp(file + prefix, "/plpgsql.dylib")) {
-        rejected("PgInline Darwin: library is not in the reviewed static registry");
-        return NULL;
+    if (prefix && file && !strncmp(file, pkglib_path, prefix)) {
+        const char *locator = file + prefix;
+        void *handle = NULL;
+        if (!strcmp(locator, "/plpgsql.dylib")) handle = &plpgsql_handle;
+        else if (!strcmp(locator, "/vector.dylib")) handle = &vector_handle;
+        if (handle) {
+            error_text = NULL;
+            ++counts.opens;
+            return handle;
+        }
     }
-    error_text = NULL;
-    ++counts.opens;
-    return &plpgsql_handle;
+    rejected("PgInline Darwin: library is not in the reviewed static registry");
+    return NULL;
 }
 void *pginline_darwin_redirect_dlsym(void *handle, const char *symbol)
 {
+    if (handle == &vector_handle && symbol) {
+        void *address = pginline_vector_symbol(symbol);
+        if (address) {
+            error_text = NULL;
+            ++counts.symbols;
+            return address;
+        }
+    }
     if (handle == &plpgsql_handle && symbol) {
         for (size_t i = 0; i < sizeof(plpgsql_entries)/sizeof(plpgsql_entries[0]); ++i) {
             if (!strcmp(symbol, plpgsql_entries[i].name)) {
@@ -67,7 +81,7 @@ void *pginline_darwin_redirect_dlsym(void *handle, const char *symbol)
 }
 int pginline_darwin_redirect_dlclose(void *handle)
 {
-    if (handle != &plpgsql_handle) {
+    if (handle != &plpgsql_handle && handle != &vector_handle) {
         rejected("PgInline Darwin: unknown extension handle");
         return -1;
     }
