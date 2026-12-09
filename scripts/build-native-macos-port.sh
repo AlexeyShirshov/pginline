@@ -149,7 +149,7 @@ if grep -Eq 'plpgsql|pglite-rs|/opt/homebrew/|/usr/local/Cellar/' "$output/provi
 fi
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -pthread \
     -I"$root/native/include" "$root/tests/native/abi_smoke.c" \
-    -L"$output/bridge" -Wl,-rpath,"$output/bridge" -lpginline -o "$output/macos_abi_smoke"
+    -L"$output/bridge" -Wl,-rpath,"$output/bridge" -lpginline -lproc -o "$output/macos_abi_smoke"
 echo "PASS: macos-provider-dylib-abi8"
 {
     cat "$root/native/upstream.lock"

@@ -197,9 +197,12 @@ static struct fd_inventory snapshot(const char *phase)
           bytes % (int)sizeof(descriptors[0]) == 0, "Cannot enumerate Darwin descriptors");
     for (size_t i = 0; i < (size_t)bytes / sizeof(descriptors[0]); ++i) {
         int fd = descriptors[i].proc_fd;
-        struct stat st;
+        struct stat st = {0};
         int flags = fcntl(fd, F_GETFD);
-        if (flags < 0 || fstat(fd, &st) != 0) continue;
+        /* Include kqueue and other valid descriptors without stat metadata.
+         * No engine thread is changing this table between ABI requests. */
+        check(flags >= 0, "Cannot inspect Darwin descriptor flags");
+        (void)fstat(fd, &st);
         check(result.count < sizeof(result.item)/sizeof(result.item[0]), "Unexpected host fd inventory size");
         result.item[result.count++] = (struct fd_item){fd, flags, st.st_dev, st.st_ino};
         printf("NATIVE-FD %s %d dev=%llu ino=%llu flags=%d\n",
@@ -344,8 +347,14 @@ int main(int argc, char **argv)
     char pid[32];
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     pginline_buffer identity = query("SELECT pg_backend_pid()::text");
-    check(memmem(identity.data, identity.length, pid, strlen(pid)) != NULL &&
-          !memmem(identity.data, identity.length, "CXX000", 6), "Wrong PostgreSQL process");
+    size_t pid_length = strlen(pid);
+    uint8_t pid_row[64] = {'D',0,0,0,0,0,1,0,0,0,0};
+    check(pid_length <= sizeof(pid_row)-11, "Unexpected host PID length");
+    pid_row[4] = (uint8_t)(10+pid_length);
+    pid_row[10] = (uint8_t)pid_length;
+    memcpy(pid_row+11, pid, pid_length);
+    check(memmem(identity.data, identity.length, pid_row, 11+pid_length) != NULL,
+          "PostgreSQL backend is not in the caller process");
     pginline_free(identity.data);
     if (!strcmp(argv[1], "reopen")) {
         pginline_buffer persisted = query("SELECT v::text FROM macos_abi_probe");
@@ -391,13 +400,16 @@ int main(int argc, char **argv)
           memmem(setup.data, setup.length, "INSERT 0 1", 10), "ABI persistent setup failed");
     pginline_free(setup.data);
     setup = query("DO $$ BEGIN IF (SELECT v FROM macos_abi_probe) <> 42 THEN RAISE EXCEPTION 'static plpgsql'; END IF; END $$");
-    check(memmem(setup.data, setup.length, "C\0\0\0\7DO", 7) != NULL, "Static PL/pgSQL through ABI failed");
+    const uint8_t do_done[] = {'C',0,0,0,7,'D','O',0};
+    check(memmem(setup.data, setup.length, do_done, sizeof(do_done)) != NULL,
+          "Static PL/pgSQL through ABI failed");
     pginline_free(setup.data);
     setup = query("SET statement_timeout = '150ms'");
     pginline_free(setup.data);
     setup = query("SELECT pg_sleep(3)");
     check(memmem(setup.data, setup.length, "C57014", 6) &&
-          memmem(setup.data, setup.length, "canceling statement due to statement timeout", 43),
+          memmem(setup.data, setup.length, "canceling statement due to statement timeout",
+                 sizeof("canceling statement due to statement timeout") - 1),
           "Uncontrolled ABI exchange lost private timer");
     pginline_free(setup.data);
     setup = query("SET statement_timeout = 0"); pginline_free(setup.data);
