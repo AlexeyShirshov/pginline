@@ -95,6 +95,7 @@ jobs:
           set -euo pipefail
           runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
           data="$RUNNER_TEMP/pginline-managed-jit-cluster"
+          rm -rf -- "$data" "$data-nonempty" "$data-incompatible" "$data-symlink" "$data-missing-target"
           dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
           dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- write "$data" "$runtime" | tee artifacts/macos-port/managed-jit-write.log
           dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- read "$data" "$runtime" | tee artifacts/macos-port/managed-jit-read.log
