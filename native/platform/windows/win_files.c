@@ -83,6 +83,51 @@ static bool valid_chars(const wchar_t *path)
     return true;
 }
 
+/* Normalize only already-absolute paths. In particular, do not ask an
+ * ANSI/CRT path helper to resolve a path relative to the host cwd, or rely
+ * on the host process manifest/registry long-path setting. Keep the root
+ * and collapse dot components lexically before applying the \\?\ prefix. */
+static wchar_t *normalize_absolute(wchar_t *path)
+{
+    size_t root;
+    if (drive_absolute(path)) root = 3;
+    else if (unc_absolute(path)) {
+        const wchar_t *p = path + 2;
+        while (*p && !slash(*p)) ++p;
+        ++p;
+        while (*p && !slash(*p)) ++p;
+        root = (size_t)(p - path);
+        if (*p) ++root;
+    } else {
+        free(path); SetLastError(ERROR_INVALID_NAME); return NULL;
+    }
+    size_t read = root, write = root;
+    while (path[read]) {
+        while (slash(path[read])) ++read;
+        if (!path[read]) break;
+        size_t begin = read;
+        while (path[read] && !slash(path[read])) ++read;
+        size_t n = read - begin;
+        if (n == 1 && path[begin] == L'.') continue;
+        if (n == 2 && path[begin] == L'.' && path[begin+1] == L'.') {
+            while (write > root && !slash(path[write-1])) --write;
+            if (write > root) --write;
+            continue;
+        }
+        /* The extended-length namespace preserves trailing dots/spaces.
+         * Reject them instead of silently selecting a different pathname. */
+        if (n > 255 || path[begin+n-1] == L'.' || path[begin+n-1] == L' ') {
+            free(path); SetLastError(n > 255 ? ERROR_FILENAME_EXCED_RANGE : ERROR_INVALID_NAME);
+            return NULL;
+        }
+        if (write && !slash(path[write-1])) path[write++] = L'\\';
+        memmove(path+write,path+begin,n*sizeof(*path));
+        write += n;
+    }
+    path[write] = 0;
+    return path;
+}
+
 static wchar_t *resolve(pginline_win_files *files, const char *path, bool require_absolute)
 {
     if (!on_owner(files)) return NULL;
@@ -108,22 +153,7 @@ static wchar_t *resolve(pginline_win_files *files, const char *path, bool requir
         memcpy(combined + a + 1, input, (b + 1) * sizeof(*combined));
         free(input);
     }
-    /* GetFullPathNameW sees only fully qualified input. It cannot consult
-     * per-drive current-directory variables or the process current directory. */
-    DWORD cap = GetFullPathNameW(combined, 0, NULL, NULL);
-    if (!cap || cap > 32760) {
-        DWORD error = cap ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
-        free(combined); SetLastError(error); return NULL;
-    }
-    wchar_t *full = malloc((size_t)cap * sizeof(*full));
-    if (!full) { free(combined); SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    DWORD n = GetFullPathNameW(combined, cap, full, NULL);
-    free(combined);
-    if (!n || n >= cap || !absolute(full)) {
-        DWORD error = !n ? GetLastError() : ERROR_INVALID_NAME;
-        free(full); SetLastError(error); return NULL;
-    }
-    return full;
+    return normalize_absolute(combined);
 }
 
 static wchar_t *extended(const wchar_t *path)

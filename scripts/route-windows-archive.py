@@ -52,10 +52,10 @@ def main():
                   ("CreateFileA",),
                   ("GetFileAttributesA", "GetFileAttributesExA"),
                   ("CloseHandle",), ("_open_osfhandle",), ("close", "_close"),
-                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("closedir",), ("getenv",)):
+                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("readdir",), ("closedir",), ("getenv",)):
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
-    for group in (("CreateEventA",), ("CreateSemaphoreA",),
+    for group in (("CreateEventA",), ("CreateSemaphoreA",), ("CreateFileMappingA",), ("OpenFileMappingA",),
                   ("SetErrorMode",), ("SetUnhandledExceptionFilter",),
                   ("CreateProcessA",), ("TerminateProcess",), ("system",)):
         if not has(*group):

@@ -79,6 +79,25 @@ internal static partial class Program
             }
             Require(db.Scalar<int>("SELECT id FROM windows_durable") == 42, "Persistence/parameter binding failed.");
             Require(db.Scalar<string>("SELECT current_user::text") == "postgres", "Wrong private engine user.");
+            // A filesystem entry, not just Unicode SQL text: prove UTF-8
+            // names round-trip through PostgreSQL's actual directory and
+            // file primitives without process ANSI codepage substitution.
+            const string unicodeFile = "данные-東京-🌍.txt";
+            const string unicodeContent = "Привет 世界";
+            File.WriteAllText(Path.Combine(data, unicodeFile), unicodeContent, new UTF8Encoding(false));
+            Require(db.Scalar<string>("SELECT pg_read_file($1)", PgParameter.Text(unicodeFile)) == unicodeContent,
+                "Unicode relative file read failed.");
+            Require(db.Scalar<long>("SELECT count(*) FROM pg_ls_dir('.') AS x(name) WHERE name=$1",
+                PgParameter.Text(unicodeFile)) == 1, "Unicode directory enumeration failed.");
+            Require(db.Scalar<long>("SELECT (pg_stat_file($1)).size", PgParameter.Text(unicodeFile)) ==
+                Encoding.UTF8.GetByteCount(unicodeContent), "Unicode file stat failed.");
+            File.Delete(Path.Combine(data, unicodeFile));
+            if (data.Any(c => c > 127) &&
+                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")!.Any(c => c > 127))
+                Console.WriteLine("PASS: windows-dll-unicode-paths");
+            if (data.Length > 260 &&
+                Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH")!.Length > 260)
+                Console.WriteLine("PASS: windows-dll-long-paths");
             db.Execute("DO $$ BEGIN IF 1 <> 1 THEN RAISE EXCEPTION 'unexpected'; END IF; END $$");
             ParameterSmoke.Run(db);
             await BatchAndTypeSmoke.RunAsync(db);
