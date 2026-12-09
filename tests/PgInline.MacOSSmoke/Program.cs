@@ -77,20 +77,35 @@ internal static class Program
                     "Statically linked PL/pgSQL did not execute through the managed ABI.");
                 Console.WriteLine("PASS: macos-managed-jit-sql-plpgsql");
 
+                db.Execute("SET statement_timeout = '200ms'");
+                try
+                {
+                    db.Query("SELECT pg_sleep(3)");
+                    throw new InvalidOperationException("The server statement_timeout did not interrupt pg_sleep.");
+                }
+                catch (PgSqlException error) when (
+                    error.SqlState == "57014" &&
+                    error.Message.Contains("statement timeout", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine("PASS: macos-managed-jit-server-statement-timeout");
+                }
+                db.Execute("SET statement_timeout = 0");
+
                 try
                 {
                     db.Query("SELECT pg_sleep(3)",
                         new PgCommandOptions(Timeout: TimeSpan.FromMilliseconds(200)));
                     throw new InvalidOperationException("The managed command timeout did not cancel pg_sleep.");
                 }
-                catch (PgSqlException error) when (
-                    error.SqlState == "57014" &&
-                    error.Message.Contains("statement timeout", StringComparison.OrdinalIgnoreCase))
+                catch (TimeoutException error) when (
+                    error.InnerException is PgSqlException sql &&
+                    sql.SqlState == "57014" &&
+                    sql.Message.Contains("user request", StringComparison.OrdinalIgnoreCase))
                 {
-                    Console.WriteLine("PASS: macos-managed-jit-statement-timeout");
+                    Console.WriteLine("PASS: macos-managed-jit-command-cancellation");
                 }
                 Require(db.Query("SELECT 42::text").Rows[0][0] == "42",
-                    "The managed session did not recover after statement timeout.");
+                    "The managed session did not recover after timeout/cancellation.");
 
                 var hostIo = Task.Run(() =>
                 {
