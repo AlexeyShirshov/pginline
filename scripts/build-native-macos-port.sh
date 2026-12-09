@@ -72,7 +72,18 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
 # Reuse PostgreSQL's own licensed getopt implementation with private globals.
 # The Darwin configuration provides libc getopt variables, so getopt.c must
 # not define a second copy: our adapter owns those data symbols instead.
-grep -Eq '^#define HAVE_INT_OPTERR 1
+grep -Eq '^#define HAVE_INT_OPTERR 1$' "$engine/build/src/include/pg_config.h"
+clang -O2 -fPIC -D_DARWIN_C_SOURCE \
+    -Dgetopt=pginline_darwin_redirect_getopt \
+    -Doptind=pginline_darwin_redirect_optind -Doptarg=pginline_darwin_redirect_optarg \
+    -Dopterr=pginline_darwin_redirect_opterr -Doptopt=pginline_darwin_redirect_optopt \
+    -Doptreset=pginline_darwin_redirect_optreset \
+    -I"$engine/build/src/include" -I"$upstream/postgres-pglite/src/include" \
+    -c "$upstream/postgres-pglite/src/port/getopt.c" -o "$output/darwin_getopt.o"
+python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
+    "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
+    --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
+    --objcopy "$objcopy"
 # Dynamic lookup for extensions is acceptable only in this disposable test.
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
     -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
@@ -94,44 +105,6 @@ nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
     flex --version
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch)
-    (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
-    "$objcopy" --version
-    cat "$output/macho-dependencies.log"
-} > "$output/build-info.txt"
-echo "PASS: macos-pinned-postgresql-source"
-echo "PASS: macos-native-archive-link-$rid"
- "$engine/build/src/include/pg_config.h"
-clang -O2 -fPIC -D_DARWIN_C_SOURCE \
-    -Dgetopt=pginline_darwin_redirect_getopt \
-    -Doptind=pginline_darwin_redirect_optind -Doptarg=pginline_darwin_redirect_optarg \
-    -Dopterr=pginline_darwin_redirect_opterr -Doptopt=pginline_darwin_redirect_optopt \
-    -Doptreset=pginline_darwin_redirect_optreset \
-    -I"$engine/build/src/include" -I"$upstream/postgres-pglite/src/include" \
-    -c "$upstream/postgres-pglite/src/port/getopt.c" -o "$output/darwin_getopt.o"
-python3 "$root/scripts/route-macos-archive.py" "$engine/libpglite.a" \
-    "$output/darwin_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log" \
-    --extra-adapter "$output/darwin_environment.o" --extra-adapter "$output/darwin_getopt.o" \
-    --objcopy "$objcopy"
-# Dynamic lookup for extensions is acceptable only in this disposable test.
-clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE \
-    -I"$upstream/native" -I"$platform" "$root/tests/native/macos/engine_probe.c" \
-    "$output/darwin_paths.o" -Wl,-force_load,"$output/libpglite-scoped.a" \
-    -Wl,-export_dynamic -lz -pthread -o "$output/macos_engine_probe"
-[[ "$(lipo -archs "$output/macos_engine_probe")" == "$arch" ]]
-otool -hv "$output/macos_engine_probe" > "$output/macho-header.log"
-otool -L "$output/macos_engine_probe" > "$output/macho-dependencies.log"
-nm -u "$engine/libpglite.a" > "$output/archive-undefined-symbols.log"
-nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
-{
-    cat "$root/native/upstream.lock"
-    printf '\nPORT=%s-foundation\nARCH=%s\n' "$rid" "$arch"
-    sw_vers
-    clang --version
-    xcrun --show-sdk-version
-    bison --version
-    flex --version
-    (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
     shasum -a 256 "$engine/libpglite.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe"
     "$objcopy" --version

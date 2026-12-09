@@ -40,6 +40,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Validate port script syntax before native compilation
+        shell: bash
+        run: |
+          bash -n scripts/build-native-macos-port.sh
+          bash -n scripts/smoke-macos-port.sh
+          python3 -m py_compile scripts/route-macos-archive.py
       - name: Install native parser build tools
         shell: bash
         run: |
