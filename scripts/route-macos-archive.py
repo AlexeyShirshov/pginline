@@ -18,6 +18,15 @@ RESOURCE_NAMES = {
     "close", "closedir", "fclose", "readdir", "dup", "dup2", "pipe",
     "kqueue", "socket", "accept", "shm_open", "fcntl", "fflush", "setvbuf",
 }
+# The actual #63 inventories contain these environment and parser imports.
+# Plain data symbols are redirected too; never use TLS replacements for
+# the existing Mach-O ordinary data relocations.
+ENV_NAMES = {
+    "environ", "getenv", "setenv", "unsetenv", "setlocale", "localeconv",
+    "localtime", "strftime", "getopt", "optarg", "optind", "opterr",
+    "optreset", "_NSGetArgv",
+}
+OTHER_ENV_NAMES = {"putenv", "clearenv", "setproctitle", "setproctitle_fast", "tzset"}
 # A new creator/ownership-transfer API must be reviewed before it can
 # bypass the registry. Dynamic modules remain a separate boundary.
 OTHER_RESOURCE_NAMES = {
@@ -56,9 +65,9 @@ def mapping_for(external, adapter):
     mapping = {}
     for name in sorted(external):
         base, sep, variant = name.removeprefix("_").partition("$")
-        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES:
+        if base in OTHER_PATH_NAMES | OTHER_RESOURCE_NAMES | OTHER_ENV_NAMES:
             raise SystemExit(f"Unreviewed pathname reference: {name}")
-        if base not in PATH_NAMES | RESOURCE_NAMES:
+        if base not in PATH_NAMES | RESOURCE_NAMES | ENV_NAMES:
             continue
         if sep and variant not in VARIANTS.get(base, set()):
             raise SystemExit(f"Unreviewed Darwin pathname ABI: {name}")
@@ -67,9 +76,9 @@ def mapping_for(external, adapter):
             raise SystemExit(f"Missing private pathname adapter: {target}")
         mapping[name] = target
     present = {target.removeprefix(PREFIX) for target in mapping.values()}
-    missing = (PATH_NAMES | RESOURCE_NAMES) - present
+    missing = (PATH_NAMES | RESOURCE_NAMES | ENV_NAMES) - present
     if missing:
-        raise SystemExit(f"Expected pathname/resource references absent: {sorted(missing)}")
+        raise SystemExit(f"Expected pathname/resource/environment references absent: {sorted(missing)}")
     return mapping
 
 
@@ -80,11 +89,15 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("mapping", type=Path)
     parser.add_argument("--objcopy", required=True)
+    parser.add_argument("--extra-adapter", action="append", type=Path, default=[])
     args = parser.parse_args()
     defined = symbols(args.archive)
     before = symbols(args.archive, undefined=True)
     external = before - defined
-    mapping = mapping_for(external, symbols(args.adapter))
+    adapter_symbols = symbols(args.adapter)
+    for adapter in args.extra_adapter:
+        adapter_symbols |= symbols(adapter)
+    mapping = mapping_for(external, adapter_symbols)
     args.mapping.write_text("".join(f"{old} {new}\n" for old, new in mapping.items()))
     subprocess.run([args.objcopy, f"--redefine-syms={args.mapping}",
                     str(args.archive), str(args.destination)], check=True)
