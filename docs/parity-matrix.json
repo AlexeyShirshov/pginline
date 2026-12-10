@@ -16,11 +16,11 @@
     "native-constraint": "Requires an explicit native equivalent or an agreed scope decision; no ADO.NET/network compatibility layer."
   },
   "candidateEvidence": {
-    "verifiedRun": "https://github.com/AlexeyShirshov/pginline/actions/runs/48380095692",
-    "verifiedPullRequest": "https://github.com/AlexeyShirshov/pginline/pull/74",
+    "verifiedRun": "https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492",
+    "verifiedPullRequest": "https://github.com/AlexeyShirshov/pginline/pull/75",
     "rids": ["linux-x64", "linux-arm64", "win-x64", "osx-x64", "osx-arm64"],
     "executionModes": ["jit", "native-aot"],
-    "scope": "Standalone native/package/managed platform gates, including installed macOS cross-runtime crash recovery. Nextorm #461/#462 and publication remain open. The five-RID reference fixture expansion is a new mandatory gate, not evidence from this previous run."
+    "scope": "Verified standalone native/package/managed gates, installed macOS cross-runtime crash recovery and all ten five-RID JIT/Native AOT stock SQL differential cases (17 named SQL scenarios). Publication requires the exact release gate. Nextorm consumption and parity remain open in pginline#76 and nextorm#461/#462."
   },
   "features": [
     {
@@ -566,9 +566,9 @@
     },
     {
       "id": "distribution",
-      "capability": "Five-RID standalone NuGet candidate, automatic resolution, hashes, notices and installed execution verified; release publication and Nextorm consumption remain outstanding",
+      "capability": "Five-RID standalone NuGet candidate, automatic resolution, hashes, notices and installed execution verified; exact release publication remains gated",
       "owner": "driver",
-      "status": "planned",
+      "status": "candidate-gated",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/21"
       ],
@@ -577,11 +577,12 @@
     },
     {
       "id": "parity",
-      "capability": "17 deterministic SQL cases against stock PostgreSQL 17.5, required independently in JIT and Native AOT on all five RIDs; performance baselines and Nextorm integration/parity are separate requirements",
+      "capability": "Verified 17-case deterministic SQL differential gate against stock PostgreSQL 17.5 in JIT and Native AOT on all five RIDs; Nextorm integration and full provider parity remain follow-up requirements",
       "owner": "nextorm+driver",
-      "status": "planned",
+      "status": "candidate-gated",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/22",
+        "https://github.com/AlexeyShirshov/pginline/issues/76",
         "https://github.com/AlexeyShirshov/nextorm/issues/462"
       ],
       "markers": [],
