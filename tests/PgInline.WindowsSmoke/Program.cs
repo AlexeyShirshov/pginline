@@ -23,6 +23,11 @@ internal static partial class Program
         Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
         Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 8, "Incorrect native ABI/RID.");
+        if (args.Length == 3 && args[0] == "--reference-parity")
+        {
+            RegressionSmoke.ReferenceParity(args[1], args[2]);
+            return;
+        }
         Require(args.Length == 2 && args[0] is "write" or "write-empty" or "read" or "bad-startup" or "crash-write" or "crash-reopen", "Expected mode and data path.");
         string mode = args[0], data = Path.GetFullPath(args[1]);
         if (mode is "crash-write" or "crash-reopen")

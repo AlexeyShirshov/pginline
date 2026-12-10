@@ -22,6 +22,11 @@ internal static class Program
 
     private static void Run(string[] args)
     {
+        if (OperatingSystem.IsMacOS() && args.Length == 3 && args[0] == "--reference-parity")
+        {
+            global::PgInline.Smoke.RegressionSmoke.ReferenceParity(args[1], args[2]);
+            return;
+        }
         if (!OperatingSystem.IsMacOS() || args.Length is not (2 or 3) ||
             args[0] is not ("write" or "write-empty" or "read" or "bad-startup" or "crash-write" or "crash-reopen" or "crash-verify"))
             throw new ArgumentException("Usage: PgInline.MacOSSmoke mode data-directory [development-runtime-directory]");

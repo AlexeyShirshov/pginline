@@ -11,5 +11,6 @@
     <Compile Include="../PgInline.Smoke/BatchAndTypeSmoke.cs" Link="BatchAndTypeSmoke.cs" />
     <Compile Include="../PgInline.Smoke/LifecycleSmoke.cs" Link="LifecycleSmoke.cs" />
     <Compile Include="../PgInline.Smoke/CopyVectorSmoke.cs" Link="CopyVectorSmoke.cs" />
+    <Compile Include="../PgInline.Smoke/RegressionSmoke.cs" Link="RegressionSmoke.cs" />
   </ItemGroup>
 </Project>

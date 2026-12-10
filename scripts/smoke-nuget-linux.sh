@@ -45,6 +45,7 @@ ET.SubElement(ET.SubElement(project, "ItemGroup"), "PackageReference",
 ET.ElementTree(project).write(root / "consumer/Consumer.csproj", encoding="utf-8")
 PY
 cp "$root/tests/PgInline.PackageConsumer/Program.cs" "$fixture/consumer/Program.cs"
+cp "$root/tests/PgInline.Smoke/RegressionSmoke.cs" "$fixture/consumer/"
 cd "$fixture/consumer"
 dotnet restore --configfile "$fixture/NuGet.Config" --packages "$NUGET_PACKAGES"
 dotnet build --no-restore -c Release -o "$fixture/built app"
@@ -98,4 +99,10 @@ id_second="$(sed -n 's/^SYSTEM_ID=//p' "$fixture/second.log")"
 echo "PASS: independent-cluster-identities"
 echo "PASS: clean-nuget-consumer"
 
+python3 "$root/scripts/smoke-installed-parity.py" "$fixture" "$PGINLINE_RID" jit -- \
+    "$(command -v dotnet)" "$fixture/rid publish/Consumer.dll"
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+    cp "$fixture/parity-jit.log" "$RUNNER_TEMP/installed-linux-parity.log"
+    cp "$fixture/parity-jit.trace" "$RUNNER_TEMP/installed-linux-parity.trace"
+fi
 echo "PASS: installed-$PGINLINE_RID"

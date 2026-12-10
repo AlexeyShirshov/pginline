@@ -166,4 +166,11 @@ python3 "$root/scripts/smoke-macos-crash.py" "$(command -v dotnet)" \
 grep -Fx 'PASS: macos-installed-crash-jit-to-aot' "$fixture/cross-runtime-crash.log"
 grep -Fx 'PASS: macos-installed-crash-aot-to-jit' "$fixture/cross-runtime-crash.log"
 grep -Fx 'PASS: macos-installed-cross-runtime-crash-recovery' "$fixture/cross-runtime-crash.log"
+python3 "$root/scripts/smoke-installed-parity.py" "$fixture" "$rid" jit -- \
+    "$(command -v dotnet)" "$fixture/rid/Consumer.dll"
+python3 "$root/scripts/smoke-installed-parity.py" "$fixture" "$rid" native-aot -- "$fixture/aot/Consumer"
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+    cp "$fixture/parity-jit.log" "$RUNNER_TEMP/installed-macos-parity-jit.log"
+    cp "$fixture/parity-native-aot.log" "$RUNNER_TEMP/installed-macos-parity-aot.log"
+fi
 echo "PASS: installed-$rid-jit-aot"

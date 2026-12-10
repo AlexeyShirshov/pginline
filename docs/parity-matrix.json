@@ -10,9 +10,17 @@
   },
   "statusDefinitions": {
     "baseline": "A baseline check is implemented and must pass on both Linux x64 and ARM64 JIT runs; additional execution modes have independent gates. This is not a claim about unsupported platforms.",
-    "planned": "Capability is a parity target; not implemented or validated by this milestone.",
+    "planned": "Capability is a parity target; not implemented or fully validated by this milestone.",
+    "candidate-gated": "Standalone capability has passed a recorded native installed-package candidate gate; rerun the same mandatory gate on the exact release commit. Not a Nextorm integration or publication claim.",
     "version-gated": "Requires later PostgreSQL engine features; actual capability gate and integration test must be verified before advertising.",
     "native-constraint": "Requires an explicit native equivalent or an agreed scope decision; no ADO.NET/network compatibility layer."
+  },
+  "candidateEvidence": {
+    "verifiedRun": "https://github.com/AlexeyShirshov/pginline/actions/runs/48380095692",
+    "verifiedPullRequest": "https://github.com/AlexeyShirshov/pginline/pull/74",
+    "rids": ["linux-x64", "linux-arm64", "win-x64", "osx-x64", "osx-arm64"],
+    "executionModes": ["jit", "native-aot"],
+    "scope": "Standalone native/package/managed platform gates, including installed macOS cross-runtime crash recovery. Nextorm #461/#462 and publication remain open. The five-RID reference fixture expansion is a new mandatory gate, not evidence from this previous run."
   },
   "features": [
     {
@@ -535,9 +543,9 @@
     },
     {
       "id": "platforms",
-      "capability": "Windows and macOS native engine support",
+      "capability": "Windows x64 and macOS Intel/ARM64 native engines; matching runtime resources, isolated host, SQL/bootstrap, extensions, clean reopen and process-crash gates",
       "owner": "native",
-      "status": "planned",
+      "status": "candidate-gated",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/17",
         "https://github.com/AlexeyShirshov/pginline/issues/18"
@@ -547,9 +555,9 @@
     },
     {
       "id": "aot",
-      "capability": "Native AOT installed-package full managed regression on Linux x64 and ARM64 (independent CI gate); other supported platforms pending",
+      "capability": "Installed-package JIT and Native AOT on linux-x64, linux-arm64, win-x64, osx-x64 and osx-arm64; mode, ABI/RID and managed regressions are mandatory",
       "owner": "driver",
-      "status": "planned",
+      "status": "candidate-gated",
       "issues": [
         "https://github.com/AlexeyShirshov/pginline/issues/20"
       ],
@@ -558,7 +566,7 @@
     },
     {
       "id": "distribution",
-      "capability": "Self-contained NuGet package, matching native/runtime assets and notices",
+      "capability": "Five-RID standalone NuGet candidate, automatic resolution, hashes, notices and installed execution verified; release publication and Nextorm consumption remain outstanding",
       "owner": "driver",
       "status": "planned",
       "issues": [
@@ -569,7 +577,7 @@
     },
     {
       "id": "parity",
-      "capability": "Stock PostgreSQL 17.5 deterministic SQL differential test and performance baselines; Nextorm integration/parity remains pending",
+      "capability": "17 deterministic SQL cases against stock PostgreSQL 17.5, required independently in JIT and Native AOT on all five RIDs; performance baselines and Nextorm integration/parity are separate requirements",
       "owner": "nextorm+driver",
       "status": "planned",
       "issues": [

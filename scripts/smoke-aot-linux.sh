@@ -105,4 +105,6 @@ python3 "$root/scripts/verify-aot-smoke.py" "$fixture"
 echo "PASS: native-aot-installed-$PGINLINE_RID"
 if [[ "${PGINLINE_REFERENCE_PARITY:-0}" == 1 ]]; then
     bash "$root/scripts/smoke-reference-postgres.sh" "$app" "$fixture"
+else
+    python3 "$root/scripts/smoke-installed-parity.py" "$fixture" "$PGINLINE_RID" native-aot -- "$app"
 fi
