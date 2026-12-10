@@ -8,6 +8,9 @@
 *.py text eol=lf
 *.patch text eol=lf
 native/upstream.lock text eol=lf
+# Native build inputs are parsed and byte-compared by the build scripts
+# (e.g. exports.txt against nm output); CRLF breaks those comparisons.
+native/** text eol=lf
 
 # Binary assets: never convert.
 *.png binary

@@ -13,6 +13,9 @@ end_of_line = lf
 [upstream.lock]
 end_of_line = lf
 
+[native/**]
+end_of_line = lf
+
 [*.{cs,vb}]
 dotnet_naming_rule.private_members_with_underscore.symbols  = private_fields
 dotnet_naming_rule.private_members_with_underscore.style    = prefix_underscore

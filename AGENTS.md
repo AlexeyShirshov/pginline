@@ -35,7 +35,7 @@ The host ships a large on-demand .NET skills pack. Never load the whole pack: ma
 - Source folders: aim for 5–7 source files directly per folder, with a hard maximum of 10 — in `src/**` and `tests/**` alike. Split larger folders into cohesive subfolders by responsibility; folders with fewer than 5 files are fine. A move only changes the folder: namespaces and the public API stay unchanged.
 - Async naming: use the `Async` suffix only when a method has a synchronous twin. A lone async method keeps the plain name.
 - Public API changes are extend-only (no removed/changed members, no new required parameters); the full design base lives in `.opencode/skills/dotnet-pdca-overlay/SKILL.md` §Дизайн-база — load it before changing public API.
-- Line endings: CRLF throughout (see `.gitattributes`), except the paths `.gitattributes` explicitly keeps LF (`*.sh`, `*.py`, `*.patch`, `native/upstream.lock`) and the byte-compared fixtures it marks `-text`. Preserve CRLF when writing/editing; never leave LF-only or mixed files outside those exceptions. Normalize after edits: `perl -pi -e 's/\r?\n/\r\n/g' <file>`.
+- Line endings: CRLF throughout (see `.gitattributes`), except the paths `.gitattributes` explicitly keeps LF (`*.sh`, `*.py`, `*.patch`, `native/**`) and the byte-compared fixtures it marks `-text`. Preserve CRLF when writing/editing; never leave LF-only or mixed files outside those exceptions. Normalize after edits: `perl -pi -e 's/\r?\n/\r\n/g' <file>`.
 
 ## Tests
 - Run unit tests with `dotnet test tests/PgInline.Tests -c Debug`; focus one test with `--filter "FullyQualifiedName~<TestName>"`. With xUnit v3 native filters also work: `dotnet run --project tests/PgInline.Tests -c Debug -- -class <Namespace.ClassName>` (`-method`, `-namespace`, `-trait`).
