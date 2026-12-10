@@ -45,7 +45,7 @@ public sealed class EngineLifecycleTests(EngineFixture fixture) : EngineTestBase
     public void PreparedStatement_ParameterCountMismatchFailsAndSessionRecovers()
     {
         using var statement = Db.Prepare("SELECT $1::int", PgType.Int32);
-        Assert.ThrowsAny<PgSqlException>(() => statement.Query());
+        Assert.Throws<ArgumentException>(() => statement.Query());
         Assert.Equal(42, Db.Scalar<int>("SELECT 42"));
     }
 
