@@ -9,7 +9,7 @@ Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engin
 - Linux x64 or ARM64 with glibc 2.39 or later (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
 - Windows x64 on a local fixed drive (Windows Server 2022 is the CI reference). Windows preview path roots are limited to 700 UTF-8 bytes; no UNC/reparse-point database directories.
 - macOS 13.0+ on native Apple Silicon or Intel (macOS 15 is the CI reference). Local filesystem, 700 UTF-8-byte path limit; no arbitrary native extensions or parallel backend workers. Ordinary ad-hoc signed hosts are tested, not hardened/notarized app bundles.
-- .NET 10, regular JIT by default; Native AOT is optional. On Linux install the system zlib shared library (`zlib1g` on Ubuntu).
+- .NET 10 or .NET 11, regular JIT by default; Native AOT is optional. On Linux install the system zlib shared library (`zlib1g` on Ubuntu).
 - Run as an unprivileged user with a writable data directory. Windows ARM64, musl, arbitrary native extensions and single-file packaging are not supported by this candidate.
 
 ## Install

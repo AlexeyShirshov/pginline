@@ -31,7 +31,7 @@ class PeHeaderTests(unittest.TestCase):
             verifier.verify_pe(archive, NATIVE, 0x8664)
 
     def test_publish_names_case_insensitive(self):
-        managed = {"lib/net10.0/PgInline.dll"}
+        managed = {"lib/net10.0/PgInline.dll", "lib/net11.0/PgInline.dll"}
         verifier.verify_publish_names(NATIVE, managed)
         for conflicting in ("pginline.dll", "PGINLINE.DLL", "PgInline.dll"):
             with self.subTest(conflicting=conflicting):

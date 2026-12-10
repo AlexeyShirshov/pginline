@@ -1,8 +1,96 @@
 <Project>
+
+  <!--
+    WSL and Windows can share the same working copy, but their build outputs are not
+    compatible (absolute paths, project.assets.json, platform-specific resources).
+    Isolate obj/ and bin/ per host OS so builds from either side do not clobber
+    each other. This is imported before Microsoft.Common.props computes
+    MSBuildProjectExtensionsPath, so restore output is isolated as well.
+    Remove this block if the solution is only ever built on one OS.
+  -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <_HostOs Condition="$([MSBuild]::IsOSPlatform('Windows'))">windows</_HostOs>
+    <_HostOs Condition="$([MSBuild]::IsOSPlatform('Linux'))">linux</_HostOs>
+    <_HostOs Condition="$([MSBuild]::IsOSPlatform('OSX'))">osx</_HostOs>
+    <_HostOs Condition="'$(_HostOs)' == ''">unknown</_HostOs>
+
+    <BaseIntermediateOutputPath>obj/$(_HostOs)/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin/$(_HostOs)/</BaseOutputPath>
+
+    <!-- Stale artifacts from a shared obj/ layout must not be globbed as sources. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <!--
+    Target frameworks are declared per area, because the published libraries and the projects
+    that consume them differ:
+      * src/**            - the published packages multi-target every supported consumer runtime
+                            (SupportedTargetFrameworks below), so a consumer on any supported
+                            runtime gets a matching asset;
+      * tests/**, benchmarks/**, examples/** - non-shipped projects run on the newest supported
+                            runtime only (HostTargetFramework). They compile against the
+                            matching library asset instead of doubling every suite.
+    A project outside those areas must declare its own TargetFramework.
+    The per-area consumption lives in src/Directory.Build.props (applied to
+    SupportedTargetFrameworks) and tests/Directory.Build.props (applied to
+    HostTargetFramework); this root file only declares the two lists.
+  -->
+  <PropertyGroup>
+    <SupportedTargetFrameworks>net10.0;net11.0</SupportedTargetFrameworks>
+    <HostTargetFramework>net11.0</HostTargetFramework>
+  </PropertyGroup>
+
+  <!--
+    Properties shared by every project. Override locally only where a project genuinely differs
+    (e.g. a source generator targets netstandard2.0). Packaging metadata for the published
+    libraries lives in src/PgInline/PgInline.csproj.
+  -->
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <!--
+    Warnings are errors in every project, in every configuration. Nullable and analyzer
+    warnings must be fixed or explicitly suppressed via NoWarn, never left to rot.
+  -->
+  <PropertyGroup>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Audit transitive packages too, not only direct references: a vulnerable transitive
+         dependency then surfaces as NU1901-NU1904 and fails the build via TreatWarningsAsErrors. -->
+    <NuGetAuditMode>all</NuGetAuditMode>
+  </PropertyGroup>
+
+  <!--
+    Nothing is packable unless it opts in (src/PgInline/PgInline.csproj does),
+    so tests, benchmarks and examples cannot be published by accident.
+  -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!--
+    Single version for every project in the repository; bump it here, not per .csproj.
+    Packaging (scripts/pack-linux.sh) overrides it with -p:Version=<release> on the
+    release path, so this is the development default, currently the 0.1.8 release.
+  -->
+  <PropertyGroup>
+    <Version>0.1.8</Version>
+  </PropertyGroup>
+
+  <!--
+    Coverage gate (see AGENTS.md ## Coverage). Measurement is wired into every
+    MTP test project but only activates on an explicit gate run
+    (-p:CoverageGate=true), so narrow filtered local runs stay cheap and are
+    never threshold-checked against a partial suite. The threshold is a single
+    total percentage applied to line and branch coverage, set per project from
+    the measured baseline (see AGENTS.md ## Project specifics for the baseline
+    record). Only MTP test applications consume TestingPlatformCommandLineArguments;
+    the property is inert in library and executable projects.
+  -->
+  <PropertyGroup Condition="'$(CoverageGate)' == 'true'">
+    <TestingPlatformCommandLineArguments>--coverlet --coverlet-output-format cobertura --coverlet-file-prefix $(MSBuildProjectName) --coverlet-threshold 9 --coverlet-threshold-type "line,branch" --coverlet-threshold-stat total</TestingPlatformCommandLineArguments>
+  </PropertyGroup>
+
 </Project>

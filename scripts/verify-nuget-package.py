@@ -227,7 +227,8 @@ def main():
                 and license_node.text == "MIT", "Expected MIT license metadata.")
         require(metadata.findtext("{*}readme") == "README.md", "Missing NuGet README metadata.")
         require("README.md" in names and "LICENSE" in names, "Missing README or LICENSE.")
-        require("lib/net10.0/PgInline.dll" in names, "Missing managed provider assembly.")
+        require("lib/net10.0/PgInline.dll" in names and "lib/net11.0/PgInline.dll" in names,
+                "Missing managed provider assembly.")
         native_names = {name for name in names if name.startswith("runtimes/") and not name.endswith("/")}
         expected_native = {native_path(rid) for rid in RIDS}
         require(native_names <= expected_native, "Unexpected native RID or payload.")

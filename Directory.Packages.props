@@ -1,0 +1,32 @@
+<Project>
+
+  <!-- Central Package Management: projects reference packages without Version;
+       every version is pinned here, once. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <!--
+    Mandatory test stack (see AGENTS.md ## Tests): xUnit 4.0 on Microsoft Testing
+    Platform (MTP v2), plus coverlet.MTP for coverage collection. Versions are
+    pinned here only; test projects reference the packages without Version.
+    Do not substitute the VSTest stack (Microsoft.NET.Test.Sdk,
+    xunit.runner.visualstudio): global.json selects the MTP runner and VSTest
+    data collectors do not work with it.
+  -->
+  <ItemGroup>
+    <PackageVersion Include="coverlet.MTP" Version="10.1.1" />
+    <PackageVersion Include="Microsoft.Testing.Platform" Version="2.5.3" />
+    <PackageVersion Include="xunit.v3.mtp-v2" Version="4.0.4" />
+  </ItemGroup>
+
+  <!--
+    The shipped library has no external runtime package references. When one
+    is added, pin its version here, e.g.:
+
+    <ItemGroup>
+      <PackageVersion Include="Example.Package" Version="1.0.0" />
+    </ItemGroup>
+  -->
+
+</Project>

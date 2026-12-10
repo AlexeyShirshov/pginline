@@ -1,0 +1,12 @@
+<Project>
+
+  <!-- Import the root Directory.Build.props (MSBuild imports only the nearest
+       one, so this file must pull the root in explicitly). -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))" />
+
+  <!-- Published libraries multi-target every supported consumer runtime. -->
+  <PropertyGroup>
+    <TargetFrameworks>$(SupportedTargetFrameworks)</TargetFrameworks>
+  </PropertyGroup>
+
+</Project>

@@ -41,7 +41,7 @@ ET.ElementTree(config).write(root / "NuGet.Config", encoding="utf-8", xml_declar
 project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
 props = ET.SubElement(project, "PropertyGroup")
 for key, value in {
-    "OutputType": "Exe", "TargetFramework": "net10.0", "AssemblyName": "PgInlineAotSmoke",
+    "OutputType": "Exe", "TargetFramework": "net11.0", "AssemblyName": "PgInlineAotSmoke",
     "RuntimeIdentifier": rid, "SelfContained": "true", "PublishAot": "true",
     "Nullable": "enable", "ImplicitUsings": "enable", "AllowUnsafeBlocks": "true",
     "TreatWarningsAsErrors": "true", "ILLinkTreatWarningsAsErrors": "true",

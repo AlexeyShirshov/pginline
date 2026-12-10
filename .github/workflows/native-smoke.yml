@@ -61,6 +61,20 @@ jobs:
       version: 0.0.0-ci.${{ github.run_id }}
       artifact_prefix: ci
 
+  unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '11.0.x'
+      - name: Unit tests with coverage gate
+        shell: bash
+        run: dotnet test tests/PgInline.Tests -c Debug -p:CoverageGate=true
+
   # Preserve the existing required status check; now both RID tests must pass.
   linux-x64:
     needs: [scope, candidate]

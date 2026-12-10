@@ -92,5 +92,7 @@ echo "PASS: linux-native-regular-stdout"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
 "$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
 
+dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
+echo "PASS: integration-tests"
 
 echo "PASS: linux-native-rid"

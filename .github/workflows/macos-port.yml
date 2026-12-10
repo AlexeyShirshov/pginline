@@ -93,7 +93,7 @@ jobs:
           bash scripts/smoke-macos-port.sh artifacts/macos-port 2>&1 | tee artifacts/macos-smoke.log
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Managed JIT in-process bootstrap, SQL and reopen
         shell: bash
         env:
@@ -117,6 +117,8 @@ jobs:
           "$runtime/bin/pg_controldata" "$data" > artifacts/macos-port/managed-jit-control.log
           grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' artifacts/macos-port/managed-jit-control.log
           echo "PASS: macos-managed-jit-write-reopen"
+          export PGINLINE_RUNTIME_PATH="$runtime"
+          dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release 2>&1 | tee artifacts/macos-port/integration-tests.log
       - name: Managed JIT crash recovery and WAL-backed vector indexes
         shell: bash
         env:
@@ -125,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
-          app="$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll"
+          app="$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/osx/Release/net11.0/PgInline.MacOSSmoke.dll"
           python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" "$app" "$runtime" artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
           grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
       - name: Upload port evidence

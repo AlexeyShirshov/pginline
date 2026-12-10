@@ -80,8 +80,9 @@ def main():
             names = package.namelist()
             # RID-specific publish flattens both assets into one output.
             native = "runtimes/win-x64/native/pginline_native.dll"
-            managed = "lib/net10.0/PgInline.dll"
-            if native not in names or managed not in names or Path(native).name.casefold() == Path(managed).name.casefold():
+            managed = ["lib/net10.0/PgInline.dll", "lib/net11.0/PgInline.dll"]
+            if native not in names or any(m not in names for m in managed) \
+                    or any(Path(native).name.casefold() == Path(m).name.casefold() for m in managed):
                 raise SystemExit("Windows native/managed publish filename conflict.")
             if len(names) != len(set(names)):
                 raise SystemExit("Duplicate ZIP entries in layout-test package.")

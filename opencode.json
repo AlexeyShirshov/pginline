@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    "AGENTS.md"
+  ],
+  "references": {
+    "specs": {
+      "path": "docs",
+      "description": "PgInline internal documentation (architecture, native ABI, lifecycle, parity matrix and design docs in docs/*.md)."
+    }
+  },
+  "permission": {
+    "external_directory": {
+      "/home/alex/sources/pginline*/**": "allow"
+    }
+  }
+}

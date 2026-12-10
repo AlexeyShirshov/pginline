@@ -1,7 +1,40 @@
+# Build output (covers the per-host-OS bin/<os>/ and obj/<os>/ layout too)
+[Bb]in/
+[Oo]bj/
 **/bin/
 **/obj/
-artifacts/
 .vs/
+.vscode/
 .idea/
+TestResults/
+coverage/
+artifacts/
 *.user
+*.suo
+*.log
 CMakeUserPresets.json
+
+# BenchmarkDotNet output when run from the repo root; tracked report
+# snapshots (if any) need explicit negations in this file.
+/BenchmarkDotNet.Artifacts/
+
+# Mutation testing output
+/StrykerOutput/
+
+# Generated documentation output (if the project uses DocFX)
+/docs/_site/
+/docs/api/
+/docs/xrefmap.yml
+/docs/obj/
+
+# Python tooling bytecode (benchmark/doc helper scripts)
+__pycache__/
+*.pyc
+
+# Local agent-cycle workspace, if used: evidence and scratch stay local,
+# only status files are versioned. Remove if the project has no such dir.
+/.pdca/*
+/.pdca/scripts/
+!/.pdca/status/
+!/.pdca/status/**/
+!/.pdca/status/**/*.md

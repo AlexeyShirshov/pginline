@@ -1,0 +1,29 @@
+# CRLF in the working tree (matches core.autocrlf=true practice: WSL and
+# Windows share one checkout). Override per path below where bytes matter.
+* text=auto eol=crlf
+
+# Executable/patch/lock inputs must stay LF: CRLF breaks shebangs and
+# byte-compared patch/lock parsing on the Linux/macOS runners.
+*.sh text eol=lf
+*.py text eol=lf
+*.patch text eol=lf
+native/upstream.lock text eol=lf
+
+# Binary assets: never convert.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.xz binary
+*.dll binary
+*.exe binary
+*.nupkg binary
+*.db binary
+*.sqlite binary
+
+# Byte-compared fixtures (golden files, baselines, server-loaded data):
+# checkout must never rewrite their bytes and break a byte-for-byte test.
+tests/parity/** -text

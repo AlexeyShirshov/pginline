@@ -37,7 +37,7 @@ for pattern in ("Microsoft.NETCore.App.Runtime.*", "Microsoft.AspNetCore.App.Run
 ET.ElementTree(config).write(root / "NuGet.Config", encoding="utf-8", xml_declaration=True)
 project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
 props = ET.SubElement(project, "PropertyGroup")
-for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0", "Nullable": "enable",
+for key, value in {"OutputType": "Exe", "TargetFramework": "net11.0", "Nullable": "enable",
                    "ImplicitUsings": "enable", "UseAppHost": "false", "NuGetAudit": "false"}.items():
     ET.SubElement(props, key).text = value
 ET.SubElement(ET.SubElement(project, "ItemGroup"), "PackageReference",

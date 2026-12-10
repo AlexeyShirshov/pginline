@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Install native dependencies
         run: |
           sudo apt-get update
@@ -147,6 +147,7 @@ jobs:
             artifacts/native-source.*/notices/*
             artifacts/pginline-smoke.*/*.trace
             artifacts/pginline-smoke.*/*.log
+            TestResults/*.cobertura.*.xml
             ${{ runner.temp }}/pginline-candidate/*.nupkg
           if-no-files-found: warn
 
@@ -223,7 +224,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Select installed native Darwin build dependencies
         timeout-minutes: 5
         shell: bash
@@ -241,10 +242,12 @@ jobs:
           export LC_ALL=C PGINLINE_EXPECT_AOT=0
           export PGINLINE_NATIVE_PATH="$GITHUB_WORKSPACE/artifacts/macos-port/bridge/libpginline.dylib"
           python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" \
-            "$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll" \
+            "$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/osx/Release/net11.0/PgInline.MacOSSmoke.dll" \
             "$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install" \
             artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
           grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
+          export PGINLINE_RUNTIME_PATH="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
+          dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release 2>&1 | tee artifacts/macos-port/integration-tests.log
           bash scripts/stage-runtime-macos-package.sh artifacts/macos-port
           tar -C artifacts/macos-port/package -czf artifacts/stage.tar.gz .
           # Read-only inspection tool for the independent installed crash
@@ -291,7 +294,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Download independently tested native payloads
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -343,7 +346,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Download the same immutable package
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -390,7 +393,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - name: Download the same immutable package
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -434,7 +437,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: ${{ inputs.artifact_prefix }}-nupkg
@@ -474,7 +477,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: ${{ inputs.artifact_prefix }}-nupkg
