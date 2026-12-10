@@ -188,7 +188,7 @@ internal static partial class Program
         }
         else
         {
-            Require(File.Exists(Path.Combine(data,"PG_VERSION")), "Recovery fixture not initialized.");
+            Require(File.Exists(Path.Combine(data, "PG_VERSION")), "Recovery fixture not initialized.");
             using (var db = PgInline.Open(data))
             {
                 Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId, "Recovery not in-process.");

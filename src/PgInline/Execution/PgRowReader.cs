@@ -15,7 +15,9 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private readonly PgInline _owner;
     private readonly Channel<byte[]> _channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
     {
-        SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait,
+        SingleReader = true,
+        SingleWriter = true,
+        FullMode = BoundedChannelFullMode.Wait,
         AllowSynchronousContinuations = false
     });
     private readonly TaskCompletionSource<Exception?> _producer = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -372,7 +374,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             _cancellation.Dispose();
             _discard.Dispose();
             _chunk = null;
-            while (_channel.Reader.TryRead(out _)) {}
+            while (_channel.Reader.TryRead(out _)) { }
         }
         _owner.ReleaseReader(this);
     }

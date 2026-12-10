@@ -37,8 +37,12 @@ internal static class BatchAndTypeSmoke
             db.GetEnumLabels(moodType).SequenceEqual(new[] { "calm", "curious, \"quoted\"" }), "Enum catalog discovery failed.");
         var mood = PgCodecs.Enum(moodType,
             static (Mood value) => value == Mood.Calm ? "calm" : "curious, \"quoted\"",
-            static text => text switch { "calm" => Mood.Calm, "curious, \"quoted\"" => Mood.Curious,
-                _ => throw new FormatException("Unexpected mood label.") });
+            static text => text switch
+            {
+                "calm" => Mood.Calm,
+                "curious, \"quoted\"" => Mood.Curious,
+                _ => throw new FormatException("Unexpected mood label.")
+            });
         Require(db.Query("SELECT $1", mood.Bind(Mood.Curious)).Get(0, 0, mood) == Mood.Curious, "Enum codec failed.");
         var moods = PgCodecs.Array(db.GetTypeInfo(moodType.ArrayOid), mood);
         var moodValues = db.Query("SELECT $1", moods.Bind(PgArray<Mood>.Vector(Mood.Calm, PgValue<Mood>.Null, Mood.Curious)))

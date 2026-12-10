@@ -81,7 +81,7 @@ internal sealed class BinaryCopyInput : IDisposable
         return (PgType)parameter.TypeOid switch
         {
             PgType.Text or PgType.Char or PgType.Varchar or PgType.Json => payload,
-            PgType.Jsonb => [1, ..payload],
+            PgType.Jsonb => [1, .. payload],
             PgType.Numeric => EncodeNumeric(System.Text.Encoding.UTF8.GetString(payload)),
             _ => throw new NotSupportedException($"OID {parameter.TypeOid} requires an explicit binary parameter for typed COPY.")
         };

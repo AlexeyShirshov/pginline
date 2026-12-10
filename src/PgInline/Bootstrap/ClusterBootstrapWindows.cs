@@ -33,7 +33,7 @@ internal static partial class ClusterBootstrapWindows
         {
             throw new ArgumentException("The path contains an invalid Unicode sequence.", nameof(path), error);
         }
-        string relative = path[3..].Replace('\\','/').TrimEnd('/');
+        string relative = path[3..].Replace('\\', '/').TrimEnd('/');
         if (relative.Length != 0 && !RuntimePackage.IsSafeRelativePath(relative))
             throw new ArgumentException("Invalid or ambiguous Windows path component.", nameof(path));
         var drive = new DriveInfo(path[..3]);
