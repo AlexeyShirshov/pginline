@@ -1,0 +1,25 @@
+diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -228,7 +228,20 @@
+ 	/* Switch to TopMemoryContext so the Port survives MessageContext resets */
+ 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+ 
+-	s.sock = 1;
++#ifdef __APPLE__
++	/* A native embedded connection must not register the caller's stdout
++	 * as its socket. The local pair is owned by the private archive; the
++	 * wire protocol still uses callbacks, never socket transport. */
++	if (is_pglite_active)
++	{
++		int fds[2];
++		if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
++			elog(FATAL, "could not create embedded wait socket: %m");
++		s.sock = fds[0];
++	}
++	else
++#endif
++		s.sock = 1;
+ 
+ 	/* Set up a valid-looking localhost address */
+ 	memset(&s.raddr, 0, sizeof(s.raddr));

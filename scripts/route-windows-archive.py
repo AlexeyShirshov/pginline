@@ -29,6 +29,24 @@ def main():
     defined = symbols(args.archive, "--defined-only")
     undefined = symbols(args.archive, "--undefined-only")
     adapter = symbols(args.adapter, "--defined-only")
+    # The private archive must not contain PostgreSQL's process-global
+    # environment setter implementation. The adapter provides the exact
+    # three replacements as ordinary C symbols.
+    env_names = {"pgwin32_putenv", "pgwin32_setenv", "pgwin32_unsetenv"}
+    if env_names & defined or not env_names <= adapter:
+        raise SystemExit("Unsafe Windows environment object or missing private replacements")
+    forbidden = {"pgwin32_signal_initialize", "pg_queue_signal",
+                 "pgwin32_create_signal_listener", "pgkill", "pgl_native_setitimer"}
+    if forbidden & defined:
+        raise SystemExit(f"Unsafe original Windows signal/timer functions: {sorted(forbidden & defined)}")
+    # The new DIR values are private wide iterators, not CRT DIR objects.
+    # Audit the exact archive: fail rather than let an unsupported operation
+    # interpret our opaque DIR using the wrong CRT layout.
+    unsupported_dir = {"rewinddir", "telldir", "seekdir"}
+    unhandled_dir = {name for name in undefined - defined
+                     if name.removeprefix("__imp_") in unsupported_dir}
+    if unhandled_dir:
+        raise SystemExit(f"Unsupported private DIR operations: {sorted(unhandled_dir)}")
     # The C adapter's explicitly exported replacements are the allowlist.
     prefix = "pginline_redirect_"
     replacements = {name.removeprefix(prefix): name for name in adapter if name.startswith(prefix)}
@@ -40,9 +58,18 @@ def main():
     for group in (("chdir", "_chdir", "SetCurrentDirectoryA"),
                   ("getcwd", "_getcwd", "GetCurrentDirectoryA"),
                   ("CreateFileA",),
-                  ("GetFileAttributesA", "GetFileAttributesExA")):
+                  ("GetFileAttributesA", "GetFileAttributesExA"),
+                  ("CloseHandle",), ("_open_osfhandle",), ("close", "_close"),
+                  ("fdopen", "_fdopen"), ("fclose",), ("opendir",), ("readdir",), ("closedir",), ("getenv",)):
         if not has(*group):
             raise SystemExit(f"Required Windows archive path reference missing: {group}")
+    for group in (("CreateEventA",), ("CreateSemaphoreA",), ("CreateFileMappingA",), ("OpenFileMappingA",),
+                  ("MapViewOfFile",), ("MapViewOfFileEx",), ("UnmapViewOfFile",),
+                  ("VirtualAlloc",), ("VirtualAllocEx",), ("VirtualFree",),
+                  ("SetErrorMode",), ("SetUnhandledExceptionFilter",),
+                  ("CreateProcessA",), ("TerminateProcess",), ("system",)):
+        if not has(*group):
+            raise SystemExit(f"Required Windows kernel/host-state redirect missing: {group}")
     if not selected:
         raise SystemExit("No Windows path references selected")
     args.mapping.write_text("".join(f"{old} {new}\n" for old, new in selected.items()), encoding="ascii")
@@ -51,6 +78,8 @@ def main():
     after = symbols(args.destination, "--undefined-only")
     if selected.keys() & after or not set(selected.values()) <= after:
         raise SystemExit("Archive path redirect symbol audit failed")
+    args.mapping.with_name("archive-external-symbols.log").write_text(
+        "".join(name + "\n" for name in sorted(undefined - defined)), encoding="ascii", errors="backslashreplace")
     # Keep the unhandled path-looking imports as review evidence. They are
     # not a claim of coverage; later ports must account for all of them.
     import re

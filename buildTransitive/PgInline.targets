@@ -1,5 +1,5 @@
 <Project>
-  <!-- Portable builds retain both resource trees. RID-specific builds copy
+  <!-- Portable builds retain all five resource trees. RID-specific builds copy
        only the exact matching tree. Native assets use standard NuGet RIDs. -->
   <ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'linux-x64'">
     <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/linux-x64/**/*">
@@ -15,6 +15,36 @@
     <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/linux-arm64/**/*">
       <Link>pginline-runtime/linux-arm64/%(RecursiveDir)%(Filename)%(Extension)</Link>
       <TargetPath>pginline-runtime/linux-arm64/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+      <Pack>false</Pack>
+    </Content>
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'win-x64'">
+    <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/win-x64/**/*">
+      <Link>pginline-runtime/win-x64/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <TargetPath>pginline-runtime/win-x64/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+      <Pack>false</Pack>
+    </Content>
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'osx-x64'">
+    <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/osx-x64/**/*">
+      <Link>pginline-runtime/osx-x64/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <TargetPath>pginline-runtime/osx-x64/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+      <Pack>false</Pack>
+    </Content>
+  </ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'osx-arm64'">
+    <Content Include="$(MSBuildThisFileDirectory)../pginline-runtime/osx-arm64/**/*">
+      <Link>pginline-runtime/osx-arm64/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <TargetPath>pginline-runtime/osx-arm64/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Visible>false</Visible>

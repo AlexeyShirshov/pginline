@@ -66,7 +66,7 @@ app="$fixture/published/PgInlineAotSmoke"
 test -x "$app"
 test -f "$fixture/published/libpginline.so"
 test -f "$fixture/published/pginline-runtime/$PGINLINE_RID/pginline-manifest.json"
-for other in linux-x64 linux-arm64; do
+for other in linux-x64 linux-arm64 win-x64 osx-x64 osx-arm64; do
     if [[ "$other" != "$PGINLINE_RID" ]]; then
         test ! -e "$fixture/published/pginline-runtime/$other"
     fi
@@ -105,4 +105,6 @@ python3 "$root/scripts/verify-aot-smoke.py" "$fixture"
 echo "PASS: native-aot-installed-$PGINLINE_RID"
 if [[ "${PGINLINE_REFERENCE_PARITY:-0}" == 1 ]]; then
     bash "$root/scripts/smoke-reference-postgres.sh" "$app" "$fixture"
+else
+    python3 "$root/scripts/smoke-installed-parity.py" "$fixture" "$PGINLINE_RID" native-aot -- "$app"
 fi

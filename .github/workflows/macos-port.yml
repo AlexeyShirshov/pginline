@@ -1,0 +1,141 @@
+name: macOS native port foundation
+
+on:
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'tests/native/macos/**'
+      - 'scripts/build-native-macos-port.sh'
+      - 'scripts/setup-macos-build-tools.sh'
+      - 'scripts/smoke-macos-port.sh'
+      - 'scripts/smoke-macos-crash.py'
+      - 'scripts/route-macos-archive.py'
+      - 'scripts/build-pgvector-macos.sh'
+      - 'scripts/generate-vector-registry.py'
+      - 'tests/native/abi_smoke.c'
+      - 'tests/PgInline.Smoke/**'
+      - 'scripts/stage-runtime-macos-package.sh'
+      - 'scripts/verify-nuget-package.py'
+      - 'scripts/tests/test_package_macho.py'
+      - 'scripts/create-seed-archive.py'
+      - 'src/PgInline/**'
+      - 'tests/PgInline.MacOSSmoke/**'
+      - '.github/workflows/macos-port.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'tests/native/macos/**'
+      - 'scripts/build-native-macos-port.sh'
+      - 'scripts/setup-macos-build-tools.sh'
+      - 'scripts/smoke-macos-port.sh'
+      - 'scripts/smoke-macos-crash.py'
+      - 'scripts/route-macos-archive.py'
+      - 'scripts/build-pgvector-macos.sh'
+      - 'scripts/generate-vector-registry.py'
+      - 'tests/native/abi_smoke.c'
+      - 'tests/PgInline.Smoke/**'
+      - 'scripts/stage-runtime-macos-package.sh'
+      - 'scripts/verify-nuget-package.py'
+      - 'scripts/tests/test_package_macho.py'
+      - 'scripts/create-seed-archive.py'
+      - 'src/PgInline/**'
+      - 'tests/PgInline.MacOSSmoke/**'
+      - '.github/workflows/macos-port.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-foundation:
+    name: Native macOS foundation (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate port script syntax before native compilation
+        shell: bash
+        run: |
+          bash -n scripts/setup-macos-build-tools.sh
+          bash -n scripts/build-native-macos-port.sh
+          bash -n scripts/smoke-macos-port.sh
+          bash -n scripts/build-pgvector-macos.sh
+          bash -n scripts/stage-runtime-macos-package.sh
+          python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
+          python3 -m py_compile scripts/route-macos-archive.py scripts/create-seed-archive.py scripts/generate-vector-registry.py scripts/smoke-macos-crash.py
+      - name: Select installed native Darwin build dependencies
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/setup-macos-build-tools.sh
+      - name: Build the exact pinned PostgreSQL native archive
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          bash scripts/build-native-macos-port.sh "$RID" artifacts/macos-port 2>&1 | tee artifacts/macos-build.log
+      - name: Execute real same-process PostgreSQL and reopen
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/smoke-macos-port.sh artifacts/macos-port 2>&1 | tee artifacts/macos-smoke.log
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Managed JIT in-process bootstrap, SQL and reopen
+        shell: bash
+        env:
+          PGINLINE_NATIVE_PATH: ${{ github.workspace }}/artifacts/macos-port/bridge/libpginline.dylib
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
+          data="$RUNNER_TEMP/pginline-managed-jit-cluster"
+          rm -rf -- "$data" "$data-nonempty" "$data-incompatible" "$data-symlink" "$data-missing-target"
+          dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
+          dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- write "$data" "$runtime" | tee artifacts/macos-port/managed-jit-write.log
+          dotnet run --no-build --project tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release -- read "$data" "$runtime" | tee artifacts/macos-port/managed-jit-read.log
+          for mode in write read; do
+            for marker in macos-managed-static-pgvector vector-codecs-distance vector-hnsw-ivfflat-persistence extension-discovery; do
+              grep -Fx "PASS: $marker" "artifacts/macos-port/managed-jit-$mode.log"
+            done
+          done
+          write_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-write.log)"
+          read_id="$(sed -n 's/^SYSTEM_ID=//p' artifacts/macos-port/managed-jit-read.log)"
+          [[ -n "$write_id" && "$write_id" == "$read_id" ]]
+          "$runtime/bin/pg_controldata" "$data" > artifacts/macos-port/managed-jit-control.log
+          grep -Eq '^Database cluster state:[[:space:]]*shut down[[:space:]]*$' artifacts/macos-port/managed-jit-control.log
+          echo "PASS: macos-managed-jit-write-reopen"
+      - name: Managed JIT crash recovery and WAL-backed vector indexes
+        shell: bash
+        env:
+          PGINLINE_NATIVE_PATH: ${{ github.workspace }}/artifacts/macos-port/bridge/libpginline.dylib
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
+          app="$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll"
+          python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" "$app" "$runtime" artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
+          grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
+      - name: Upload port evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-port-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
+          path: |
+            artifacts/macos-build.log
+            artifacts/macos-smoke.log
+            artifacts/macos-port/*.log
+            artifacts/macos-port/build-info.txt
+          if-no-files-found: warn

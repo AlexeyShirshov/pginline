@@ -1,0 +1,20 @@
+diff --git a/src/backend/utils/misc/ps_status.c b/src/backend/utils/misc/ps_status.c
+--- a/src/backend/utils/misc/ps_status.c
++++ b/src/backend/utils/misc/ps_status.c
+@@ -117,6 +117,16 @@
+ save_ps_display_args(int argc, char **argv)
+ {
++#ifdef __PGLITE__
++	/* In the native embedded host, never relocate environ or replace
++	 * the application's argv (including Darwin's _NSGetArgv slot).
++	 * No saved argv also prevents later process-title updates. */
++	{
++		extern int is_pglite_active;
++		if (is_pglite_active)
++			return argv;
++	}
++#endif
+ 	save_argc = argc;
+ 	save_argv = argv;
+ 
+ #if defined(PS_USE_CLOBBER_ARGV)

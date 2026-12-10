@@ -1,8 +1,8 @@
-# Runtime and regression validation — 0.1.8 development
+# Runtime and regression validation — 0.1.8
 
 ## Scope and acceptance
 
-The 0.1.7 release has native Linux x64 and ARM64 JIT support. This increment adds executable Native AOT and comparison gates for those same two RIDs. It does not declare the whole 0.1.8 milestone complete. Native AOT support is established only after successful publish and actual execution of the installed package on each architecture. Windows and macOS are still required ports, and Nextorm integration is still blocked on nextorm#461 and #462. All existing JIT, C ABI, host isolation and installed-package gates remain mandatory.
+The standalone 0.1.8 preview extends the 0.1.7 Linux JIT release to five RIDs and optional Native AOT. [PR #75 and its successful candidate run](https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492) establish native and installed-package test evidence for every advertised RID and both execution modes. Release and publication still require testing the exact merged commit. All existing JIT, C ABI, host isolation, differential SQL and installed-package gates remain mandatory. Nextorm integration is tracked separately in [#76](https://github.com/AlexeyShirshov/pginline/issues/76).
 
 ## Native AOT
 
@@ -32,9 +32,9 @@ Direct managed tests also assert actual SQLSTATE rejections of array_sort, uuidv
 
 The normal write smoke emits three warmed samples for each of five cases: simple select, parse/bind/execute, prepared rebind, 100-row buffered typed reads and 100-row sequential typed reads. Each sample checks the answer and reports iterations, elapsed ns/op, total managed allocated bytes/op (including the dispatch thread), RID and runtime mode. Native allocator costs are not measured; runs under strace and shared CI are noisy. There is deliberately no speedup claim or arbitrary timing failure threshold. Use the actual logs as baselines for subsequent optimization, comparing the same RID, execution mode and comparable runner conditions.
 
-## Remaining platform ports
+## Historical platform-port requirements
 
-The current native contract relies on more than a C compiler and a shared-library suffix. These are explicit unresolved acceptance requirements, not implemented platform support:
+The current native contract relies on more than a C compiler and a shared-library suffix. The following table records the original platform-port design requirements; the native Windows x64 and macOS x64/ARM64 implementations subsequently passed the candidate gate.
 
 | Boundary | Existing Linux implementation | Required port work |
 |---|---|---|
@@ -49,4 +49,20 @@ macOS and Windows do not share the Linux CLONE_FILES isolation mechanism. A corr
 
 ## Nextorm boundary
 
-The standalone provider remains free of Npgsql/ADO.NET. Nextorm #461 must establish its provider-native execution seam, and #462 must implement and exercise nextorm.pginline on that seam. The current pinned inventory remains a living acceptance contract, not evidence that existing Nextorm LINQ, query planning, materialization and provider tests work through PgInline. Keep #21 and #22 open until actual integration and the agreed platform coverage are verified.
+The standalone provider remains free of Npgsql/ADO.NET. Nextorm #461 must establish its provider-native execution seam, and #462 must implement and exercise nextorm.pginline on that seam. The current pinned inventory remains a living acceptance contract, not evidence that existing Nextorm LINQ, query planning, materialization and provider tests work through PgInline. For the standalone 0.1.8 release, #21 and #22 cover the verified package and direct PgInline regression matrix. The remaining published-package Nextorm consumption and integration/parity acceptance criteria were transferred to [#76](https://github.com/AlexeyShirshov/pginline/issues/76), which depends on nextorm#461/#462. Their completion is not a prerequisite for publishing the standalone package.
+
+## Five-RID release candidate
+
+The platform-specific ports now have a common ABI 8 and explicit staged package gates for Linux x64/ARM64, Windows x64, and macOS x64/ARM64. The macOS gate uses a thin signed dylib, static PL/pgSQL and pgvector, native resource ownership adapters, private in-process seed bootstrap, and actual JIT source crash-recovery tests. Clean installed macOS package JIT and Native AOT run the shared parameter, complex type, lifecycle, COPY/vector and version-gate tests with strict warning handling. The final release is conditional on every required job passing. The historical remaining-port table above describes the original requirements rather than a claim that those implementations are still absent. Windows ARM64, arbitrary extension loading, hardened app bundle signing, physical power loss and actual Nextorm integration are outside the verified preview scope.
+
+## Five-RID deterministic SQL differential gate
+
+The [#74 candidate CI run](https://github.com/AlexeyShirshov/pginline/actions/runs/48380095692) passed all native and installed-package gates for linux-x64, linux-arm64, win-x64, osx-x64 and osx-arm64, including macOS JIT-to-AOT and AOT-to-JIT crash recovery. This supports the standalone platform and AOT acceptance criteria, not release publication or Nextorm parity.
+
+The stock PostgreSQL 17.5 output from that run is retained verbatim in tests/parity/pg17.expected.jsonl, with its provenance in tests/parity/README.md. Linux x64 Native AOT still independently executes the fixture on the exact digest-pinned official reference server in an isolated CI container and must reproduce the reference snapshot. All ten installed RID/runtime combinations must now run the identical 17-case SQL fixture in a separate fresh process using only their exact candidate package, verify real mode, RID, ABI, matching PID and clean close, and compare typed JSON results (including arbitrary decimal precision and exact case identity) against that snapshot. Linux additionally traces process creation. This is an expansion of the existing direct SQL differential regression, not an assertion that every PostgreSQL feature or the Nextorm dialect/materializer has been tested.
+
+The succeeding [#75 CI run](https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492) passed all ten installed RID/runtime combinations and the independent stock snapshot check. The separate integration follow-up #76 retains the original Nextorm acceptance scope, including the provider-native execution seam and actual LINQ/DML/materialization tests. Do not claim Nextorm parity or change the pinned inventory merely to claim those tests have passed.
+
+### Linux redirected stdout regression
+
+The first five-RID differential run failed all four Linux installed-package cases before SQL execution when the test redirected stdout to a regular log file. The earlier pipe-based source and consumer smoke and the stock reference snapshot passed; Windows and both macOS installed differential cases passed. The pinned upstream embedded dummy connection used descriptor 1 as its socket. On Linux this is invalid for regular-file stdout: epoll does not accept such a descriptor. The Linux-specific patch follows the existing Darwin owned-dummy-port solution: create a local unnamed socketpair only inside embedded startup, use its endpoint for wait-event registration, and leave the wire protocol on the existing callbacks. Both descriptors live in the worker-private descriptor table, released on worker exit; standalone PostgreSQL retains its previous behavior. The native Linux ABI test now explicitly redirects stdout to a real file, in addition to the existing pipe-based managed smoke and the installed reference fixture. The latter records epoll_ctl and process traces. No comparison is bypassed. The #75 candidate run verified the fix on both Linux architectures, including native regular-file stdout, installed JIT and installed Native AOT.

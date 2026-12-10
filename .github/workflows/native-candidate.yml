@@ -24,6 +24,8 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       multi: ${{ steps.matrix.outputs.multi }}
       aot: ${{ steps.matrix.outputs.aot }}
+      windows: ${{ steps.matrix.outputs.windows }}
+      macos: ${{ steps.matrix.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,6 +42,28 @@ jobs:
             echo 'aot=true' >> "$GITHUB_OUTPUT"
           else
             echo 'aot=false' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f scripts/tests/test_package_pe.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_package_pe.py'
+          fi
+          if [[ -f scripts/tests/test_package_macho.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_package_macho.py'
+          fi
+          if [[ -f scripts/tests/test_candidate_retry.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_candidate_retry.py'
+          fi
+          if [[ -f scripts/tests/test_reference_parity.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_reference_parity.py'
+          fi
+          if [[ -f scripts/stage-runtime-macos-package.sh ]]; then
+            echo 'macos=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'macos=false' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f scripts/stage-runtime-windows-package.sh ]]; then
+            echo 'windows=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'windows=false' >> "$GITHUB_OUTPUT"
           fi
           if [[ -f scripts/pack-linux.sh ]]; then
             echo 'multi=true' >> "$GITHUB_OUTPUT"
@@ -115,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/pginline-smoke.log
             artifacts/native-source.*/build-info.txt
@@ -126,9 +150,138 @@ jobs:
             ${{ runner.temp }}/pginline-candidate/*.nupkg
           if-no-files-found: warn
 
+  windows-build:
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    env:
+      VERIFIED_COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Preserve source patch line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          pacboy: toolchain:p zlib:p
+          install: bison flex make perl git diffutils python
+      - name: Build and test the native Windows source
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          mkdir -p artifacts
+          bash scripts/build-native-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-build.log
+          bash scripts/smoke-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-smoke.log
+          bash scripts/stage-runtime-windows-dev.sh artifacts/windows-port
+          bash scripts/stage-runtime-windows-package.sh artifacts/windows-port
+          tar -C artifacts/windows-port/package -czf artifacts/stage.tar.gz .
+      - name: Upload exact Windows native staging payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-stage-win-x64
+          path: artifacts/stage.tar.gz
+          if-no-files-found: error
+      - name: Upload Windows native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-native-evidence-win-x64-attempt-${{ github.run_attempt }}
+          path: |
+            artifacts/windows-build.log
+            artifacts/windows-smoke.log
+            artifacts/windows-port/*.log
+            artifacts/windows-port/build-info.txt
+          if-no-files-found: warn
+
+  macos-build:
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    name: Native source and staging (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      VERIFIED_COMMIT: ${{ inputs.commit }}
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Select installed native Darwin build dependencies
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/setup-macos-build-tools.sh
+      - name: Build, smoke and stage the native macOS source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
+          mkdir -p artifacts
+          bash -n scripts/stage-runtime-macos-package.sh
+          bash scripts/build-native-macos-port.sh "$RID" artifacts/macos-port 2>&1 | tee artifacts/macos-build.log
+          bash scripts/smoke-macos-port.sh artifacts/macos-port 2>&1 | tee artifacts/macos-smoke.log
+          dotnet build tests/PgInline.MacOSSmoke/PgInline.MacOSSmoke.csproj -c Release
+          export LC_ALL=C PGINLINE_EXPECT_AOT=0
+          export PGINLINE_NATIVE_PATH="$GITHUB_WORKSPACE/artifacts/macos-port/bridge/libpginline.dylib"
+          python3 scripts/smoke-macos-crash.py "$(command -v dotnet)" \
+            "$GITHUB_WORKSPACE/tests/PgInline.MacOSSmoke/bin/Release/net10.0/PgInline.MacOSSmoke.dll" \
+            "$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install" \
+            artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
+          grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
+          bash scripts/stage-runtime-macos-package.sh artifacts/macos-port
+          tar -C artifacts/macos-port/package -czf artifacts/stage.tar.gz .
+          # Read-only inspection tool for the independent installed crash
+          # gate. Do not put it in the runtime, stage tarball or NuGet.
+          mkdir -p artifacts/macos-control/bin
+          cp artifacts/macos-port/pglite-rs/native/out/install/bin/pg_controldata artifacts/macos-control/bin/
+          printf '%s\n' "$VERIFIED_COMMIT" > artifacts/macos-control/commit.txt
+          printf '%s\n' "$RID" > artifacts/macos-control/rid.txt
+          (cd artifacts/macos-control && shasum -a 256 bin/pg_controldata > sha256.txt)
+          tar -C artifacts/macos-control -czf artifacts/macos-control.tar.gz .
+      - name: Upload separate read-only Darwin control tool
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-control-${{ matrix.rid }}
+          path: artifacts/macos-control.tar.gz
+          if-no-files-found: error
+      - name: Upload exact native Darwin staging payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-stage-${{ matrix.rid }}
+          path: artifacts/stage.tar.gz
+          if-no-files-found: error
+      - name: Upload Darwin native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-native-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
+          path: |
+            artifacts/macos-build.log
+            artifacts/macos-smoke.log
+            artifacts/macos-port/*.log
+            artifacts/macos-port/build-info.txt
+          if-no-files-found: warn
+
   package:
-    needs: [plan, build]
-    if: needs.plan.outputs.multi == 'true'
+    needs: [plan, build, windows-build, macos-build]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.multi == 'true' && (needs.windows-build.result == 'success' || (needs.plan.outputs.windows == 'false' && needs.windows-build.result == 'skipped')) && (needs.macos-build.result == 'success' || (needs.plan.outputs.macos == 'false' && needs.macos-build.result == 'skipped'))"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -149,12 +302,17 @@ jobs:
           PREFIX: ${{ inputs.artifact_prefix }}
           PACKAGE_VERSION: ${{ inputs.version }}
           VERIFIED_COMMIT: ${{ inputs.commit }}
+          WINDOWS: ${{ needs.plan.outputs.windows }}
+          MACOS: ${{ needs.plan.outputs.macos }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
           python3 scripts/smoke-package-layout.py
-          for rid in linux-x64 linux-arm64; do
+          rids=(linux-x64 linux-arm64)
+          if [[ "$WINDOWS" == true ]]; then rids+=(win-x64); fi
+          if [[ "$MACOS" == true ]]; then rids+=(osx-x64 osx-arm64); fi
+          for rid in "${rids[@]}"; do
             mkdir -p "$RUNNER_TEMP/combined/$rid"
             tar -xzf "$RUNNER_TEMP/stages/$PREFIX-stage-$rid/stage.tar.gz" -C "$RUNNER_TEMP/combined/$rid"
           done
@@ -204,9 +362,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/consumer.log
+            ${{ runner.temp }}/installed-linux-parity.log
+            ${{ runner.temp }}/installed-linux-parity.trace
             ${{ runner.temp }}/pginline-consumer.*/**/*.log
             ${{ runner.temp }}/pginline-consumer.*/**/*.trace
           if-no-files-found: warn
@@ -251,10 +411,93 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ inputs.artifact_prefix }}-aot-evidence-${{ matrix.rid }}
+          name: ${{ inputs.artifact_prefix }}-aot-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/aot-consumer.log
             ${{ runner.temp }}/pginline-aot.*/**/*.log
             ${{ runner.temp }}/pginline-aot.*/**/*.trace
             ${{ runner.temp }}/pginline-aot.*/reference.jsonl
+          if-no-files-found: warn
+
+  windows-consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.windows == 'true' && needs.package.result == 'success'
+    name: Installed package (win-x64 JIT and Native AOT)
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Install and execute the same immutable candidate without MSYS2
+        shell: pwsh
+        run: ./scripts/smoke-nuget-windows.ps1 -Packages artifacts/nupkgs -Version $env:PACKAGE_VERSION
+      - name: Upload installed Windows consumer evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-win-x64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pginline-win-consumer-*/*.log
+          if-no-files-found: warn
+
+
+  macos-consumer:
+    needs: [plan, package]
+    if: needs.plan.outputs.macos == 'true' && needs.package.result == 'success'
+    name: Installed package (${{ matrix.rid }} JIT and Native AOT)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-nupkg
+          path: artifacts/nupkgs
+      - name: Download matching read-only control inspection tool
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-control-${{ matrix.rid }}
+          path: artifacts/control-evidence
+      - name: Install and execute the same immutable Darwin candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/macos-control"
+          tar -xzf artifacts/control-evidence/macos-control.tar.gz -C "$RUNNER_TEMP/macos-control"
+          bash scripts/smoke-nuget-macos.sh artifacts/nupkgs "$PACKAGE_VERSION" "$RUNNER_TEMP/macos-control" 2>&1 | tee "$RUNNER_TEMP/macos-consumer.log"
+      - name: Upload Darwin consumer evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/macos-consumer.log
+            ${{ runner.temp }}/installed-macos-parity-*.log
+            ${{ runner.temp }}/pginline-macos-consumer.*/**/*.log
           if-no-files-found: warn

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 
 namespace PgInline.Smoke;
@@ -81,27 +83,48 @@ internal static class RegressionSmoke
 
     internal static void ReferenceParity(string data, string sqlFile)
     {
-        using var db = PgInline.Open(data);
-        if (db.Scalar<int>("SELECT pg_backend_pid()") != Environment.ProcessId)
-            throw new InvalidOperationException("Reference parity host did not execute PostgreSQL in-process.");
-        // Fixture convention: one complete SQL statement per noncomment line.
-        // Every returned row is one JSON array with a stable case identifier.
-        // Never split arbitrary SQL by semicolons.
-        foreach (string line in File.ReadLines(sqlFile))
+        // A fresh process must execute only the installed package, in the
+        // explicitly requested runtime mode, not a development build.
+        if (Directory.Exists(data) || File.Exists(data) ||
+            Environment.GetEnvironmentVariable("PGINLINE_NATIVE_PATH") is not null ||
+            Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH") is not null ||
+            Environment.GetEnvironmentVariable("PGINLINE_EXPERIMENTAL_WINDOWS") is not null)
+            throw new InvalidOperationException("Reference parity requires a fresh installed-package fixture.");
+        bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
+        string expectedAot = Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") ?? "";
+        string rid = PgInlineRuntime.RuntimeIdentifier;
+        if (expectedAot != (aot ? "1" : "0") ||
+            rid != Environment.GetEnvironmentVariable("PGINLINE_EXPECT_RID") ||
+            PgInlineRuntime.AbiVersion != 8)
+            throw new InvalidOperationException("Unexpected reference parity runtime mode/RID/ABI.");
+        Console.OutputEncoding = new UTF8Encoding(false);
+        Console.WriteLine("PARITY_RID=" + rid);
+        Console.WriteLine("PARITY_MODE=" + (aot ? "native-aot" : "jit"));
+        using (var db = PgInline.Open(data))
         {
-            if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith("--", StringComparison.Ordinal))
-                continue;
-            var result = db.Query(line);
-            foreach (var row in result.Rows)
+            if (db.Scalar<int>("SELECT pg_backend_pid()") != Environment.ProcessId)
+                throw new InvalidOperationException("Reference parity host did not execute PostgreSQL in-process.");
+            // Fixture convention: one complete SQL statement per noncomment line.
+            // Every returned row is one JSON array with a stable case identifier.
+            // Never split arbitrary SQL by semicolons.
+            foreach (string line in File.ReadLines(sqlFile))
             {
-                if (row.Length != 1 || row[0] is not string value)
-                    throw new InvalidDataException("Differential fixture must return one non-null JSON column.");
-                using var document = JsonDocument.Parse(value);
-                if (document.RootElement.ValueKind != JsonValueKind.Array)
-                    throw new InvalidDataException("Differential fixture must return a JSON array.");
-                Console.WriteLine("PARITY " + value);
+                if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith("--", StringComparison.Ordinal))
+                    continue;
+                var result = db.Query(line);
+                foreach (var row in result.Rows)
+                {
+                    if (row.Length != 1 || row[0] is not string value)
+                        throw new InvalidDataException("Differential fixture must return one non-null JSON column.");
+                    using var document = JsonDocument.Parse(value);
+                    if (document.RootElement.ValueKind != JsonValueKind.Array)
+                        throw new InvalidDataException("Differential fixture must return a JSON array.");
+                    Console.WriteLine("PARITY " + value);
+                }
             }
         }
+        if (File.Exists(Path.Combine(data, "postmaster.pid")))
+            throw new InvalidOperationException("Reference parity did not close its cluster.");
         Console.WriteLine("PASS: embedded-reference-fixture");
     }
 }

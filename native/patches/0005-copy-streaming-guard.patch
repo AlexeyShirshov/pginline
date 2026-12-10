@@ -7,7 +7,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
   */
 -static void
 -exec_simple_query(const char *query_string)
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +/* One worker-owned COPY exchange. Zero means ordinary SQL. */
 +int pginline_copy_mode = 0;
 +bool pginline_copy_entered = false;
@@ -30,7 +30,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
 -	/* Log immediately if dictated by log_statement */
 +	parsetree_list = pg_parse_query(query_string);
 +
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +	if (pginline_copy_mode &&
 +		(list_length(parsetree_list) != 1 ||
 +		 !IsA(linitial_node(RawStmt, parsetree_list)->stmt, CopyStmt)))
@@ -53,7 +53,7 @@ diff --git a/src/backend/commands/copy.c b/src/backend/commands/copy.c
 -	Node	   *whereClause = NULL;
 +	Node	   *whereClause = NULL;
 +
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +	{
 +		extern volatile int is_pglite_active;
 +		extern int pginline_copy_mode;
@@ -87,7 +87,7 @@ diff --git a/src/backend/commands/copyfromparse.c b/src/backend/commands/copyfro
 +	int16		format = (cstate->opts.binary ? 1 : 0);
 +	int			i;
 +
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +	{
 +		extern int pginline_copy_mode;
 +		extern bool pginline_copy_input_started;

@@ -5,7 +5,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
   *
   * Execute a "Parse" protocol message.
   */
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +/* Set only by the embedding worker for one guarded batch exchange. */
 +bool pginline_batch_guard = false;
 +#endif
@@ -17,7 +17,7 @@ diff --git a/src/backend/tcop/postgres.c b/src/backend/tcop/postgres.c
  		bool		snapshot_set = false;
  
  		raw_parse_tree = linitial_node(RawStmt, parsetree_list);
-+#if defined(__PGLITE__) && !defined(WIN32)
++#if defined(__PGLITE__)
 +		/* Inspect the native parse tree, not SQL prefixes. */
 +		if (pginline_batch_guard &&
 +			(IsA(raw_parse_tree->stmt, TransactionStmt) ||

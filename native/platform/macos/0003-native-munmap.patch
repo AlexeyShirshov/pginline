@@ -1,0 +1,23 @@
+diff --git a/pglite/src/pglitec/pglitec.c b/pglite/src/pglitec/pglitec.c
+--- a/pglite/src/pglitec/pglitec.c
++++ b/pglite/src/pglitec/pglitec.c
+@@ -387,10 +387,19 @@
+  * Memory will be reclaimed when the WASM instance terminates.
+  */
++#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
++#include <sys/mman.h>
++#endif
+ int EMSCRIPTEN_KEEPALIVE
+ pgl_munmap(void *addr, size_t length) {
++#if defined(__APPLE__) && !defined(__EMSCRIPTEN__)
++    /* Native Darwin allocates real VM mappings; its private archive
++     * routes this undefined libc symbol to the ownership registry. */
++    return munmap(addr, length);
++#else
+     (void)addr;
+     (void)length;
+     // dummy
+     return 0;
++#endif
+ }
+ 

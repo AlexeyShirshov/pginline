@@ -49,7 +49,8 @@ jobs:
             fi
             version="${tag#v}"
           else
-            version="0.0.0-ci.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+            # The version identifies a workflow run, not a retry attempt.
+            version="0.0.0-ci.$GITHUB_RUN_ID"
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 

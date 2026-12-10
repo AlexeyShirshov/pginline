@@ -12,7 +12,7 @@ internal static class CopyVectorSmoke
         await VectorAsync(db, writing);
     }
 
-    private static async Task CopyAsync(PgInline db)
+    internal static async Task CopyAsync(PgInline db)
     {
         db.Execute("""
             CREATE TEMP TABLE copy_probe(id int PRIMARY KEY, label text, flag bool, small int2,
@@ -181,17 +181,21 @@ internal static class CopyVectorSmoke
 
     private static async Task VectorAsync(PgInline db, bool writing)
     {
+        Console.WriteLine("VECTOR_STAGE: extension-discovery");
         var extensions = await db.GetExtensionsAsync();
         var available = extensions.Single(x => x.Name == "vector");
         Require(available.DefaultVersion == "0.8.2" && available.Reviewed, "Reviewed vector extension unavailable.");
         if (writing)
         {
             Require(available.InstalledVersion is null, "Seed must not preinstall pgvector.");
+            Console.WriteLine("VECTOR_STAGE: create-extension");
             db.Execute("CREATE EXTENSION vector");
+            Console.WriteLine("VECTOR_STAGE: create-table");
             db.Execute("CREATE TABLE vector_m6(id int PRIMARY KEY, embedding vector(3))");
         }
         Require(db.GetExtensions().Single(x => x.Name == "vector").InstalledVersion == "0.8.2",
             "pgvector installed version not detected.");
+        Console.WriteLine("VECTOR_STAGE: catalog-types");
         var type = db.GetTypeInfo("vector");
         var vector = PgCodecs.Vector(type);
         var half = PgCodecs.HalfVector(db.GetTypeInfo("halfvec"));
@@ -199,6 +203,7 @@ internal static class CopyVectorSmoke
         var bit = PgCodecs.BitVector(db.GetTypeInfo("bit"));
         var sparseValue = new PgSparseVector(7, new int[] {0,6}, new float[] {1.5f,-2f});
         var halfValue = new Half[] {(Half)1.25f, (Half)(-2), (Half)0.03125f};
+        Console.WriteLine("VECTOR_STAGE: binary-vector-bind");
         var r = db.Query("SELECT $1,$2,$3,$4",
             vector.Bind([1.25f, -2f, 3f]), half.Bind(halfValue), sparse.Bind(sparseValue), bit.Bind("001011001"));
         Require(r.Get(0,0,vector).SequenceEqual(new float[]{1.25f,-2f,3f}) &&
@@ -212,6 +217,7 @@ internal static class CopyVectorSmoke
         Expect<ArgumentException>(() => half.Bind([Half.PositiveInfinity]));
         Expect<ArgumentException>(() => new PgSparseVector(3,new int[]{1,1},new float[]{1,2}));
         Expect<FormatException>(() => bit.Bind("012"));
+        Console.WriteLine("VECTOR_STAGE: arrays");
         var vecArray = PgCodecs.Array(db.GetTypeInfo(type.ArrayOid), vector);
         var vectors = db.Query("SELECT $1", vecArray.Bind(PgArray<float[]>.Vector(new float[]{1,2,3}, PgValue<float[]>.Null, new float[]{4,5,6}))).Get(0,0,vecArray);
         Require(vectors.GetValue(1).Value.SequenceEqual(new float[]{1,2,3}) && !vectors.GetValue(2).HasValue &&
@@ -225,6 +231,7 @@ internal static class CopyVectorSmoke
         var bitArray = PgCodecs.Array(db.GetTypeInfo(db.GetTypeInfo("bit").ArrayOid), bit);
         Require(db.Query("SELECT $1", bitArray.Bind(PgArray<string>.Vector("001","110"))).Get(0,0,bitArray).GetValue(1).Value == "001",
             "Bit array failed.");
+        Console.WriteLine("VECTOR_STAGE: distance");
         Require(db.Query("SELECT $1 <-> $2, $3 <-> $4, $5 <-> $6, $7 <~> $8",
             vector.Bind([1f,2f,3f]), vector.Bind([1f,2f,4f]),
             half.Bind([(Half)1,(Half)2]), half.Bind([(Half)1,(Half)3]),
@@ -240,13 +247,17 @@ internal static class CopyVectorSmoke
                 PgParameter.Int32(i),
                 vector.Bind(i == 0 ? new float[]{0,1,0} : new float[]{i,1,1})
             });
+            Console.WriteLine("VECTOR_STAGE: binary-copy");
             var copied = await db.CopyBinaryAsync("COPY vector_m6 FROM STDIN (FORMAT binary)", new uint[]{23, type.Oid}, rows);
             Require(copied.Rows == 201, "Bulk vector COPY failed.");
+            Console.WriteLine("VECTOR_STAGE: create-hnsw");
             db.Execute("CREATE INDEX vector_m6_hnsw ON vector_m6 USING hnsw(embedding vector_l2_ops)");
+            Console.WriteLine("VECTOR_STAGE: create-ivfflat");
             db.Execute("CREATE INDEX vector_m6_ivf ON vector_m6 USING ivfflat(embedding vector_cosine_ops) WITH (lists=4)");
             db.Execute("ANALYZE vector_m6");
         }
         Require(db.Scalar<long>("SELECT count(*) FROM vector_m6") == 201, "Persisted vector rows were lost.");
+        Console.WriteLine("VECTOR_STAGE: index-plans");
         db.Execute("SET enable_seqscan=off");
         try
         {

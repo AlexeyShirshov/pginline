@@ -79,7 +79,16 @@ printf '\npginline_invalid_config_setting = 1\n' >> "$fixture/native-bad-startup
 gcc -std=c11 -Wall -Wextra -Werror -pthread -I "$root/native/include" \
     "$root/tests/native/abi_smoke.c" -L "$build/bridge" \
     -Wl,-rpath,"$build/bridge" -lpginline -o "$fixture/abi-smoke"
-"$fixture/abi-smoke" normal "$fixture/data" "$runtime"
+# Keep stdout a regular file, not a pipe: Linux epoll cannot monitor
+# regular files. The embedded dummy port must use a worker-owned socket
+# rather than the host's stdout. Retain the real ABI regression markers.
+if ! "$fixture/abi-smoke" normal "$fixture/data" "$runtime" > "$fixture/abi-regular-stdout.log" 2>&1; then
+    cat "$fixture/abi-regular-stdout.log" >&2
+    exit 1
+fi
+cat "$fixture/abi-regular-stdout.log"
+grep -Fx 'PASS: native-owned-buffers' "$fixture/abi-regular-stdout.log"
+echo "PASS: linux-native-regular-stdout"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
 "$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
 
