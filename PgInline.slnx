@@ -2,5 +2,7 @@
   <Project Path="src/PgInline/PgInline.csproj" />
   <Folder Name="/tests/">
     <Project Path="tests/PgInline.Smoke/PgInline.Smoke.csproj" />
+    <Project Path="tests/PgInline.Tests/PgInline.Tests.csproj" />
+    <Project Path="tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" />
   </Folder>
 </Solution>
