@@ -221,23 +221,10 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '10.0.x'
-      - name: Install native Darwin build dependencies
+      - name: Select installed native Darwin build dependencies
+        timeout-minutes: 5
         shell: bash
-        run: |
-          set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          for tool in bison flex; do
-            if ! brew list --versions "$tool" >/dev/null 2>&1; then brew install "$tool"; fi
-            echo "$(brew --prefix "$tool")/bin" >> "$GITHUB_PATH"
-          done
-          if command -v llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(command -v llvm-objcopy)" >> "$GITHUB_ENV"
-          elif xcrun --find llvm-objcopy >/dev/null 2>&1; then
-            echo "LLVM_OBJCOPY=$(xcrun --find llvm-objcopy)" >> "$GITHUB_ENV"
-          else
-            if ! brew list --versions llvm >/dev/null 2>&1; then brew install llvm; fi
-            echo "LLVM_OBJCOPY=$(brew --prefix llvm)/bin/llvm-objcopy" >> "$GITHUB_ENV"
-          fi
+        run: bash scripts/setup-macos-build-tools.sh
       - name: Build, smoke and stage the native macOS source
         shell: bash
         run: |
@@ -257,6 +244,20 @@ jobs:
           grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
           bash scripts/stage-runtime-macos-package.sh artifacts/macos-port
           tar -C artifacts/macos-port/package -czf artifacts/stage.tar.gz .
+          # Read-only inspection tool for the independent installed crash
+          # gate. Do not put it in the runtime, stage tarball or NuGet.
+          mkdir -p artifacts/macos-control/bin
+          cp artifacts/macos-port/pglite-rs/native/out/install/bin/pg_controldata artifacts/macos-control/bin/
+          printf '%s\n' "$VERIFIED_COMMIT" > artifacts/macos-control/commit.txt
+          printf '%s\n' "$RID" > artifacts/macos-control/rid.txt
+          (cd artifacts/macos-control && shasum -a 256 bin/pg_controldata > sha256.txt)
+          tar -C artifacts/macos-control -czf artifacts/macos-control.tar.gz .
+      - name: Upload separate read-only Darwin control tool
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.artifact_prefix }}-control-${{ matrix.rid }}
+          path: artifacts/macos-control.tar.gz
+          if-no-files-found: error
       - name: Upload exact native Darwin staging payload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -473,11 +474,18 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}-nupkg
           path: artifacts/nupkgs
+      - name: Download matching read-only control inspection tool
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ inputs.artifact_prefix }}-control-${{ matrix.rid }}
+          path: artifacts/control-evidence
       - name: Install and execute the same immutable Darwin candidate
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/smoke-nuget-macos.sh artifacts/nupkgs "$PACKAGE_VERSION" 2>&1 | tee "$RUNNER_TEMP/macos-consumer.log"
+          mkdir -p "$RUNNER_TEMP/macos-control"
+          tar -xzf artifacts/control-evidence/macos-control.tar.gz -C "$RUNNER_TEMP/macos-control"
+          bash scripts/smoke-nuget-macos.sh artifacts/nupkgs "$PACKAGE_VERSION" "$RUNNER_TEMP/macos-control" 2>&1 | tee "$RUNNER_TEMP/macos-consumer.log"
       - name: Upload Darwin consumer evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -485,5 +493,5 @@ jobs:
           name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/macos-consumer.log
-            ${{ runner.temp }}/pginline-macos-consumer.*/*.log
+            ${{ runner.temp }}/pginline-macos-consumer.*/**/*.log
           if-no-files-found: warn

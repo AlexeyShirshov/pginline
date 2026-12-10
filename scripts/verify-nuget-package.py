@@ -244,7 +244,7 @@ def main():
                     "Publication blocked: missing root package metadata.")
             for rid, machine in RIDS.items():
                 verify_rid(package, names, rid, machine)
-            require(not any(PurePosixPath(name).name.lower() in ("postgres", "initdb", "pg_ctl", "postgres.exe", "initdb.exe", "pg_ctl.exe")
+            require(not any(PurePosixPath(name).name.lower() in ("postgres", "initdb", "pg_ctl", "pg_controldata", "postgres.exe", "initdb.exe", "pg_ctl.exe", "pg_controldata.exe")
                             for name in names), "External database executables must not be shipped.")
             readme = package.read("README.md").decode("utf-8")
             require("dotnet add package PgInline" in readme and "Linux x64" in readme and "ARM64" in readme
