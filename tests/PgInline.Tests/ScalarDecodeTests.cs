@@ -206,6 +206,52 @@ public sealed class ScalarDecodeTests
         Assert.False(PgParameter.Interval(new PgInterval(-2, -3, -4)).IsNull);
     }
 
+    [Fact]
+    public void Decode_TimeAndTimestampWithoutFraction()
+    {
+        Assert.Equal(new TimeOnly(3, 4, 5), PgCodecs.Time.Decode("03:04:05"));
+        Assert.Equal(new DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Unspecified),
+            PgCodecs.Timestamp.Decode("2024-01-02 03:04:05"));
+    }
+
+    [Fact]
+    public void Decode_TimestampTzOffsetShapes()
+    {
+        Assert.Equal(TimeSpan.FromHours(5), PgCodecs.TimestampTz.Decode("2024-01-02 03:04:05+05").Offset);
+        // DateTimeOffset requires whole-minute offsets; second-precision zone
+        // offsets from this decoder surface as ArgumentException.
+        Assert.Throws<ArgumentException>(() => PgCodecs.TimestampTz.Decode("2024-01-02 03:04:05.5+05:30:15"));
+        Assert.Equal(TimeSpan.FromHours(-8), PgCodecs.TimestampTz.Decode("2024-01-02 03:04:05-08").Offset);
+        Assert.Throws<FormatException>(() => PgCodecs.TimeTz.Decode("03:04:05+16:00"));
+        Assert.Throws<FormatException>(() => PgCodecs.TimeTz.Decode("03:04:05"));
+    }
+
+    [Fact]
+    public void Decode_NumericCanonicalForms()
+    {
+        Assert.Equal(123.45m, PgCodecs.Numeric.Decode("+00123.4500"));
+        Assert.Equal(0.5m, PgCodecs.Numeric.Decode("000.5"));
+        Assert.Equal(0m, PgCodecs.Numeric.Decode("-0"));
+        Assert.Equal(100m, PgCodecs.Numeric.Decode("100."));
+        Assert.Throws<FormatException>(() => PgCodecs.Numeric.Decode("1e5"));
+    }
+
+    [Fact]
+    public void Decode_ByteaAndGuidRejectMalformed()
+    {
+        Assert.Throws<FormatException>(() => PgCodecs.Bytea.Decode("\\xZZ"));
+        Assert.Throws<FormatException>(() => PgCodecs.Bytea.Decode("\\x0F0"));
+        Assert.Throws<FormatException>(() => PgCodecs.Uuid.Decode("{00112233-4455-6677-8899-aabbccddeeff}"));
+        Assert.Throws<FormatException>(() => PgCodecs.Float64.Decode("abc"));
+    }
+
+    [Fact]
+    public void Result_UnknownOidThrowsNotSupported()
+    {
+        var result = SyntheticResult(999999, "anything");
+        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
+    }
+
     private static PgResult SyntheticResult(uint oid, string? value) => new(
         ["col"],
         [[value]])

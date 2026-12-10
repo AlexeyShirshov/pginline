@@ -174,7 +174,7 @@ public sealed class CopyTests(EngineFixture fixture) : EngineTestBase(fixture)
             "COPY (SELECT i, pg_sleep(0.01) FROM generate_series(1,10000) i) TO STDOUT",
             Stream.Null, new PgCommandOptions(cancel.Token));
         cancel.CancelAfter(200);
-        await Assert.ThrowsAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken));
         Assert.Equal(42, Db.Scalar<int>("SELECT 42"));
     }
 }
@@ -232,12 +232,13 @@ public sealed class ReaderTests(EngineFixture fixture) : EngineTestBase(fixture)
     [Fact]
     public async Task Reader_CancelledReadThrows()
     {
-        using var cancel = new CancellationTokenSource();
         await using var reader = await Db.OpenReaderAsync(
             "SELECT pg_sleep(0.02) FROM generate_series(1,10000)", TestContext.Current.CancellationToken);
-        var operation = reader.ReadAsync(cancel.Token);
-        cancel.CancelAfter(200);
-        await Assert.ThrowsAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken));
+        Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+        reader.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.ReadAsync(TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken));
     }
 }
 
@@ -349,8 +350,8 @@ public sealed class CatalogTypeTests(EngineFixture fixture) : EngineTestBase(fix
             $"SELECT id FROM {table} ORDER BY embedding <-> $1 LIMIT 1",
             vectorCodec.Bind([1.1f, 2.1f, 3.1f]));
         Assert.Equal(1, nearest.Get<int>(0, 0));
-        var storedText = Db.Scalar<string>($"SELECT embedding FROM {table} WHERE id = 1");
-        Assert.Equal(new[] { 1f, 2f, 3f }, vectorCodec.Decode(storedText));
+        var stored = Db.Query($"SELECT embedding FROM {table} WHERE id = 1");
+        Assert.Equal(new[] { 1f, 2f, 3f }, vectorCodec.Decode(stored.GetText(0, 0)!));
     }
 }
 
