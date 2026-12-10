@@ -43,7 +43,7 @@ def main():
         host.mkdir()
         argv = command + ["--reference-parity", str(fixture / "data"), str(ROOT / "tests/parity/pg17.sql")]
         if platform.system() == "Linux":
-            argv = ["strace", "-f", "-qq", "-s", "4096", "-e", "trace=process", "-o", str(trace)] + argv
+            argv = ["strace", "-f", "-qq", "-s", "4096", "-e", "trace=process,epoll_ctl", "-o", str(trace)] + argv
         with log.open("wb") as output:
             completed = subprocess.run(argv, cwd=host, env=env, stdout=output,
                                        stderr=subprocess.STDOUT, timeout=120)

@@ -78,8 +78,9 @@ for file in src/backend/regex/COPYRIGHT src/port/getopt.c src/port/getopt_long.c
     cp "$pgsource/$file" "$stage/notices/postgresql/$file"
 done
 # Preserve the pinned project patches and upstream embedding patches.
-mkdir "$stage/notices/pginline-patches" "$stage/notices/pglite-rs-patches"
+mkdir "$stage/notices/pginline-patches" "$stage/notices/pglite-rs-patches" "$stage/notices/linux-patches"
 cp "$root/native/patches/"*.patch "$stage/notices/pginline-patches/"
+cp "$root/native/platform/linux/"*.patch "$stage/notices/linux-patches/"
 cp "$build/pglite-rs/native/patches/"*.patch "$stage/notices/pglite-rs-patches/"
 # Source distribution licenses for PostgreSQL and the MIT embedding glue.
 # OS glibc/zlib and other DT_NEEDED libraries are not bundled.

@@ -46,8 +46,8 @@ gitlink="$(git -C "$upstream" ls-tree HEAD -- postgres-pglite | awk '$1=="160000
 }
 checkout_pinned "$POSTGRES_REPOSITORY" "$POSTGRES_REVISION" "$upstream/postgres-pglite"
 
-# PgInline-specific patches apply to the pinned source before upstream patches.
-for patch in "$root"/native/patches/*.patch; do
+# PgInline-specific and Linux patches apply to the pinned source before upstream patches.
+for patch in "$root"/native/patches/*.patch "$root"/native/platform/linux/*.patch; do
     git -C "$upstream/postgres-pglite" apply --check "$patch"
     git -C "$upstream/postgres-pglite" apply "$patch"
 done
@@ -102,6 +102,8 @@ cp "$output/pgvector/LICENSE" "$output/notices/pgvector-LICENSE"
     (cd "$upstream/native/patches" && sha256sum ./*.patch)
     printf '\nPgInline patch checksums:\n'
     (cd "$root/native/patches" && sha256sum ./*.patch)
+    printf '\nLinux-specific patch checksums:\n'
+    (cd "$root/native/platform/linux" && sha256sum ./*.patch)
     printf '\nPatched PostgreSQL source:\n'
     git -C "$upstream/postgres-pglite" diff --stat
     printf '\nEngine:\n'
