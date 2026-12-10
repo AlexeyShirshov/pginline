@@ -87,9 +87,11 @@ description: "Generic .NET overlay for the global `pdca-dotnet` cycle: host .NET
 - [x] Live-маршрут тестов: `.opencode/skills/running-integration-tests/SKILL.md`
       (smoke-скрипты + parity против stock PostgreSQL 17.5; xUnit-тестов нет).
 - [x] Perf-приёмка: не объявлена; perf-доказательства вне цикла не требуются.
-- [x] Coverage-гейт: baseline замерен 2026-12-10 (знаменатель — сборка `PgInline`,
-      Debug/net11.0, полный unit-сьют `tests/PgInline.Tests`: line 10.77%,
-      branch 9.84%), порог 9 в `Directory.Build.props`, команда гейта и CI —
+- [x] Coverage-гейт: unit-baseline замерен 2026-12-10 на `c81d181`
+      (знаменатель — сборка `PgInline`, Debug/net11.0, полный unit-сьют
+      `tests/PgInline.Tests`, 194 теста: line 43.76%, branch 43.48%), unit-порог
+      43 в `Directory.Build.props`; комбинированный branch-гейт 50% (unit
+      Debug + integration Release из CI, union-merge, сейчас 65.75%) —
       `AGENTS.md` §Coverage. Mutation-гейты не объявлены. Релизные ворота —
       per-RID CI (`.github/workflows/native-candidate.yml`, `publish-nuget.yml`)
       и installed-package smoke; managed-only сборка релизным доказательством

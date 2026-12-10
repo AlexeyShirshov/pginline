@@ -90,7 +90,7 @@
     the property is inert in library and executable projects.
   -->
   <PropertyGroup Condition="'$(CoverageGate)' == 'true'">
-    <TestingPlatformCommandLineArguments>--coverlet --coverlet-output-format cobertura --coverlet-file-prefix $(MSBuildProjectName) --coverlet-threshold 9 --coverlet-threshold-type "line,branch" --coverlet-threshold-stat total</TestingPlatformCommandLineArguments>
+    <TestingPlatformCommandLineArguments>--coverlet --coverlet-output-format cobertura --coverlet-file-prefix $(MSBuildProjectName) --coverlet-threshold 43 --coverlet-threshold-type "line,branch" --coverlet-threshold-stat total</TestingPlatformCommandLineArguments>
   </PropertyGroup>
 
 </Project>
