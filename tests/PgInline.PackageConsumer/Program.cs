@@ -5,6 +5,11 @@ using Engine = PgInline.PgInline;
 
 // This source is copied into a fresh consumer project. No ProjectReference,
 // repository runtime, PGINLINE_* override, external initdb, or postgres server.
+if (args.Length == 3 && args[0] == "--reference-parity")
+{
+    global::PgInline.Smoke.RegressionSmoke.ReferenceParity(args[1], args[2]);
+    return;
+}
 if (args.Length != 2)
     throw new ArgumentException("Expected write|read and data path.");
 var mode = args[0];

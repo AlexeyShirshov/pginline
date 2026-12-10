@@ -56,7 +56,7 @@ $escaped = [System.Security.SecurityElement]::Escape($packagesPath)
 </Project>
 "@ | Set-Content -Encoding utf8 (Join-Path $project 'Consumer.csproj')
 Copy-Item "$root/tests/PgInline.WindowsSmoke/Program.cs" $project
-foreach ($file in @('ParameterSmoke.cs','BatchAndTypeSmoke.cs','LifecycleSmoke.cs','CopyVectorSmoke.cs')) {
+foreach ($file in @('ParameterSmoke.cs','BatchAndTypeSmoke.cs','LifecycleSmoke.cs','CopyVectorSmoke.cs','RegressionSmoke.cs')) {
     Copy-Item "$root/tests/PgInline.Smoke/$file" $project
 }
 Push-Location $project
@@ -130,4 +130,6 @@ $e = Run-Host 'portable' 'read' $first 'portable-reopen'
 if ($a -ne $b -or $c -ne $d -or $e -ne $a -or $a -eq $c) {
     throw 'Installed package cluster identities or persistence mismatch'
 }
+python "$root/scripts/smoke-installed-parity.py" $fixture win-x64 jit -- dotnet "$fixture/rid/Consumer.dll"
+python "$root/scripts/smoke-installed-parity.py" $fixture win-x64 native-aot -- "$fixture/aot/Consumer.exe"
 Write-Host 'PASS: installed-win-x64-jit-aot'

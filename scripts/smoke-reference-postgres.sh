@@ -8,7 +8,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 app="$(realpath "$1")"
 evidence="$(realpath "$2")"
 sql="$root/tests/parity/pg17.sql"
-image="postgres:17.5-bookworm"
+# Stock reference captured by the successful #74 Linux x64 AOT job.
+image="postgres:17.5-bookworm@sha256:fbcea1bd13b6a882cd6caa6b58db3ae5c102efe50ec625b3e2a5cbc50db5bfe4"
 docker pull "$image"
 docker image inspect "$image" --format '{{json .RepoDigests}}' | tee "$evidence/reference-image.log"
 image_id="$(docker image inspect "$image" --format '{{.Id}}')"
@@ -28,37 +29,8 @@ done
 [[ "$(docker exec "$container" psql -X -Atq -U postgres -d postgres -c "SHOW server_version_num")" == 170005 ]]
 docker exec -i "$container" psql -X -Atq -v ON_ERROR_STOP=1 -U postgres -d postgres \
     < "$sql" > "$evidence/reference.jsonl"
-mkdir "$evidence/parity-host"
-(
-    cd "$evidence/parity-host"
-    strace -f -qq -s 4096 -e trace=process -o "$evidence/parity.trace" \
-        "$app" --reference-parity "$evidence/parity-data" "$sql"
-) | tee "$evidence/parity.log"
-python3 "$root/scripts/verify-host-trace.py" "$evidence/parity.trace" "$app"
-python3 - "$evidence/reference.jsonl" "$evidence/parity.log" <<'PY'
-from decimal import Decimal
-import json
-from pathlib import Path
-import sys
-def load(lines):
-    cases = {}
-    for line in lines:
-        value = json.loads(line, parse_float=Decimal)
-        if not isinstance(value, list) or not value or not isinstance(value[0], str) or value[0] in cases:
-            raise SystemExit(f"Invalid or duplicate reference case: {line}")
-        cases[value[0]] = value[1:]
-    return cases
-reference = load(Path(sys.argv[1]).read_text().splitlines())
-actual = load(line.removeprefix("PARITY ") for line in Path(sys.argv[2]).read_text().splitlines() if line.startswith("PARITY "))
-expected = {"engine", "scalar-null-json", "aggregate", "unicode-uuid-bytea",
-            "temporal", "array-range", "json-recordset", "cte-window", "join",
-            "upsert", "update-returning", "savepoint", "sql-prepare", "sqlstates",
-            "pg18-gates", "procedure", "final"}
-if reference.keys() != expected or actual.keys() != expected:
-    raise SystemExit(f"Incomplete reference fixture: reference={sorted(reference.keys() ^ expected)}, actual={sorted(actual.keys() ^ expected)}")
-for key in reference:
-    if reference[key] != actual[key]:
-        raise SystemExit(f"PostgreSQL 17.5 parity mismatch {key}: {reference[key]!r} != {actual[key]!r}")
-print(f"Verified {len(reference)} deterministic SQL cases against stock PostgreSQL 17.5.")
-print("PASS: stock-postgresql17-parity")
-PY
+# Independently reproduce the committed stock snapshot on every x64 AOT
+# candidate run. Other RIDs use the same snapshot without a server.
+python3 "$root/scripts/verify-reference-postgres.py" "$evidence/reference.jsonl" --stock
+python3 "$root/scripts/smoke-installed-parity.py" "$evidence" linux-x64 native-aot -- "$app"
+echo "PASS: stock-postgresql17-parity"

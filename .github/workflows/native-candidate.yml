@@ -52,6 +52,9 @@ jobs:
           if [[ -f scripts/tests/test_candidate_retry.py ]]; then
             python3 -m unittest discover -s scripts/tests -p 'test_candidate_retry.py'
           fi
+          if [[ -f scripts/tests/test_reference_parity.py ]]; then
+            python3 -m unittest discover -s scripts/tests -p 'test_reference_parity.py'
+          fi
           if [[ -f scripts/stage-runtime-macos-package.sh ]]; then
             echo 'macos=true' >> "$GITHUB_OUTPUT"
           else
@@ -362,6 +365,8 @@ jobs:
           name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/consumer.log
+            ${{ runner.temp }}/installed-linux-parity.log
+            ${{ runner.temp }}/installed-linux-parity.trace
             ${{ runner.temp }}/pginline-consumer.*/**/*.log
             ${{ runner.temp }}/pginline-consumer.*/**/*.trace
           if-no-files-found: warn
@@ -493,5 +498,6 @@ jobs:
           name: ${{ inputs.artifact_prefix }}-consumer-evidence-${{ matrix.rid }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/macos-consumer.log
+            ${{ runner.temp }}/installed-macos-parity-*.log
             ${{ runner.temp }}/pginline-macos-consumer.*/**/*.log
           if-no-files-found: warn
