@@ -6,7 +6,7 @@
   "references": {
     "specs": {
       "path": "docs",
-      "description": "PgInline internal documentation (architecture, native ABI, lifecycle, parity matrix and design docs in docs/*.md)."
+      "description": "PgInline internal documentation (architecture, native ABI, lifecycle and design docs in docs/*.md)."
     }
   },
   "permission": {
