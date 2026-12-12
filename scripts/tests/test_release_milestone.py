@@ -13,6 +13,13 @@ import release_milestone as release
 COMMIT = "a" * 40
 TAG_OBJECT = "b" * 40
 TAG = "v0.1.1"
+SUMMARY = {
+    "overview": "This release adds native ABI checks.",
+    "breaking_changes": [],
+    "changed": [],
+    "fixed": [],
+    "added": ["Added ABI checks #6"],
+}
 
 
 class FakeApi:
@@ -29,9 +36,10 @@ class FakeApi:
         }
         self.milestones = [{"title": "0.1.1", "number": 2, "description": "Native ABI.", "state": "open"}]
         self.issues = [
-            {"number": 6, "title": "Define ABI", "state": "closed", "state_reason": "completed"},
-            {"number": 4, "title": "Contain host state", "state": "open"},
-            {"number": 40, "title": "PR", "state": "closed", "pull_request": {}},
+            {"number": 6, "title": "Define ABI", "state": "closed", "state_reason": "completed",
+             "labels": [{"name": "enhancement"}]},
+            {"number": 4, "title": "Contain host state", "state": "open", "labels": []},
+            {"number": 40, "title": "PR", "state": "closed", "pull_request": {}, "labels": []},
         ]
         for issue in self.issues:
             issue["milestone"] = {"number": 2, "title": "0.1.1"}
@@ -116,11 +124,16 @@ class ReleaseTests(unittest.TestCase):
                          ["git/tags", "git/refs"])
         notes = self.api.annotation["message"]
         self.assertIn("PgInline 0.1.1", notes)
-        self.assertIn("#6", notes)
-        self.assertIn("(closed: completed)", notes)
-        self.assertIn("(open)", notes)
-        self.assertIn("Implement the native ABI.", notes)
-        self.assertNotIn("#40 — PR (closed)", notes)
+        self.assertIn("Native ABI.", notes)
+        self.assertIn("- Contain host state (#4)", notes)
+        self.assertIn("- Define ABI (#6)", notes)
+        self.assertIn("## Installation and upgrade", notes)
+        self.assertIn("## Changelog", notes)
+        self.assertNotIn("Implement the native ABI.", notes)
+        self.assertNotIn("(closed: completed)", notes)
+        self.assertNotIn("(open)", notes)
+        self.assertNotIn("Commit:", notes)
+        self.assertNotIn("#40", notes)
         self.assertIsNone(self.api.release)
 
     def test_retry_does_not_replace_tag(self):
@@ -156,60 +169,99 @@ class ReleaseTests(unittest.TestCase):
             release.prepare(self.api, 40)
         self.assertEqual(self.api.writes, [])
 
-    def test_bounded_context(self):
-        evidence = release.diff_context(self.api, self.api.pr, self.api.milestones[0],
-                                        self.api.issues)
-        self.assertEqual(len(evidence["files"][0]["patch"]), 6000)
-        self.assertTrue(evidence["files"][0]["patch_incomplete"])
+    def test_human_context_excludes_implementation_detail(self):
+        evidence = release.human_context(self.api.pr, self.api.milestones[0], self.api.issues)
+        self.assertNotIn("commits", evidence)
+        self.assertNotIn("files", evidence)
+        self.assertNotIn("merge_commit", evidence["pull_request"])
+        self.assertEqual(evidence["issues"][0]["labels"], ["enhancement"])
+        self.assertEqual(evidence["version"], "0.1.1")
 
     def test_summary_validation(self):
-        summary = release.validate_summary(
-            '{"summary":["Added ABI checks"],"limitations":["Linux only"]}'
-        )
-        self.assertEqual(summary["summary"], ["Added ABI checks"])
+        valid = ('{"overview":"Native ABI checks.","breaking_changes":[],'
+                 '"changed":["ABI checks changed #6"],"fixed":[],"added":[]}')
+        summary = release.validate_summary(valid, [6])
+        self.assertEqual(summary["changed"], ["ABI checks changed #6"])
         for bad in [
             '{"summary":[],"limitations":[]}',
-            '{"summary":["https://example.com"],"limitations":[]}',
-            '{"summary":["@someone"],"limitations":[]}',
-            '{"summary":["<img>"],"limitations":[]}',
-            '{"summary":["ok"],"limitations":[],"version":"9.0.0"}',
+            '{"overview":"","breaking_changes":[],"changed":[],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":["https://example.com"],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":["@someone"],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":["<img>"],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":[],"fixed":[],"added":[],"version":"9.0.0"}',
+            '{"overview":"o","breaking_changes":[],"changed":["Updated the branch workflow"],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":["Based on the latest commit #6"],"fixed":[],"added":[]}',
         ]:
             with self.assertRaises(release.ReleaseError):
-                release.validate_summary(bad)
+                release.validate_summary(bad, [6])
+        for bad_refs in [
+            '{"overview":"o","breaking_changes":[],"changed":["ABI checks changed"],"fixed":[],"added":[]}',
+            '{"overview":"o","breaking_changes":[],"changed":["ABI checks changed #99"],"fixed":[],"added":[]}',
+        ]:
+            with self.assertRaises(release.ReleaseError):
+                release.validate_summary(bad_refs, [6])
+        self.assertEqual(release.validate_summary(
+            '{"overview":"o","breaking_changes":[],"changed":[],"fixed":[],"added":[]}',
+            [6])["overview"], "o")
 
     def test_ai_summary_cannot_change_release_metadata(self):
-        with patch.object(release, "model_summary", return_value={
-            "summary": ["Added ABI checks"], "limitations": ["Linux only"],
-        }):
+        ai_summary = {
+            "overview": "Adds ABI checks for startup.",
+            "breaking_changes": ["Startup now rejects an unknown ABI version #6"],
+            "changed": [],
+            "fixed": [],
+            "added": ["Added ABI checks #6"],
+        }
+        with patch.object(release, "model_summary", return_value=ai_summary):
             summary = release.generate_notes(self.api, 40, COMMIT)
         self.assertEqual(self.api.writes, [])
         release.prepare(self.api, 40, COMMIT, release.decode_summary(release.encode_summary(summary)))
-        self.assertIn("## Changes (AI-generated summary)", self.api.annotation["message"])
-        self.assertIn("Added ABI checks", self.api.annotation["message"])
+        notes = self.api.annotation["message"]
+        self.assertIn("Adds ABI checks for startup.", notes)
+        self.assertIn("## Changes", notes)
+        self.assertIn("### Breaking changes", notes)
+        self.assertIn("Added ABI checks #6", notes)
+        self.assertLess(notes.index("Startup now rejects"), notes.index("Added ABI checks"))
         self.assertEqual(self.api.annotation["object"]["sha"], COMMIT)
         self.assertEqual(self.api.writes[-1][1]["ref"], f"refs/tags/{TAG}")
+
+    def test_prepare_falls_back_on_unknown_issue_reference(self):
+        bogus = {
+            "overview": "Adds ABI checks.",
+            "breaking_changes": [],
+            "changed": [],
+            "fixed": [],
+            "added": ["Added ABI checks #99"],
+        }
+        release.prepare(self.api, 40, COMMIT, bogus)
+        notes = self.api.annotation["message"]
+        self.assertNotIn("#99", notes)
+        self.assertIn("- Define ABI (#6)", notes)
 
     def test_model_failure_falls_back(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
                 patch.object(release.urllib.request, "build_opener", side_effect=TimeoutError):
             summary = release.generate_notes(self.api, 40, COMMIT)
         release.prepare(self.api, 40, COMMIT, summary)
-        self.assertIn("## Pull request description", self.api.annotation["message"])
+        self.assertIn("- Define ABI (#6)", self.api.annotation["message"])
+        self.assertNotIn("Pull request description", self.api.annotation["message"])
 
     def test_fenced_json_is_accepted(self):
         fence = chr(96) * 3
         self.assertEqual(release.validate_summary(
-            fence + 'json\n{"summary":["Added ABI checks"],"limitations":[]}\n' + fence
-        )["summary"], ["Added ABI checks"])
+            fence + 'json\n{"overview":"o","breaking_changes":[],"changed":[],'
+                    '"fixed":[],"added":["Added ABI checks #6"]}\n' + fence
+        )["added"], ["Added ABI checks #6"])
 
     def test_provider_fallback_and_safe_diagnostics(self):
         calls = []
 
-        def request(provider, url, key, model, prompt, evidence):
+        def request(provider, url, key, model, prompt, evidence, issue_numbers=None):
             calls.append((provider, url, key, model))
             if provider == "OpenRouter":
-                raise release.NotesValidationError("Expected exactly the summary and limitations keys")
-            return {"summary": ["Added ABI checks"], "limitations": []}
+                raise release.NotesValidationError(
+                    "Expected exactly the overview, breaking_changes, changed, fixed and added keys")
+            return SUMMARY
 
         with patch.dict("os.environ", {
             "OPENROUTER_API_KEY": "router-test-token",
@@ -220,12 +272,12 @@ class ReleaseTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as output:
             result = release.model_summary(self.api, self.api.pr, self.api.milestones[0],
                                            self.api.issues)
-        self.assertEqual(result["summary"], ["Added ABI checks"])
+        self.assertEqual(result["added"], ["Added ABI checks #6"])
         self.assertEqual(calls, [
             ("OpenRouter", release.OPENROUTER_URL, "router-test-token", "openrouter/free"),
             ("Hugging Face", release.HF_URL, "hf-test-token", "Qwen/Qwen3-Coder-Next:cheapest"),
         ])
-        self.assertIn("Expected exactly the summary and limitations keys", output.getvalue())
+        self.assertIn("Expected exactly the overview", output.getvalue())
         self.assertIn("generated by Hugging Face", output.getvalue())
         self.assertNotIn("test-token", output.getvalue())
 
@@ -245,7 +297,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_evidence_failure_does_not_call_provider(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
-                patch.object(release, "diff_context", side_effect=release.ReleaseError("untrusted-data")), \
+                patch.object(release, "human_context", side_effect=release.ReleaseError("untrusted-data")), \
                 patch.object(release, "request_summary") as request, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertIsNone(release.model_summary(
@@ -261,11 +313,9 @@ class ReleaseTests(unittest.TestCase):
             "HF_TOKEN": "hf-key",
             "OPENCODE_RELEASE_NOTES_MODEL": release.OPENCODE_MODEL,
         }), patch.object(release, "request_summary", side_effect=TimeoutError) as direct, \
-                patch.object(release, "request_opencode_summary", return_value={
-                    "summary": ["Added ABI checks"], "limitations": [],
-                }) as cli:
+                patch.object(release, "request_opencode_summary", return_value=SUMMARY) as cli:
             notes = release.generate_notes(self.api, 40, COMMIT)
-        self.assertEqual(notes["summary"], ["Added ABI checks"])
+        self.assertEqual(notes["added"], ["Added ABI checks #6"])
         self.assertEqual(direct.call_count, 1)
         self.assertEqual(cli.call_args.args[:2], ("opencode-key", release.OPENCODE_MODEL))
         self.assertEqual(self.api.writes, [])
@@ -276,24 +326,23 @@ class ReleaseTests(unittest.TestCase):
             "HF_TOKEN": "hf-key", "OPENCODE_RELEASE_NOTES_MODEL": release.OPENCODE_MODEL,
         }), patch.object(release, "request_opencode_summary", side_effect=TimeoutError), \
                 patch.object(release, "request_summary", return_value={
-                    "summary": ["HF fallback"], "limitations": [],
+                    **SUMMARY, "added": ["HF fallback #6"],
                 }) as direct:
             notes = release.generate_notes(self.api, 40, COMMIT)
-        self.assertEqual(notes["summary"], ["HF fallback"])
+        self.assertEqual(notes["added"], ["HF fallback #6"])
         self.assertEqual(direct.call_args.args[0], "Hugging Face")
 
     def test_opencode_does_not_run_on_successful_openrouter(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-key",
                                         "OPENCODE_API_KEY": "opencode-key"}), \
-                patch.object(release, "request_summary", return_value={
-                    "summary": ["Router success"], "limitations": [],
-                }), patch.object(release, "request_opencode_summary") as cli:
+                patch.object(release, "request_summary", return_value=SUMMARY), \
+                patch.object(release, "request_opencode_summary") as cli:
             notes = release.generate_notes(self.api, 40, COMMIT)
-        self.assertEqual(notes["summary"], ["Router success"])
+        self.assertEqual(notes["overview"], "This release adds native ABI checks.")
         cli.assert_not_called()
 
     def test_opencode_output_and_secret_isolation(self):
-        text = '{"summary":["Added ABI checks"],"limitations":[]}'
+        text = release.json.dumps(SUMMARY)
         events = [
             {"type": "step_start"},
             {"type": "reasoning", "part": {"text": "not release content"}},
@@ -302,7 +351,7 @@ class ReleaseTests(unittest.TestCase):
             {"type": "step_finish"},
         ]
         output = "\n".join(release.json.dumps(event) for event in events)
-        self.assertEqual(release.parse_opencode_output(output)["summary"], ["Added ABI checks"])
+        self.assertEqual(release.parse_opencode_output(output)["added"], ["Added ABI checks #6"])
         for event in ({"type": "error"}, {"type": "tool_use"}, {"type": "text", "part": {}}):
             with self.assertRaises(release.NotesValidationError):
                 release.parse_opencode_output(output + "\n" + release.json.dumps(event))
@@ -332,7 +381,7 @@ class ReleaseTests(unittest.TestCase):
         for bad in ("not-base64!", "a" * 70000, release.base64.b64encode(b"{}").decode()):
             self.assertIsNone(release.decode_summary(bad))
         self.assertIsNone(release.decode_summary(""))
-        sample = {"summary": ["ABI — native"], "limitations": []}
+        sample = {**SUMMARY, "added": ["ABI — native #6"]}
         self.assertEqual(release.decode_summary(release.encode_summary(sample)), sample)
 
     def test_close_only_snapshot_then_milestone(self):
@@ -439,6 +488,32 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.api.release["tag_name"], TAG)
         self.assertEqual(self.api.milestones[0]["state"], "closed")
         self.assertIsNotNone(self.api.ref)
+
+    def test_deterministic_notes_classify_issues_for_users(self):
+        issues = [
+            {"number": 10, "title": "Fix crash on startup", "state": "closed",
+             "labels": [{"name": "bug"}]},
+            {"number": 11, "title": "Rename the timeout option", "state": "closed",
+             "labels": [{"name": "breaking-change"}]},
+            {"number": 12, "title": "Add streaming support", "state": "open", "labels": []},
+            {"number": 13, "title": "Change the default timeout", "state": "open", "labels": []},
+            {"number": 14, "title": "Add the abandoned idea", "state": "closed",
+             "state_reason": "not_planned", "labels": []},
+        ]
+        notes = release.make_notes("0.2.0", self.api.pr, {"description": ""}, issues)
+        self.assertIn("PgInline 0.2.0.", notes)
+        self.assertLess(notes.index("Rename the timeout option (#11)"),
+                        notes.index("Change the default timeout (#13)"))
+        self.assertLess(notes.index("Fix crash on startup (#10)"),
+                        notes.index("## New features"))
+        self.assertLess(notes.index("Add streaming support (#12)"),
+                        notes.index("## Installation and upgrade"))
+        self.assertLess(notes.index("## Installation and upgrade"),
+                        notes.index("## Changelog"))
+        self.assertIn("dotnet add package PgInline --version 0.2.0", notes)
+        self.assertIn("https://github.com/AlexeyShirshov/pginline/releases", notes)
+        self.assertNotIn("#14", notes)
+        self.assertNotIn("Commit:", notes)
 
     def test_installation_notes_use_exact_tag_version(self):
         for tag in ("v0.1.1", "v0.2.0-alpha.2"):
