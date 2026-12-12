@@ -169,13 +169,17 @@ class ReleaseTests(unittest.TestCase):
             release.prepare(self.api, 40)
         self.assertEqual(self.api.writes, [])
 
-    def test_human_context_excludes_implementation_detail(self):
-        evidence = release.human_context(self.api.pr, self.api.milestones[0], self.api.issues)
+    def test_evidence_context_includes_bounded_code_changes(self):
+        evidence = release.evidence_context(self.api, self.api.pr, self.api.milestones[0],
+                                            self.api.issues)
         self.assertNotIn("commits", evidence)
-        self.assertNotIn("files", evidence)
         self.assertNotIn("merge_commit", evidence["pull_request"])
         self.assertEqual(evidence["issues"][0]["labels"], ["enhancement"])
         self.assertEqual(evidence["version"], "0.1.1")
+        self.assertEqual(len(evidence["code_changes"]), 1)
+        self.assertEqual(evidence["code_changes"][0]["path"], "native/bridge.c")
+        self.assertEqual(len(evidence["code_changes"][0]["patch"]), 1200)
+        self.assertTrue(evidence["code_changes"][0]["patch_incomplete"])
 
     def test_summary_validation(self):
         valid = ('{"overview":"Native ABI checks.","breaking_changes":[],'
@@ -194,12 +198,16 @@ class ReleaseTests(unittest.TestCase):
         ]:
             with self.assertRaises(release.ReleaseError):
                 release.validate_summary(bad, [6])
-        for bad_refs in [
-            '{"overview":"o","breaking_changes":[],"changed":["ABI checks changed"],"fixed":[],"added":[]}',
-            '{"overview":"o","breaking_changes":[],"changed":["ABI checks changed #99"],"fixed":[],"added":[]}',
-        ]:
-            with self.assertRaises(release.ReleaseError):
-                release.validate_summary(bad_refs, [6])
+        # A code-derived bullet without a linked issue is valid; an invented
+        # issue number is not.
+        no_ref = ('{"overview":"o","breaking_changes":[],'
+                  '"changed":["ABI checks changed"],"fixed":[],"added":[]}')
+        self.assertEqual(release.validate_summary(no_ref, [6])["changed"],
+                         ["ABI checks changed"])
+        with self.assertRaises(release.ReleaseError):
+            release.validate_summary(
+                '{"overview":"o","breaking_changes":[],"changed":["ABI checks changed #99"],"fixed":[],"added":[]}',
+                [6])
         self.assertEqual(release.validate_summary(
             '{"overview":"o","breaking_changes":[],"changed":[],"fixed":[],"added":[]}',
             [6])["overview"], "o")
@@ -297,7 +305,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_evidence_failure_does_not_call_provider(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}), \
-                patch.object(release, "human_context", side_effect=release.ReleaseError("untrusted-data")), \
+                patch.object(release, "evidence_context", side_effect=release.ReleaseError("untrusted-data")), \
                 patch.object(release, "request_summary") as request, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertIsNone(release.model_summary(
