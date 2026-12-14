@@ -13,7 +13,7 @@ COMMON = {
     "transaction-savepoints", "transaction-state", "async-fifo-queued-cancel",
     "active-cancel-timeout", "streaming-large-results", "streaming-multiple-drain",
     "streaming-cancel", "cross-thread-serialization", "pending-disposal",
-    "single-lifetime", "host-state-probes", "host-isolation", "shutdown",
+    "single-active-lifetime", "sequential-lifetimes", "host-state-probes", "host-isolation", "shutdown",
     "no-child-process", "pg17-version-gates",
 }
 

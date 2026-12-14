@@ -2,7 +2,7 @@
 
 ## One shared session
 
-The engine still supports one native PostgreSQL worker and one engine lifetime per host process. There are no independent concurrent sessions, connection pool or distributed transactions. All public synchronous and asynchronous commands, including prepared statements, share a FIFO. One managed dispatcher thread blocks in interop; async callers receive Tasks and do not allocate a ThreadPool worker per native command. Async does not mean simultaneous SQL execution. Open/bootstrap remains synchronous.
+The engine still supports one native PostgreSQL worker and at most one active engine lifetime per host process; after a clean disposal a further lifetime may start sequentially in the same process. There are no independent concurrent sessions, connection pool or distributed transactions. All public synchronous and asynchronous commands, including prepared statements, share a FIFO. One managed dispatcher thread blocks in interop; async callers receive Tasks and do not allocate a ThreadPool worker per native command. Async does not mean simultaneous SQL execution. Open/bootstrap remains synchronous.
 
 ## Transactions
 

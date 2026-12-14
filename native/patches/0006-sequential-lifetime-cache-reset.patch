@@ -1,0 +1,222 @@
+diff --git a/src/backend/catalog/namespace.c b/src/backend/catalog/namespace.c
+index 30807f9..7c8f875 100644
+--- a/src/backend/catalog/namespace.c
++++ b/src/backend/catalog/namespace.c
+@@ -183,6 +183,7 @@ typedef struct SearchPathCacheEntry
+ 	char		status;
+ } SearchPathCacheEntry;
+ 
++
+ /*
+  * myTempNamespace is InvalidOid until and unless a TEMP namespace is set up
+  * in a particular backend session (this happens when a CREATE TEMP TABLE
+@@ -299,6 +300,37 @@ spcachekey_equal(SearchPathCacheKey a, SearchPathCacheKey b)
+ static nsphash_hash *SearchPathCache = NULL;
+ static SearchPathCacheEntry *LastSearchPathCacheEntry = NULL;
+ 
++#ifdef __PGLITE__
++/*
++ * Forget derived search-path state between embedded lifetimes.  The
++ * cache is rebuilt lazily on the next lookup; schema OIDs from the
++ * previous cluster must not be reused.
++ */
++void
++pgl_namespace_reset(void)
++{
++	searchPathCacheValid = false;
++	SearchPathCache = NULL;
++	LastSearchPathCacheEntry = NULL;
++	if (SearchPathCacheContext != NULL)
++	{
++		MemoryContextDelete(SearchPathCacheContext);
++		SearchPathCacheContext = NULL;
++	}
++	baseSearchPathValid = false;
++	activeSearchPath = NIL;
++	baseSearchPath = NIL;
++	activeCreationNamespace = InvalidOid;
++	baseCreationNamespace = InvalidOid;
++	activeTempCreationPending = false;
++	baseTempCreationPending = false;
++	namespaceUser = InvalidOid;
++	myTempNamespace = InvalidOid;
++	myTempToastNamespace = InvalidOid;
++	myTempNamespaceSubID = InvalidSubTransactionId;
++}
++#endif
++
+ /*
+  * Create or reset search_path cache as necessary.
+  */
+diff --git a/src/backend/storage/ipc/ipc.c b/src/backend/storage/ipc/ipc.c
+index b06e4b8..c0f2e40 100644
+--- a/src/backend/storage/ipc/ipc.c
++++ b/src/backend/storage/ipc/ipc.c
+@@ -50,6 +50,20 @@ bool		shmem_exit_inprogress = false;
+  */
+ static bool atexit_callback_setup = false;
+ 
++#ifdef __PGLITE__
++/*
++ * Allow the next embedded lifetime to register atexit_callback again.
++ * Without this, the stale flag suppresses the registration and the
++ * next clean close runs no exit callbacks at all (leaving, among other
++ * things, MyProc set for the following startup).
++ */
++void
++pgl_ipc_reset(void)
++{
++	atexit_callback_setup = false;
++}
++#endif
++
+ /* local functions */
+ static void proc_exit_prepare(int code);
+ 
+diff --git a/src/backend/storage/smgr/smgr.c b/src/backend/storage/smgr/smgr.c
+index bfdaac4..daebccd 100644
+--- a/src/backend/storage/smgr/smgr.c
++++ b/src/backend/storage/smgr/smgr.c
+@@ -346,6 +346,53 @@ smgrdestroyall(void)
+ 	}
+ }
+ 
++#ifdef __PGLITE__
++/*
++ * Force-close and forget every remaining SMgrRelation, pinned or not.
++ * Used between embedded lifetimes: no entry may retain segment
++ * descriptors referring to the previous lifetime's virtual-fd table.
++ * The hash table is recreated at the next startup.
++ */
++void
++pgl_smgr_reset(void)
++{
++	if (SMgrRelationHash != NULL)
++	{
++		for (;;)
++		{
++			HASH_SEQ_STATUS status;
++			SMgrRelation reln;
++			RelFileLocatorBackend key;
++			bool found = false;
++			ForkNumber forknum;
++
++			hash_seq_init(&status, SMgrRelationHash);
++			while ((reln = (SMgrRelation) hash_seq_search(&status)) != NULL)
++			{
++				key = reln->smgr_rlocator;
++				found = true;
++				break;
++			}
++			if (found)
++				hash_seq_term(&status);
++			if (!found)
++				break;
++			reln = (SMgrRelation) hash_search(SMgrRelationHash, &key,
++											  HASH_FIND, NULL);
++			if (reln != NULL)
++			{
++				for (forknum = 0; forknum <= MAX_FORKNUM; forknum++)
++					smgrsw[reln->smgr_which].smgr_close(reln, forknum);
++				hash_search(SMgrRelationHash, &key, HASH_REMOVE, NULL);
++			}
++		}
++		hash_destroy(SMgrRelationHash);
++		SMgrRelationHash = NULL;
++	}
++	dlist_init(&unpinned_relns);
++}
++#endif
++
+ /*
+  * smgrreleaseall() -- Release resources used by all objects.
+  */
+diff --git a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
+index 3f1e8ce..e9913a1 100644
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -4039,6 +4039,28 @@ RelationCacheInitialize(void)
+  *		phony entries for the catalogs themselves.
+  *		RelationCacheInitializePhase3 will clean up as needed.
+  */
++#ifdef __PGLITE__
++/*
++ * Reset backend-local relcache build state between embedded lifetimes.
++ * The hash table itself is recreated by RelationCacheInitialize() at
++ * startup; the build-in-progress stack and the end-of-transaction
++ * tuple-descriptor list must not retain pointers into the previous
++ * lifetime's contexts.
++ */
++void
++pgl_relcache_reset(void)
++{
++	criticalRelcachesBuilt = false;
++	criticalSharedRelcachesBuilt = false;
++	in_progress_list = NULL;
++	in_progress_list_len = 0;
++	in_progress_list_maxlen = 0;
++	EOXactTupleDescArray = NULL;
++	NextEOXactTupleDescNum = 0;
++	EOXactTupleDescArrayLen = 0;
++}
++#endif
++
+ void
+ RelationCacheInitializePhase2(void)
+ {
+diff --git a/src/backend/utils/cache/relfilenumbermap.c b/src/backend/utils/cache/relfilenumbermap.c
+index 9e76f74..59384e1 100644
+--- a/src/backend/utils/cache/relfilenumbermap.c
++++ b/src/backend/utils/cache/relfilenumbermap.c
+@@ -126,6 +126,23 @@ InitializeRelfilenumberMap(void)
+ 								  (Datum) 0);
+ }
+ 
++#ifdef __PGLITE__
++/*
++ * Forget all filenumber mappings between embedded lifetimes.  The hash
++ * is recreated at the next startup; stale entries would name the
++ * previous cluster's files.
++ */
++void
++pgl_relmap_reset(void)
++{
++	if (RelfilenumberMapHash != NULL)
++	{
++		hash_destroy(RelfilenumberMapHash);
++		RelfilenumberMapHash = NULL;
++	}
++}
++#endif
++
+ /*
+  * Map a relation's (tablespace, relfilenumber) to a relation's oid and cache
+  * the result.
+diff --git a/src/backend/utils/cache/typcache.c b/src/backend/utils/cache/typcache.c
+index aa4720c..89894ee 100644
+--- a/src/backend/utils/cache/typcache.c
++++ b/src/backend/utils/cache/typcache.c
+@@ -331,6 +331,23 @@ static dsa_pointer share_tupledesc(dsa_area *area, TupleDesc tupdesc,
+ 								   uint32 typmod);
+ 
+ 
++#ifdef __PGLITE__
++/*
++ * Forget all type-cache entries between embedded lifetimes.  Type OIDs
++ * are only unique within one cluster, so stale entries must not be
++ * consulted by the next lifetime.  The hash is recreated on demand.
++ */
++void
++pgl_typcache_reset(void)
++{
++	if (TypeCacheHash != NULL)
++	{
++		hash_destroy(TypeCacheHash);
++		TypeCacheHash = NULL;
++	}
++}
++#endif
++
+ /*
+  * lookup_type_cache
+  *

@@ -66,3 +66,15 @@ void pginline_cancel_end(void)
     worker_id = 0;
     delivered = false;
 }
+
+void pginline_cancel_reset(void)
+{
+    /* Managed request IDs restart at 1 for each engine lifetime, so the
+     * monotonic cancel watermark must restart with the lifetime; stale
+     * interrupt flags must not leak into the next startup. Worker-owned. */
+    atomic_store_explicit(&cancelled_id, 0, memory_order_release);
+    worker_id = 0;
+    delivered = false;
+    QueryCancelPending = false;
+    InterruptPending = false;
+}

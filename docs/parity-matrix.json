@@ -159,7 +159,7 @@
     },
     {
       "id": "lifecycle",
-      "capability": "Single native lifetime, serialized callers, deterministic disposal and independent process reopen",
+      "capability": "At most one active native lifetime, serialized callers, deterministic disposal, sequential same-process reopen after clean close and independent process reopen",
       "owner": "native",
       "status": "baseline",
       "issues": [
@@ -168,7 +168,8 @@
       ],
       "markers": [
         "cross-thread-serialization",
-        "single-lifetime",
+        "single-active-lifetime",
+        "sequential-lifetimes",
         "transaction-rollback"
       ],
       "sources": [
