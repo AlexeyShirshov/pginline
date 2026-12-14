@@ -159,7 +159,7 @@
     },
     {
       "id": "lifecycle",
-      "capability": "At most one active native lifetime, serialized callers, deterministic disposal, sequential same-process reopen after clean close and independent process reopen",
+      "capability": "At most one active native lifetime, serialized callers, deterministic disposal, sequential same-process reopen with a different data directory after clean close and independent process reopen",
       "owner": "native",
       "status": "baseline",
       "issues": [

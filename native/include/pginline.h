@@ -49,9 +49,11 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_sync_directory(const char *path);
 PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *staging_dir,
                                                        pginline_buffer *output);
 
-/* At most one active engine lifetime per process; a further lifetime
- * may start only after the previous one was closed cleanly (see
- * docs/native-abi.md). Engine-enabled builds only.
+/* At most one active engine lifetime per process; after deterministic
+ * clean disposal completes, a further lifetime may start with a
+ * different data directory (see docs/native-abi.md). Reopening the
+ * same data directory within the same process is outside this
+ * guarantee. Engine-enabled builds only.
  * Synchronous serialized operations; engine-owned native worker.
  * NUL-terminated absolute UTF-8 paths, borrowed request bytes for the call.
  * The callee initializes output. Any non-null returned data belongs to the
