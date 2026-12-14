@@ -213,7 +213,10 @@ internal static class Program
         Require(result.Rows[0][0] == "42" && result.Get<int>(0, 0) == 42, "Buffered result lifetime was lost during disposal.");
         db.Dispose();
         ExpectFailure<ObjectDisposedException>(() => db.Query("SELECT 1"));
-        using (var reopened = PgInline.Open(blockedPath))
+        // A real sequential lifetime initializes its own directory, so keep
+        // it distinct from the rejected-overlap probe and from other modes.
+        string sequentialPath = dataPath + "-sequential-" + mode.TrimStart('-');
+        using (var reopened = PgInline.Open(sequentialPath))
         {
             reopened.Execute("CREATE TABLE sequential_reopen (id int)");
             reopened.Execute("INSERT INTO sequential_reopen VALUES (7)");
