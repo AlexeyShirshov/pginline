@@ -51,8 +51,22 @@ extern void pgl_typcache_reset(void);
 extern void pgl_namespace_reset(void);
 extern void pgl_smgr_reset(void);
 extern void pgl_ipc_reset(void);
-/* Defined by the pinned pglite_reset.c; reset between lifetimes below. */
+extern void pgl_inval_reset(void);
+extern void pgl_ts_cache_reset(void);
+extern void pgl_attopt_cache_reset(void);
+extern void pgl_spc_cache_reset(void);
+extern void pgl_evt_cache_reset(void);
+extern void pgl_opr_cache_reset(void);
+extern void pgl_ri_cache_reset(void);
+extern void pgl_predtest_cache_reset(void);
+extern void pgl_acl_cache_reset(void);
+extern void pgl_superuser_cache_reset(void);
+extern void pgl_plancache_reset(void);
+#ifndef _WIN32
+/* POSIX PostgreSQL defines this pipe pair in postmaster.c; the Windows
+ * build uses PostmasterHandle instead, so the symbol does not exist. */
 extern int postmaster_alive_fds[2];
+#endif
 
 /* A single experimental engine for the entire process. */
 static int state;
@@ -424,6 +438,9 @@ static int close_call(int argc, char **argv)
     /* The exit callbacks just ran (including ProcKill via the atexit
      * shim); let the next lifetime register them again. */
     pgl_ipc_reset();
+    /* Per-lifetime startup registers invalidation callbacks again; clear
+     * the previous lifetime's registrations before dropping their caches. */
+    pgl_inval_reset();
     /* Forget the remaining backend-local caches last: invalidation and
      * exit callbacks can reopen catalog relations, so every lazy-init
      * cache must be dropped after them and before the fd reset below.
@@ -434,12 +451,24 @@ static int close_call(int argc, char **argv)
     pgl_typcache_reset();
     pgl_namespace_reset();
     pgl_smgr_reset();
+    pgl_ts_cache_reset();
+    pgl_attopt_cache_reset();
+    pgl_spc_cache_reset();
+    pgl_evt_cache_reset();
+    pgl_opr_cache_reset();
+    pgl_ri_cache_reset();
+    pgl_predtest_cache_reset();
+    pgl_acl_cache_reset();
+    pgl_superuser_cache_reset();
+    pgl_plancache_reset();
     pgl_native_reset();
+#ifndef _WIN32
     /* Forget the postmaster-alive pipe descriptors: they belonged to
      * this worker's fd table, and the next lifetime must recreate the
      * pipe instead of inheriting stale numbers that its own self-pipe
      * can collide with. */
     postmaster_alive_fds[0] = postmaster_alive_fds[1] = -1;
+#endif
     /* Restore the remaining per-backend sync flags to their initial
      * values so a later lifetime in this process starts clean. */
     ignore_till_sync = false;

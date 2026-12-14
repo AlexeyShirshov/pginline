@@ -48,11 +48,51 @@ index 30807f9..7c8f875 100644
  /*
   * Create or reset search_path cache as necessary.
   */
+diff --git a/src/backend/optimizer/util/predtest.c b/src/backend/optimizer/util/predtest.c
+index 50ea807..33a5e5b 100644
+--- a/src/backend/optimizer/util/predtest.c
++++ b/src/backend/optimizer/util/predtest.c
+@@ -2359,3 +2359,15 @@ InvalidateOprProofCacheCallBack(Datum arg, int cacheid, uint32 hashvalue)
+ 		hentry->have_refute = false;
+ 	}
+ }
++
++#ifdef __PGLITE__
++void
++pgl_predtest_cache_reset(void)
++{
++	if (OprProofCacheHash != NULL)
++	{
++		hash_destroy(OprProofCacheHash);
++		OprProofCacheHash = NULL;
++	}
++}
++#endif
+diff --git a/src/backend/parser/parse_oper.c b/src/backend/parser/parse_oper.c
+index 8dcc831..bd40252 100644
+--- a/src/backend/parser/parse_oper.c
++++ b/src/backend/parser/parse_oper.c
+@@ -1051,3 +1051,15 @@ InvalidateOprCacheCallBack(Datum arg, int cacheid, uint32 hashvalue)
+ 			elog(ERROR, "hash table corrupted");
+ 	}
+ }
++
++#ifdef __PGLITE__
++void
++pgl_opr_cache_reset(void)
++{
++	if (OprCacheHash != NULL)
++	{
++		hash_destroy(OprCacheHash);
++		OprCacheHash = NULL;
++	}
++}
++#endif
 diff --git a/src/backend/storage/ipc/ipc.c b/src/backend/storage/ipc/ipc.c
-index b06e4b8..c0f2e40 100644
+index b06e4b8..22e1c70 100644
 --- a/src/backend/storage/ipc/ipc.c
 +++ b/src/backend/storage/ipc/ipc.c
-@@ -50,6 +50,20 @@ bool		shmem_exit_inprogress = false;
+@@ -50,6 +50,25 @@ bool		shmem_exit_inprogress = false;
   */
  static bool atexit_callback_setup = false;
  
@@ -67,6 +107,11 @@ index b06e4b8..c0f2e40 100644
 +pgl_ipc_reset(void)
 +{
 +	atexit_callback_setup = false;
++	/* proc_exit_prepare() ran at the previous clean close; restore the
++	 * initial process-shutdown state so the next lifetime's errors remain
++	 * recoverable and its interrupt/cancel handlers stay active. */
++	proc_exit_inprogress = false;
++	InterruptHoldoffCount = 0;
 +}
 +#endif
 +
@@ -131,6 +176,149 @@ index bfdaac4..daebccd 100644
  /*
   * smgrreleaseall() -- Release resources used by all objects.
   */
+diff --git a/src/backend/utils/adt/acl.c b/src/backend/utils/adt/acl.c
+index d7b3914..e737130 100644
+--- a/src/backend/utils/adt/acl.c
++++ b/src/backend/utils/adt/acl.c
+@@ -5581,3 +5581,17 @@ check_rolespec_name(const RoleSpec *role, const char *detail_msg)
+ 							role->rolename)));
+ 	}
+ }
++
++#ifdef __PGLITE__
++void
++pgl_acl_cache_reset(void)
++{
++	cached_db_hash = 0;
++	cached_role[ROLERECURSE_MEMBERS] = InvalidOid;
++	cached_role[ROLERECURSE_PRIVS] = InvalidOid;
++	cached_role[ROLERECURSE_SETROLE] = InvalidOid;
++	cached_roles[ROLERECURSE_MEMBERS] = NIL;
++	cached_roles[ROLERECURSE_PRIVS] = NIL;
++	cached_roles[ROLERECURSE_SETROLE] = NIL;
++}
++#endif
+diff --git a/src/backend/utils/adt/ri_triggers.c b/src/backend/utils/adt/ri_triggers.c
+index 62601a6..95e9357 100644
+--- a/src/backend/utils/adt/ri_triggers.c
++++ b/src/backend/utils/adt/ri_triggers.c
+@@ -3021,3 +3021,26 @@ RI_FKey_trigger_type(Oid tgfoid)
+ 
+ 	return RI_TRIGGER_NONE;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_ri_cache_reset(void)
++{
++	if (ri_constraint_cache != NULL)
++	{
++		hash_destroy(ri_constraint_cache);
++		ri_constraint_cache = NULL;
++	}
++	if (ri_query_cache != NULL)
++	{
++		hash_destroy(ri_query_cache);
++		ri_query_cache = NULL;
++	}
++	if (ri_compare_cache != NULL)
++	{
++		hash_destroy(ri_compare_cache);
++		ri_compare_cache = NULL;
++	}
++	dclist_init(&ri_constraint_cache_valid_list);
++}
++#endif
+diff --git a/src/backend/utils/cache/attoptcache.c b/src/backend/utils/cache/attoptcache.c
+index af978cc..aada59b 100644
+--- a/src/backend/utils/cache/attoptcache.c
++++ b/src/backend/utils/cache/attoptcache.c
+@@ -176,3 +176,15 @@ get_attribute_options(Oid attrelid, int attnum)
+ 	memcpy(result, attopt->opts, VARSIZE(attopt->opts));
+ 	return result;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_attopt_cache_reset(void)
++{
++	if (AttoptCacheHash != NULL)
++	{
++		hash_destroy(AttoptCacheHash);
++		AttoptCacheHash = NULL;
++	}
++}
++#endif
+diff --git a/src/backend/utils/cache/evtcache.c b/src/backend/utils/cache/evtcache.c
+index 185b52e..ca6b34a 100644
+--- a/src/backend/utils/cache/evtcache.c
++++ b/src/backend/utils/cache/evtcache.c
+@@ -268,3 +268,17 @@ InvalidateEventCacheCallback(Datum arg, int cacheid, uint32 hashvalue)
+ 	/* Mark cache for rebuild. */
+ 	EventTriggerCacheState = ETCS_NEEDS_REBUILD;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_evt_cache_reset(void)
++{
++	if (EventTriggerCacheContext != NULL)
++	{
++		MemoryContextDelete(EventTriggerCacheContext);
++		EventTriggerCacheContext = NULL;
++	}
++	EventTriggerCache = NULL;
++	EventTriggerCacheState = ETCS_NEEDS_REBUILD;
++}
++#endif
+diff --git a/src/backend/utils/cache/inval.c b/src/backend/utils/cache/inval.c
+index 66e04f9..4a42d38 100644
+--- a/src/backend/utils/cache/inval.c
++++ b/src/backend/utils/cache/inval.c
+@@ -273,6 +273,26 @@ static struct RELCACHECALLBACK
+ 
+ static int	relcache_callback_count = 0;
+ 
++#ifdef __PGLITE__
++/*
++ * Forget backend-local invalidation callback registrations between
++ * embedded lifetimes.  Per-lifetime startup code (InitPlanCache,
++ * InitializeSearchPath, initialize_acl) and lazily created caches
++ * re-register their callbacks for the next lifetime; keeping the old
++ * entries would eventually overflow the fixed callback arrays and
++ * could leave callbacks pointing at caches destroyed by the reset.
++ */
++void
++pgl_inval_reset(void)
++{
++	MemSet(syscache_callback_list, 0, sizeof(syscache_callback_list));
++	MemSet(syscache_callback_links, 0, sizeof(syscache_callback_links));
++	syscache_callback_count = 0;
++	MemSet(relcache_callback_list, 0, sizeof(relcache_callback_list));
++	relcache_callback_count = 0;
++}
++#endif
++
+ /* ----------------------------------------------------------------
+  *				Invalidation subgroup support functions
+  * ----------------------------------------------------------------
+diff --git a/src/backend/utils/cache/plancache.c b/src/backend/utils/cache/plancache.c
+index 5af1a16..24c06b9 100644
+--- a/src/backend/utils/cache/plancache.c
++++ b/src/backend/utils/cache/plancache.c
+@@ -2243,3 +2243,12 @@ ResOwnerReleaseCachedPlan(Datum res)
+ {
+ 	ReleaseCachedPlan((CachedPlan *) DatumGetPointer(res), NULL);
+ }
++
++#ifdef __PGLITE__
++void
++pgl_plancache_reset(void)
++{
++	dlist_init(&saved_plan_list);
++	dlist_init(&cached_expression_list);
++}
++#endif
 diff --git a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
 index 3f1e8ce..e9913a1 100644
 --- a/src/backend/utils/cache/relcache.c
@@ -192,11 +380,65 @@ index 9e76f74..59384e1 100644
  /*
   * Map a relation's (tablespace, relfilenumber) to a relation's oid and cache
   * the result.
+diff --git a/src/backend/utils/cache/spccache.c b/src/backend/utils/cache/spccache.c
+index ec63cdc..9819b1c 100644
+--- a/src/backend/utils/cache/spccache.c
++++ b/src/backend/utils/cache/spccache.c
+@@ -235,3 +235,15 @@ get_tablespace_maintenance_io_concurrency(Oid spcid)
+ 	else
+ 		return spc->opts->maintenance_io_concurrency;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_spc_cache_reset(void)
++{
++	if (TableSpaceCacheHash != NULL)
++	{
++		hash_destroy(TableSpaceCacheHash);
++		TableSpaceCacheHash = NULL;
++	}
++}
++#endif
+diff --git a/src/backend/utils/cache/ts_cache.c b/src/backend/utils/cache/ts_cache.c
+index 54de33e..b44156b 100644
+--- a/src/backend/utils/cache/ts_cache.c
++++ b/src/backend/utils/cache/ts_cache.c
+@@ -672,3 +672,29 @@ assign_default_text_search_config(const char *newval, void *extra)
+ 	/* Just reset the cache to force a lookup on first use */
+ 	TSCurrentConfigCache = InvalidOid;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_ts_cache_reset(void)
++{
++	if (TSParserCacheHash != NULL)
++	{
++		hash_destroy(TSParserCacheHash);
++		TSParserCacheHash = NULL;
++	}
++	if (TSDictionaryCacheHash != NULL)
++	{
++		hash_destroy(TSDictionaryCacheHash);
++		TSDictionaryCacheHash = NULL;
++	}
++	if (TSConfigCacheHash != NULL)
++	{
++		hash_destroy(TSConfigCacheHash);
++		TSConfigCacheHash = NULL;
++	}
++	lastUsedParser = NULL;
++	lastUsedDictionary = NULL;
++	lastUsedConfig = NULL;
++	TSCurrentConfigCache = InvalidOid;
++}
++#endif
 diff --git a/src/backend/utils/cache/typcache.c b/src/backend/utils/cache/typcache.c
-index aa4720c..89894ee 100644
+index aa4720c..e3d95e9 100644
 --- a/src/backend/utils/cache/typcache.c
 +++ b/src/backend/utils/cache/typcache.c
-@@ -331,6 +331,23 @@ static dsa_pointer share_tupledesc(dsa_area *area, TupleDesc tupdesc,
+@@ -331,6 +331,33 @@ static dsa_pointer share_tupledesc(dsa_area *area, TupleDesc tupdesc,
  								   uint32 typmod);
  
  
@@ -214,9 +456,37 @@ index aa4720c..89894ee 100644
 +		hash_destroy(TypeCacheHash);
 +		TypeCacheHash = NULL;
 +	}
++	if (RecordCacheHash != NULL)
++	{
++		hash_destroy(RecordCacheHash);
++		RecordCacheHash = NULL;
++	}
++	firstDomainTypeEntry = NULL;
++	RecordCacheArray = NULL;
++	RecordCacheArrayLen = 0;
++	NextRecordTypmod = 0;
++	tupledesc_id_counter = INVALID_TUPLEDESC_IDENTIFIER;
 +}
 +#endif
 +
  /*
   * lookup_type_cache
   *
+diff --git a/src/backend/utils/misc/superuser.c b/src/backend/utils/misc/superuser.c
+index 1490326..eca5768 100644
+--- a/src/backend/utils/misc/superuser.c
++++ b/src/backend/utils/misc/superuser.c
+@@ -105,3 +105,13 @@ RoleidCallback(Datum arg, int cacheid, uint32 hashvalue)
+ 	/* Invalidate our local cache in case role's superuserness changed */
+ 	last_roleid = InvalidOid;
+ }
++
++#ifdef __PGLITE__
++void
++pgl_superuser_cache_reset(void)
++{
++	last_roleid = InvalidOid;
++	last_roleid_is_super = false;
++	roleid_callback_registered = false;
++}
++#endif
