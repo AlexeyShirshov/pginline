@@ -151,12 +151,19 @@ internal static partial class Program
         Require(Directory.GetCurrentDirectory() == host && GetErrorMode() == errorMode &&
             Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user", "Host state changed after disposal.");
         string sequential = data + "-sequential-" + mode;
-        using (var reopened = PgInline.Open(sequential))
+        try
         {
-            reopened.Execute("CREATE TABLE windows_sequential_reopen (id int)");
-            reopened.Execute("INSERT INTO windows_sequential_reopen VALUES (7)");
-            Require(reopened.Query("SELECT id FROM windows_sequential_reopen").Rows[0][0] == "7",
-                "Sequential second lifetime did not serve its own database.");
+            using (var reopened = PgInline.Open(sequential))
+            {
+                reopened.Execute("CREATE TABLE windows_sequential_reopen (id int)");
+                reopened.Execute("INSERT INTO windows_sequential_reopen VALUES (7)");
+                Require(reopened.Query("SELECT id FROM windows_sequential_reopen").Rows[0][0] == "7",
+                    "Sequential second lifetime did not serve its own database.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(sequential)) Directory.Delete(sequential, true);
         }
         Console.WriteLine("PASS: windows-dll-sequential-lifetimes");
         Console.WriteLine("SYSTEM_ID=" + identity);

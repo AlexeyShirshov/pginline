@@ -216,12 +216,19 @@ internal static class Program
         // A real sequential lifetime initializes its own directory, so keep
         // it distinct from the rejected-overlap probe and from other modes.
         string sequentialPath = dataPath + "-sequential-" + mode.TrimStart('-');
-        using (var reopened = PgInline.Open(sequentialPath))
+        try
         {
-            reopened.Execute("CREATE TABLE sequential_reopen (id int)");
-            reopened.Execute("INSERT INTO sequential_reopen VALUES (7)");
-            Require(reopened.Query("SELECT id FROM sequential_reopen").Rows[0][0] == "7",
-                "Sequential second lifetime did not serve its own database.");
+            using (var reopened = PgInline.Open(sequentialPath))
+            {
+                reopened.Execute("CREATE TABLE sequential_reopen (id int)");
+                reopened.Execute("INSERT INTO sequential_reopen VALUES (7)");
+                Require(reopened.Query("SELECT id FROM sequential_reopen").Rows[0][0] == "7",
+                    "Sequential second lifetime did not serve its own database.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(sequentialPath)) Directory.Delete(sequentialPath, true);
         }
         Console.WriteLine("PASS: sequential-lifetimes");
         probe.Capture("closed");
