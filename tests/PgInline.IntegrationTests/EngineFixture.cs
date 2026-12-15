@@ -4,8 +4,8 @@ using Engine = PgInline.PgInline;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// One engine lifetime for the whole testhost process. PgInline allows a
-/// single native engine per process and no same-process reopen, so every
+/// One engine lifetime for the whole testhost process. PgInline allows at
+/// most one active native engine per process, so every
 /// integration test class shares this fixture and runs sequentially in the
 /// "Engine" collection. Cross-process scenarios (persistence across
 /// processes, disposable bad-startup/parity hosts) stay in the smoke

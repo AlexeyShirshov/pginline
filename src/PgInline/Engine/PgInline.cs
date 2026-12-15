@@ -11,12 +11,17 @@ namespace PgInline;
 public sealed partial class PgInline : IDisposable, IAsyncDisposable
 {
     private static readonly object s_openGate = new();
-    private static bool s_started;
+    // Process-wide engine lifetime state, guarded by s_openGate. A new
+    // lifetime may start only from NeverStarted or CleanlyClosed; Poisoned
+    // (failed startup or unclean close) fails closed for the process.
+    private enum LifetimeState { NeverStarted, Active, CleanlyClosed, Poisoned }
+    private static LifetimeState s_lifetimeState;
     private readonly object _gate = new();
     private readonly DispatchQueue _dispatch = new();
     private readonly CancellationTokenSource _copyShutdown = new();
     private Task? _closeTask;
     private bool _failed; // dispatcher-owned
+    private bool _closeClean; // dispatcher-owned; read after the close task completes
     private long _nextStatement;
     private ulong _nextRequest;
     private int _transactionState = (int)PgTransactionState.Idle;
@@ -38,8 +43,10 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
         lock (s_openGate)
         {
-            if (s_started)
-                throw new InvalidOperationException("Only one engine lifetime per process is supported. Restart the host to reopen.");
+            if (s_lifetimeState == LifetimeState.Active)
+                throw new InvalidOperationException("An engine lifetime is already active in this process. Dispose the active engine before opening another.");
+            if (s_lifetimeState == LifetimeState.Poisoned)
+                throw new InvalidOperationException("A previous engine lifetime in this process did not shut down cleanly and cannot be reused. Restart the host process to reopen.");
 
             if (NativeMethods.AbiVersion() != RuntimePackage.Abi || NativeMethods.BufferSize() != sizeof(NativeBuffer))
                 throw new InvalidOperationException($"Incompatible PgInline native ABI; version {RuntimePackage.Abi} is required.");
@@ -53,9 +60,10 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 ClusterBootstrapMacOS.EnsureInitialized(dataPath, runtimePath);
             else
                 throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
-            // Argument/preparation failures do not consume the native lifetime.
-            // Once native startup is attempted, stale backend globals cannot be reused.
-            s_started = true;
+            // Argument/preparation failures above do not consume the native
+            // lifetime. Once native startup is attempted, a failure leaves
+            // stale backend globals that cannot be reused: fail closed.
+            s_lifetimeState = LifetimeState.Active;
             // PostgreSQL's native Windows path routines expect forward-slash
             // local-drive paths; the Win32 adapter converts to UTF-16.
             int rc = NativeMethods.Open(
@@ -66,6 +74,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             {
                 CheckStatus(rc, output, "Native PostgreSQL startup failed");
             }
+            catch
+            {
+                s_lifetimeState = LifetimeState.Poisoned;
+                throw;
+            }
             finally
             {
                 NativeMethods.Free(output.Data);
@@ -73,8 +86,12 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             try { return new PgInline(); }
             catch
             {
-                _ = NativeMethods.Close(out var close);
+                // The native engine started but this instance could not be
+                // constructed. Close it deterministically; only a healthy
+                // native close makes the process reusable.
+                int closeRc = NativeMethods.Close(out var close);
                 NativeMethods.Free(close.Data);
+                s_lifetimeState = closeRc == 0 ? LifetimeState.CleanlyClosed : LifetimeState.Poisoned;
                 throw;
             }
         }
@@ -416,12 +433,28 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         }
     }
 
-    private static async Task CloseAndReleaseReaderAsync(Task close, PgRowReader? reader)
+    private async Task CloseAndReleaseReaderAsync(Task close, PgRowReader? reader)
     {
         try { await close.ConfigureAwait(false); }
         finally
         {
-            if (reader is not null) await reader.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                if (reader is not null) await reader.DisposeAsync().ConfigureAwait(false);
+            }
+            finally { ReleaseLifetime(); }
+        }
+    }
+
+    // Runs exactly once, when this instance's close task settles. The
+    // process becomes reusable only after a healthy native close of an
+    // engine that was never poisoned; every other outcome fails closed.
+    private void ReleaseLifetime()
+    {
+        lock (s_openGate)
+        {
+            if (s_lifetimeState == LifetimeState.Active)
+                s_lifetimeState = _closeClean ? LifetimeState.CleanlyClosed : LifetimeState.Poisoned;
         }
     }
 
@@ -429,6 +462,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     {
         SetState(PgTransactionState.Unavailable);
         int rc = NativeMethods.Close(out var output);
+        _closeClean = rc == 0 && !_failed;
         try { CheckStatus(rc, output, "Native PostgreSQL shutdown failed"); }
         finally { NativeMethods.Free(output.Data); _copyShutdown.Dispose(); }
     }
