@@ -197,6 +197,9 @@ internal static class Program
         }
 
         probe.Capture("after-query");
+        ExpectFailure<InvalidOperationException>(() => PgInline.Open(blockedPath));
+        Require(!Directory.Exists(blockedPath), "Rejected overlapping open changed the filesystem.");
+        Console.WriteLine("PASS: single-active-lifetime");
         // Dispose with an outstanding reader (backpressured producer) and
         // accepted buffered work. The native lifetime must close without hanging.
         var accepted = db.QueryAsync("SELECT 17", CancellationToken.None);
@@ -210,9 +213,24 @@ internal static class Program
         Require(result.Rows[0][0] == "42" && result.Get<int>(0, 0) == 42, "Buffered result lifetime was lost during disposal.");
         db.Dispose();
         ExpectFailure<ObjectDisposedException>(() => db.Query("SELECT 1"));
-        ExpectFailure<InvalidOperationException>(() => PgInline.Open(blockedPath));
-        Require(!Directory.Exists(blockedPath), "Rejected reopen changed the filesystem.");
-        Console.WriteLine("PASS: single-lifetime");
+        // A real sequential lifetime initializes its own directory, so keep
+        // it distinct from the rejected-overlap probe and from other modes.
+        string sequentialPath = dataPath + "-sequential-" + mode.TrimStart('-');
+        try
+        {
+            using (var reopened = PgInline.Open(sequentialPath))
+            {
+                reopened.Execute("CREATE TABLE sequential_reopen (id int)");
+                reopened.Execute("INSERT INTO sequential_reopen VALUES (7)");
+                Require(reopened.Query("SELECT id FROM sequential_reopen").Rows[0][0] == "7",
+                    "Sequential second lifetime did not serve its own database.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(sequentialPath)) Directory.Delete(sequentialPath, true);
+        }
+        Console.WriteLine("PASS: sequential-lifetimes");
         probe.Capture("closed");
         probe.Report();
         Console.WriteLine("PASS: shutdown");

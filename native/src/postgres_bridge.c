@@ -43,6 +43,30 @@ extern int pginline_copy_type_count;
 extern void PostgresSendReadyForQueryIfNecessary(void);
 extern void pgl_run_atexit_funcs(void);
 extern void pgl_native_reset(void);
+extern void InvalidateSystemCaches(void);
+extern void AtEOXact_LocalBuffers(bool isCommit);
+extern void pgl_relcache_reset(void);
+extern void pgl_relmap_reset(void);
+extern void pgl_typcache_reset(void);
+extern void pgl_namespace_reset(void);
+extern void pgl_smgr_reset(void);
+extern void pgl_ipc_reset(void);
+extern void pgl_inval_reset(void);
+extern void pgl_ts_cache_reset(void);
+extern void pgl_attopt_cache_reset(void);
+extern void pgl_spc_cache_reset(void);
+extern void pgl_evt_cache_reset(void);
+extern void pgl_opr_cache_reset(void);
+extern void pgl_ri_cache_reset(void);
+extern void pgl_predtest_cache_reset(void);
+extern void pgl_acl_cache_reset(void);
+extern void pgl_superuser_cache_reset(void);
+extern void pgl_plancache_reset(void);
+#ifndef _WIN32
+/* POSIX PostgreSQL defines this pipe pair in postmaster.c; the Windows
+ * build uses PostmasterHandle instead, so the symbol does not exist. */
+extern int postmaster_alive_fds[2];
+#endif
 
 /* A single experimental engine for the entire process. */
 static int state;
@@ -404,9 +428,51 @@ static int close_call(int argc, char **argv)
     int rc = pump(1);
     end_exchange();
     if (rc) return CALL_FAILED;
+    /* Flush backend-local catalog caches (syscache, relcache/smgr and
+     * registered callbacks) while descriptors and contexts are still
+     * valid. A later lifetime re-creates these caches from its own
+     * cluster; stale entries would reference closed files. */
+    InvalidateSystemCaches();
     pgl_setPGliteActive(0);
     pgl_run_atexit_funcs();
+    /* The exit callbacks just ran (including ProcKill via the atexit
+     * shim); let the next lifetime register them again. */
+    pgl_ipc_reset();
+    /* Per-lifetime startup registers invalidation callbacks again; clear
+     * the previous lifetime's registrations before dropping their caches. */
+    pgl_inval_reset();
+    /* Forget the remaining backend-local caches last: invalidation and
+     * exit callbacks can reopen catalog relations, so every lazy-init
+     * cache must be dropped after them and before the fd reset below.
+     * Each cache is recreated by the next lifetime's startup. */
+    AtEOXact_LocalBuffers(false);
+    pgl_relcache_reset();
+    pgl_relmap_reset();
+    pgl_typcache_reset();
+    pgl_namespace_reset();
+    pgl_smgr_reset();
+    pgl_ts_cache_reset();
+    pgl_attopt_cache_reset();
+    pgl_spc_cache_reset();
+    pgl_evt_cache_reset();
+    pgl_opr_cache_reset();
+    pgl_ri_cache_reset();
+    pgl_predtest_cache_reset();
+    pgl_acl_cache_reset();
+    pgl_superuser_cache_reset();
+    pgl_plancache_reset();
     pgl_native_reset();
+#ifndef _WIN32
+    /* Forget the postmaster-alive pipe descriptors: they belonged to
+     * this worker's fd table, and the next lifetime must recreate the
+     * pipe instead of inheriting stale numbers that its own self-pipe
+     * can collide with. */
+    postmaster_alive_fds[0] = postmaster_alive_fds[1] = -1;
+#endif
+    /* Restore the remaining per-backend sync flags to their initial
+     * values so a later lifetime in this process starts clean. */
+    ignore_till_sync = false;
+    send_ready_for_query = false;
     return CALL_OK;
 }
 
@@ -465,6 +531,9 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         pginline_env_set("LANG", "C"))
         return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot initialize private PostgreSQL environment");
     pgl_native_setup();
+    /* Managed request IDs restart per lifetime; restart the monotonic
+     * cancel watermark and clear stale interrupt flags with it. */
+    pginline_cancel_reset();
     pgl_set_popen_fn(deny_program);
     pgl_set_rw_cbs(receive_bytes, send_bytes);
     pgl_setPGliteActive(1);
@@ -553,7 +622,8 @@ static pginline_mutex work_lock = PGINLINE_MUTEX_INIT;
 static pginline_cond work_changed = PGINLINE_COND_INIT;
 static struct request slot;
 static bool pending, finished, worker_created;
-/* state: 0 unused, 1 active, 2 consumed/poisoned; protected by api_lock. */
+/* state: 0 reusable (never started or cleanly closed), 1 active,
+ * 2 consumed/poisoned; protected by api_lock. */
 
 static int release_bridge_resources(void)
 {
@@ -715,7 +785,7 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const cha
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Data and runtime paths must be absolute");
     pginline_mutex_lock(&api_lock);
     int32_t rc;
-    if (state) rc = fail(out, PGINLINE_INVALID_STATE, "Only one PostgreSQL engine lifetime is supported");
+    if (state) rc = fail(out, PGINLINE_INVALID_STATE, "A PostgreSQL engine lifetime is active or was not cleanly closed");
     else {
         state = 2;
         if (pginline_thread_create(&worker, worker_main, NULL))
@@ -918,11 +988,18 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
     *out = (pginline_buffer){0};
     pginline_mutex_lock(&api_lock);
     int32_t rc = PGINLINE_OK;
+    /* Only a proven-healthy OP_CLOSE (state was active, close_call ran the
+     * terminate pump and the upstream reset, and bridge cleanup succeeded)
+     * makes the process reusable. OP_STOP, failed startup and poisoned
+     * exchanges keep the consumed/poisoned latch: fail closed. */
+    bool reusable = false;
     if (worker_created) {
-        if (state == 1) rc = submit((struct request){.op = OP_CLOSE, .out = out});
+        bool closing = state == 1;
+        if (closing) rc = submit((struct request){.op = OP_CLOSE, .out = out});
         else rc = submit((struct request){.op = OP_STOP, .out = out});
         join_worker();
+        reusable = closing && rc == PGINLINE_OK;
     }
-    if (state != 0) state = 2;
+    if (state != 0) state = reusable ? 0 : 2;
     pginline_mutex_unlock(&api_lock); return rc;
 }

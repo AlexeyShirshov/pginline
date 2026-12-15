@@ -150,7 +150,22 @@ internal static partial class Program
         Require(observations > 1 && held.ReadByte() == 'H', "Host file resource not usable after engine shutdown.");
         Require(Directory.GetCurrentDirectory() == host && GetErrorMode() == errorMode &&
             Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user", "Host state changed after disposal.");
-        Expect<InvalidOperationException>(() => PgInline.Open(data));
+        string sequential = data + "-sequential-" + mode;
+        try
+        {
+            using (var reopened = PgInline.Open(sequential))
+            {
+                reopened.Execute("CREATE TABLE windows_sequential_reopen (id int)");
+                reopened.Execute("INSERT INTO windows_sequential_reopen VALUES (7)");
+                Require(reopened.Query("SELECT id FROM windows_sequential_reopen").Rows[0][0] == "7",
+                    "Sequential second lifetime did not serve its own database.");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(sequential)) Directory.Delete(sequential, true);
+        }
+        Console.WriteLine("PASS: windows-dll-sequential-lifetimes");
         Console.WriteLine("SYSTEM_ID=" + identity);
         Console.WriteLine(writing ? "PASS: windows-dll-in-process-bootstrap" : "PASS: windows-dll-persisted-reopen");
         Console.WriteLine("PASS: windows-dll-managed-host-isolation");
