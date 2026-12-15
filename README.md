@@ -2,7 +2,7 @@
 
 Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engine embedded in the application process. No separate database server, Docker, TCP connection, ADO.NET, Npgsql, WebAssembly or Rust runtime.
 
-**Status:** Experimental preview: Linux x64/ARM64, Windows x64 and macOS x64/ARM64 (0.1.8 preview). Not production-ready. The standalone release requires the full native and installed-package CI gates on every advertised RID. Nextorm integration is a separate [follow-up (#76)](https://github.com/AlexeyShirshov/pginline/issues/76), not a prerequisite for this release.
+**Status:** Experimental preview: Linux x64/ARM64, Windows x64 and macOS x64/ARM64 (0.1.8 preview). Not production-ready. The standalone release requires the full native and installed-package CI gates on every advertised RID.
 
 ## Requirements
 
@@ -117,13 +117,13 @@ The package ships the pinned pgvector 0.8.2 extension, including HNSW and IVFFla
 
 ## Native AOT validation (0.1.8)
 
-The release candidate requires native execution of the installed multi-RID NuGet package under JIT and Native AOT on Linux x64/ARM64, Windows x64, and macOS x64/ARM64. JIT remains the default. Each architecture must pass its own CI gate. The verified [candidate run](https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492) also passed all ten installed JIT/AOT combinations of the 17-case SQL differential fixture against stock PostgreSQL 17.5. This does not establish full SQL or Nextorm provider parity; publication still requires the exact release commit to pass. See [runtime and regression validation](docs/runtime-validation.md).
+The release candidate requires native execution of the installed multi-RID NuGet package under JIT and Native AOT on Linux x64/ARM64, Windows x64, and macOS x64/ARM64. JIT remains the default. Each architecture must pass its own CI gate. The verified [candidate run](https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492) also passed all ten installed JIT/AOT combinations of the 17-case SQL differential fixture against stock PostgreSQL 17.5. This does not establish exhaustive SQL parity; publication still requires the exact release commit to pass. See [runtime and regression validation](docs/runtime-validation.md).
 
 ## Current limitations
 
 One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level row-reader streaming, binary query result sets and arbitrary extensions are future work. COPY supports STDIN/STDOUT streams (not server files or PROGRAM); only PL/pgSQL and pgvector are reviewed bundled extensions. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
-See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md), [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md) and [parity matrix](https://github.com/AlexeyShirshov/pginline/blob/main/docs/parity-matrix.json).
+See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md) and [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md).
 
 ## Build from source
 

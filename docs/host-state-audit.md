@@ -1,6 +1,6 @@
 # Linux x64 host-process state audit (#23)
 
-Scope: the C bridge and the exact PostgreSQL/pglite-rs revisions in [native/upstream.lock](../native/upstream.lock). This is an audit and reproducible baseline, **not an isolation fix**. The first integration is still a single engine on the opening thread in an isolated test host. The following findings are supported by the pinned source; runtime observations are emitted as AUDIT/AUDIT-CHANGED by the smoke executable and must be inspected in CI. A passing SQL smoke is not evidence that the side effects are safe.
+This audit covers the C bridge and the exact PostgreSQL/pglite-rs revisions in [native/upstream.lock](../native/upstream.lock). It is a reproducible baseline, **not an isolation fix**. The first integration is still a single engine on the opening thread in an isolated test host. The pinned source supports the following findings. The smoke executable emits runtime observations as AUDIT/AUDIT-CHANGED. Inspect them in CI. A passing SQL smoke does not prove that the side effects are safe.
 
 | Priority | Resource | Source-confirmed behavior / risk | Probe / follow-up |
 |---|---|---|---|
@@ -25,10 +25,9 @@ Primary source anchors:
 ```bash
 bash scripts/smoke-linux-x64.sh 2>&1 | tee smoke.log
 grep '^AUDIT-CHANGED ' smoke.log
-python3 scripts/verify-parity.py --log smoke.log
 ```
 
-`HostStateProbe.cs` records before, active, after-query and closed states in a temporary working directory. It compares process state, checks absolute host file I/O survives, and prints deltas. Known global-state changes are diagnostic in this milestone; #4 will turn the appropriate invariants into hard assertions. The test deliberately avoids raising destructive signals or touching application timers. `strace` verifies that the .NET SQL hosts do not execute or create child processes (native CLR threads are allowed); external initdb is outside this trace. The fixture and traces are retained on failure. Runtime evidence must be taken from actual CI logs, not inferred from the source audit.
+`HostStateProbe.cs` records before, active, after-query and closed states in a temporary working directory. It compares process state, checks absolute host file I/O survives, and prints deltas. Known global-state changes are diagnostic in this milestone; #4 will turn the appropriate invariants into hard assertions. The test deliberately avoids raising destructive signals or touching application timers. `strace` verifies that the .NET SQL hosts do not execute or create child processes (native CLR threads are allowed); external initdb is outside this trace. Failure retains the fixture and traces. Take runtime evidence from actual CI logs. Do not infer it from the source audit.
 
 ## Remediation order
 
@@ -42,4 +41,4 @@ Until these changes are validated, do not embed the PoC in a production applicat
 
 ## 0.1.2 descriptor ownership
 
-See [bootstrap and lifecycle](bootstrap-lifecycle.md#resource-ownership) for private worker fd tables, the warmed CLR control and the native descriptor identity assertions. The 0.1.1 numeric +5 was not enough to prove ownership; actual descriptor targets are now captured.
+See [bootstrap and lifecycle](bootstrap-lifecycle.md#resource-ownership) for private worker fd tables, the warmed CLR control and the native descriptor identity assertions. The 0.1.1 numeric +5 did not prove ownership. The probe now captures actual descriptor targets.

@@ -4,17 +4,17 @@ The objective is to validate the native engine with the smallest meaningful scen
 
 ## Upstream
 
-The original experiment consumed the prebuilt position-independent static archive from [pglite-rs engine-06c837c6a303-p3](https://github.com/Midwess/pglite-rs/releases/tag/engine-06c837c6a303-p3), which is built from [postgres-pglite](https://github.com/electric-sql/postgres-pglite) and native embedding patches. The original PoC archive was checksum-pinned. The 0.1.0 baseline replaces that download with a [pinned source build](native-source-build.md). The transport/startup approach follows the [upstream C smoke test](https://github.com/Midwess/pglite-rs/blob/f1bf157a857fdbf623439da804139d9c6ea37361/native/smoke.c) and Rust engine implementation, with a new C bridge and C# wire-protocol parser. Upstream license terms apply; a license/dependency audit and notice bundle are required before redistribution.
+The original experiment consumed the prebuilt position-independent static archive from [pglite-rs engine-06c837c6a303-p3](https://github.com/Midwess/pglite-rs/releases/tag/engine-06c837c6a303-p3), which is built from [postgres-pglite](https://github.com/electric-sql/postgres-pglite) and native embedding patches. The original PoC archive carried a checksum pin. The 0.1.0 baseline replaces that download with a [pinned source build](native-source-build.md). The transport/startup approach follows the [upstream C smoke test](https://github.com/Midwess/pglite-rs/blob/f1bf157a857fdbf623439da804139d9c6ea37361/native/smoke.c) and Rust engine implementation, with a new C bridge and C# wire-protocol parser. Upstream license terms apply. Redistribution requires a license/dependency audit and a notice bundle.
 
-The static archive is linked into libpginline.so. Managed code calls the bridge through LibraryImport. The bridge owns the buffers and calls the engine on the opening thread.
+The build links the static archive into libpginline.so. Managed code calls the bridge through LibraryImport. The bridge owns the buffers and calls the engine on the opening thread.
 
 ## Explicit limitations
 
 - Linux x64, JIT only for this first integration attempt. Windows, Linux ARM64, macOS and Native AOT remain target requirements, not validated features.
-- The smoke script prepares the database using external initdb, which can run a transient bootstrap postgres process. PgInline.Open only opens an already-initialized data directory. No separate process is used for SQL execution. Fully in-process first-time initialization is a separate requirement that remains open.
+- The smoke script prepares the database using external initdb, which can run a transient bootstrap postgres process. PgInline.Open only opens an already-initialized data directory. `PgInline.Open` uses no separate process for SQL execution. Fully in-process first-time initialization is a separate requirement that remains open.
 - Only a single engine lifetime in an isolated host process, on the opening thread. The engine changes process-global environment, cwd, signal handling and other native state; fatal error containment and cleanup are not proven. Do not embed this experiment in a production application.
 - Simple query protocol, text results, one row set, small bounded output. No public API stability, async, concurrency, parameters, extensions or pooling.
-- No distribution of upstream binaries in the repository. The original PoC passed Linux x64 JIT CI. The source-built regression suite must be verified independently.
+- No distribution of upstream binaries in the repository. The original PoC passed Linux x64 JIT CI. Verify the source-built regression suite independently.
 
 ## Acceptance
 

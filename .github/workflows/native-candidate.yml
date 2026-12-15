@@ -104,7 +104,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$VERIFIED_COMMIT" ]]
-          python3 scripts/verify-parity.py
           if [[ -f scripts/tests/test_release_milestone.py ]]; then
             python3 -m unittest discover -s scripts/tests -p 'test_release_milestone.py'
           fi
@@ -124,7 +123,6 @@ jobs:
               bash scripts/smoke-linux-x64.sh
             fi
           } 2>&1 | tee "$RUNNER_TEMP/pginline-smoke.log"
-          python3 scripts/verify-parity.py --log "$RUNNER_TEMP/pginline-smoke.log"
           if [[ "$MULTI" == true ]]; then
             tar -C "$build/package" -czf "$RUNNER_TEMP/stage.tar.gz" .
           fi

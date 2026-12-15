@@ -4,4 +4,4 @@
 
 The Linux x64 AOT CI job must reproduce the snapshot using that exact stock image, with no published ports or external network. Every installed RID and execution mode independently executes the same SQL fixture and compares its actual output to this reference. A change to the expected results must be justified by an intentional fixture/engine-version change and a fresh verified stock run; do not bless a mismatch by copying PgInline output.
 
-This is deterministic SQL semantics coverage, not Nextorm integration or exhaustive SQL parity.
+This is deterministic SQL semantics coverage, not exhaustive SQL parity.
