@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Xunit;
 
@@ -162,5 +163,67 @@ public sealed class PgParameterTests
         Assert.True(parameter.IsNull);
         Assert.Equal((uint)PgType.Int32, parameter.TypeOid);
         Assert.False(PgParameter.From(PgCodecs.Int32, 5).IsNull);
+    }
+
+    [Fact]
+    public void Int32Array_BindsClrArrayAsInt4ArrayTextParameter()
+    {
+        var parameter = PgParameter.Int32Array([1, -2, 3]);
+
+        Assert.Equal(1007u, parameter.TypeOid);
+        Assert.Equal((uint)PgType.Int32Array, parameter.TypeOid);
+        Assert.Equal(PgFormat.Text, parameter.Format);
+        Assert.False(parameter.IsNull);
+        Assert.Equal("{\"1\",\"-2\",\"3\"}", Encoding.UTF8.GetString(parameter.Payload!));
+    }
+
+    [Fact]
+    public void Int32Array_IsEquivalentToRichPgArrayBindingPath()
+    {
+        var richType = new PgTypeInfo(1007u, "pg_catalog", "_int4", PgTypeKind.Array,
+            (uint)PgType.Int32, 1007u, 0u, ',', 0u, 0u, 0u, 0u);
+        var rich = PgCodecs.Array(richType, PgCodecs.Int32);
+        int[] values = [4, 0, -7];
+
+        var viaFactory = PgParameter.Int32Array(values);
+        var viaRichPath = rich.Bind(PgArray<int>.FromValues(values));
+        var viaCodec = PgCodecs.Int32Array.Bind(values);
+
+        Assert.Equal(viaRichPath.TypeOid, viaFactory.TypeOid);
+        Assert.Equal(viaRichPath.Format, viaFactory.Format);
+        Assert.Equal(viaRichPath.IsNull, viaFactory.IsNull);
+        Assert.Equal(viaRichPath.Payload, viaFactory.Payload);
+        Assert.Equal(viaFactory.TypeOid, viaCodec.TypeOid);
+        Assert.Equal(viaFactory.Format, viaCodec.Format);
+        Assert.Equal(viaFactory.Payload, viaCodec.Payload);
+        Assert.Equal(rich.Encode(PgArray<int>.FromValues(values)), PgCodecs.Int32Array.Encode(values));
+    }
+
+    [Fact]
+    public void Int32Array_EmptyIsNonNullAndNullIsTypedSqlNull()
+    {
+        var empty = PgParameter.Int32Array([]);
+        Assert.False(empty.IsNull);
+        Assert.Equal((uint)PgType.Int32Array, empty.TypeOid);
+        Assert.Equal(PgFormat.Text, empty.Format);
+        Assert.Equal("{}", Encoding.UTF8.GetString(empty.Payload!));
+
+        var richEmpty = PgCodecs.Array(
+            new PgTypeInfo(1007u, "pg_catalog", "_int4", PgTypeKind.Array,
+                (uint)PgType.Int32, 1007u, 0u, ',', 0u, 0u, 0u, 0u),
+            PgCodecs.Int32).Bind(PgArray<int>.Vector());
+        Assert.Equal(richEmpty.Payload, empty.Payload);
+        Assert.Equal(richEmpty.TypeOid, empty.TypeOid);
+        Assert.Equal(richEmpty.Format, empty.Format);
+
+        var sqlNull = PgParameter.Int32Array(null);
+        Assert.True(sqlNull.IsNull);
+        Assert.Equal((uint)PgType.Int32Array, sqlNull.TypeOid);
+        Assert.Null(sqlNull.Payload);
+
+        var codecNull = PgCodecs.Int32Array.BindNull();
+        Assert.True(codecNull.IsNull);
+        Assert.Equal(sqlNull.TypeOid, codecNull.TypeOid);
+        Assert.Equal(sqlNull.Format, codecNull.Format);
     }
 }

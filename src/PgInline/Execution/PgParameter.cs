@@ -69,6 +69,14 @@ public sealed class PgParameter
         return new((uint)PgType.Int16, PgFormat.Binary, bytes);
     }
     public static PgParameter Int32(int? value) => value.HasValue ? Fixed32(PgType.Int32, value.Value) : Null(PgType.Int32);
+
+    /// <summary>Binds a CLR <c>int[]</c> as a PostgreSQL <c>int4[]</c> parameter with
+    /// the same type, text format and element data as the <see cref="PgArray{T}"/>
+    /// codec path (<see cref="PgCodecs.Int32Array"/>). A null array is a typed SQL
+    /// NULL; an empty array is a non-NULL empty <c>int4[]</c>. Multidimensional
+    /// values are out of scope; use the <c>PgArray&lt;int&gt;</c> codec for them.</summary>
+    public static PgParameter Int32Array(int[]? value) =>
+        value is null ? Null(PgType.Int32Array) : PgCodecs.Int32Array.Bind(value);
     public static PgParameter Int64(long? value) => value.HasValue ? Fixed64(PgType.Int64, value.Value) : Null(PgType.Int64);
     public static PgParameter Float32(float? value) => value.HasValue
         ? Fixed32(PgType.Float32, BitConverter.SingleToInt32Bits(value.Value)) : Null(PgType.Float32);
