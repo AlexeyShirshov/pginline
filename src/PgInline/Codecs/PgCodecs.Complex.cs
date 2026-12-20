@@ -17,6 +17,45 @@ public static partial class PgCodecs
             text => DecodeArray(text, element, delimiter));
     }
 
+    /// <summary>PostgreSQL <c>int4[]</c> values as a CLR <c>int[]</c>, using the same
+    /// text representation as the <see cref="PgArray{T}"/> codec path. Binding an empty
+    /// array produces a non-NULL empty <c>int4[]</c>; SQL NULL is bound with
+    /// <see cref="PgCodec{T}.BindNull"/> and read through the existing
+    /// <see cref="PgValue{T}"/> NULL contract (never as an empty array). Reading a
+    /// result that contains a NULL element or has more than one dimension throws
+    /// <see cref="InvalidOperationException"/> rather than dropping, substituting or
+    /// flattening elements; use the <c>PgArray&lt;int&gt;</c> codec for those shapes.
+    /// One-dimensional lower bounds are not retained in a CLR <c>int[]</c>.</summary>
+    public static PgCodec<int[]> Int32Array { get; } = CreateInt32ArrayCodec();
+
+    private static PgCodec<int[]> CreateInt32ArrayCodec()
+    {
+        // A fresh element codec avoids depending on static initialization order
+        // between the partial-class files; its text format is Int32's.
+        PgCodec<int> element = Scalar<int>(PgType.Int32, v => v.ToString(s_invariant));
+        return new((uint)PgType.Int32Array,
+            value => EncodeArray(PgArray<int>.FromValues(value), element, ','),
+            text => DecodeInt32Array(DecodeArray(text, element, ',')));
+    }
+
+    private static int[] DecodeInt32Array(PgArray<int> value)
+    {
+        if (value.Rank == 0) return [];
+        if (value.Rank != 1)
+            throw new InvalidOperationException(
+                "A multidimensional PostgreSQL int4[] result cannot be read as int[]; use the PgArray<int> codec.");
+        var values = new int[value.Count];
+        for (int i = 0; i < values.Length; i++)
+        {
+            PgValue<int> element = value.Values[i];
+            if (!element.HasValue)
+                throw new InvalidOperationException(
+                    "A PostgreSQL int4[] result containing NULL elements cannot be read as int[]; use the PgArray<int> codec.");
+            values[i] = element.Value;
+        }
+        return values;
+    }
+
     public static PgCodec<PgRange<T>> Range<T>(PgTypeInfo type, PgCodec<T> element)
     {
         RequireKind(type, PgTypeKind.Range);

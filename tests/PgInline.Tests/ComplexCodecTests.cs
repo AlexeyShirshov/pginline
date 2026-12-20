@@ -270,4 +270,81 @@ public sealed class ComplexCodecTests
         Assert.Equal((uint)PgType.Record, PgCodecs.Record(TwoFields()).TypeOid);
         Assert.Equal(1004u, typed.TypeOid);
     }
+
+    private static PgResult Int32ArrayResult(string? text, uint oid = 1007u) => new(
+        ["?column?"], [new string?[] { text }])
+    {
+        Fields = [new PgField("?column?", oid, 0, 0, -1, -1, PgFormat.Text)],
+    };
+
+    [Fact]
+    public void Int32Array_BoundValueReadsBackThroughTypedResultAccessor()
+    {
+        // Bind through the public parameter factory, then read the same text
+        // representation through PgResult.Get/GetValue with the codec.
+        var bound = PgParameter.Int32Array([4, 5, -6]);
+        Assert.Equal("{\"4\",\"5\",\"-6\"}", PgCodecs.Int32Array.Encode([4, 5, -6]));
+        string text = PgCodecs.Int32Array.Encode([4, 5, -6]);
+        var result = Int32ArrayResult(text);
+        Assert.Equal(text, EncodingTextOf(bound));
+        Assert.Equal(new[] { 4, 5, -6 }, result.Get<int[]>(0, 0, PgCodecs.Int32Array));
+
+        var value = result.GetValue(0, 0, PgCodecs.Int32Array);
+        Assert.True(value.HasValue);
+        Assert.Equal(new[] { 4, 5, -6 }, value.Value);
+    }
+
+    private static string EncodingTextOf(PgParameter parameter) =>
+        System.Text.Encoding.UTF8.GetString(parameter.Payload!);
+
+    [Fact]
+    public void Int32Array_ReadsOrdinaryAndEmptyResults()
+    {
+        Assert.Equal(new[] { 1, 2, 3 }, Int32ArrayResult("{\"1\",\"2\",\"3\"}").Get<int[]>(0, 0, PgCodecs.Int32Array));
+        Assert.Equal(new[] { 7, 8, 9 }, Int32ArrayResult("[0:2]={7,8,9}").Get<int[]>(0, 0, PgCodecs.Int32Array));
+
+        var empty = Int32ArrayResult("{}");
+        Assert.False(empty.IsNull(0, 0));
+        Assert.Empty(empty.Get<int[]>(0, 0, PgCodecs.Int32Array));
+        var emptyValue = empty.GetValue(0, 0, PgCodecs.Int32Array);
+        Assert.True(emptyValue.HasValue);
+        Assert.Empty(emptyValue.Value);
+    }
+
+    [Fact]
+    public void Int32Array_SqlNullFollowsExistingPgValueContract()
+    {
+        var result = Int32ArrayResult(null);
+
+        Assert.True(result.IsNull(0, 0));
+        var value = result.GetValue(0, 0, PgCodecs.Int32Array);
+        Assert.False(value.HasValue);
+        Assert.Throws<InvalidOperationException>(() => _ = value.Value);
+        Assert.Throws<InvalidOperationException>(() => result.Get<int[]>(0, 0, PgCodecs.Int32Array));
+    }
+
+    [Fact]
+    public void Int32Array_NullElementFailsInsteadOfDroppingOrSubstituting()
+    {
+        var result = Int32ArrayResult("{\"1\",NULL,\"3\"}");
+
+        Assert.Throws<InvalidOperationException>(() => result.Get<int[]>(0, 0, PgCodecs.Int32Array));
+        Assert.Throws<InvalidOperationException>(() => result.GetValue(0, 0, PgCodecs.Int32Array));
+        Assert.Throws<InvalidOperationException>(() => PgCodecs.Int32Array.Decode("{1,NULL,3}"));
+    }
+
+    [Fact]
+    public void Int32Array_MultidimensionalResultFailsInsteadOfFlattening()
+    {
+        Assert.Throws<InvalidOperationException>(() =>
+            Int32ArrayResult("{{1,2},{3,4}}").Get<int[]>(0, 0, PgCodecs.Int32Array));
+        Assert.Throws<InvalidOperationException>(() => PgCodecs.Int32Array.Decode("{{1,2},{3,4}}"));
+    }
+
+    [Fact]
+    public void Int32Array_TypedResultAccessorRejectsWrongOid()
+    {
+        var result = Int32ArrayResult("{\"1\"}", oid: (uint)PgType.Int64);
+        Assert.Throws<InvalidCastException>(() => result.Get<int[]>(0, 0, PgCodecs.Int32Array));
+    }
 }
