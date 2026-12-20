@@ -28,6 +28,7 @@ PgCodec<T> has an explicit PostgreSQL OID, text encoder and decoder, and optiona
 | Enum | PgCodecs.EnumLabel or Enum<T> with explicit label conversion |
 | Domain | PgCodecs.Domain with matching base codec; PostgreSQL enforces constraints |
 | Array | PgCodecs.Array(type, element), PgArray<T> |
+| int4[] as CLR int[] | PgParameter.Int32Array(value), PgCodecs.Int32Array |
 | Range / multirange | PgCodecs.Range/Multirange(type, subtype), PgRange<T>/PgMultirange<T> |
 | Named composite | PgCodecs.Composite(type, fields), PgComposite |
 | Anonymous record | PgCodecs.Record(fields), decode with an explicit shape |
@@ -36,6 +37,16 @@ PgCodec<T> has an explicit PostgreSQL OID, text encoder and decoder, and optiona
 For a domain result, PostgreSQL may describe the underlying base type rather than the domain OID. Read using the matching base codec when that is the actual OID. For named composite values, PgComposite.Fields retains the declared field types; PgComposite.Values are individual owned text values. Use Get(ordinal, fieldCodec) for typed nested access, or construct a value from the shape and text produced by the appropriate codecs. Decode anonymous records with an explicit shape. PostgreSQL does not accept arbitrary anonymous record input.
 
 Array codecs support rectangular shapes of rank one through six, row-major flattening, non-one lower bounds, NULL elements and empty arrays (rank zero). Discovery reads PostgreSQL array delimiters, including the semicolon used for box arrays. Nested composite, enum, bytea, range and other element types compose via their codecs. Non-null elements are escaped in PostgreSQL type text, never inserted into SQL. Ragged or mismatched declared dimensions fail validation.
+
+For the common one-dimensional int4[] case, PgParameter.Int32Array and PgCodecs.Int32Array accept and return a CLR int[] without constructing PgArray<int>:
+
+~~~csharp
+var result = db.Query("SELECT $1", PgParameter.Int32Array(new[] { 1, 2, 3 }));
+int[] values = result.Get<int[]>(0, 0, PgCodecs.Int32Array);
+PgValue<int[]> maybeValues = result.GetValue(0, 0, PgCodecs.Int32Array);
+~~~
+
+Binding uses the same int4[] OID (1007), text format and element data as the PgArray<int> codec path. A null int[] binds as a typed SQL NULL; an empty int[] binds as a non-NULL empty int4[] and reads back as a zero-length int[]. A SQL NULL result follows the existing PgValue<int[]> contract (HasValue is false; Get throws) and is never converted to an empty array. A result containing a NULL element, or a multidimensional result, fails with InvalidOperationException instead of dropping, substituting or flattening elements — use the PgArray<int> codec for those shapes. One-dimensional lower bounds are visible only through PgArray<int>; int[] retains values in order. Multidimensional CLR binding is out of scope for this shortcut.
 
 Ranges distinguish empty, unbounded and finite bounds with inclusivity. Multiranges preserve PostgreSQL's returned ordering and canonicalization, including merging adjacent or overlapping ranges. SQL NULL, JSON null, an empty container and a string "NULL" are distinct values. JSON decoding clones a JsonElement before disposing the temporary document. Source-generated JsonTypeInfo can map CLR payloads without reflection-only serialization; use the JsonElement codec for JSON null or BindNull for SQL NULL.
 

@@ -9,6 +9,7 @@ public enum PgType : uint
     Int64 = 20,
     Int16 = 21,
     Int32 = 23,
+    Int32Array = 1007,
     Text = 25,
     Json = 114,
     Jsonb = 3802,
