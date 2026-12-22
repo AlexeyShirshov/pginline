@@ -22,9 +22,21 @@ public readonly struct PgValue<T>
 /// <summary>Explicit, database-local typed conversion. No reflective registry
 /// or automatic invocation on the native worker. Text results use the text
 /// encoder/decoder; an optional binary encoder is used for parameter binding.
-/// An optional binary decoder reads binary-format results when they are
-/// requested; a codec without one refuses binary fields explicitly instead of
-/// falling back to text decoding.</summary>
+/// An optional binary decoder (<c>decodeBinary</c>, the counterpart of
+/// <c>encodeBinary</c>) reads binary-format results when they are requested;
+/// a codec without one refuses binary fields explicitly instead of
+/// falling back to text decoding. Registering only <c>encodeBinary</c>
+/// therefore keeps binary reads refusing with
+/// <see cref="NotSupportedException"/> while text paths are unchanged, and
+/// registering a <c>decodeBinary</c> counterpart makes synthetic/real binary
+/// payloads produced by the encode counterpart decode back through this
+/// codec. Exceptions thrown by a supplied binary counterpart propagate to
+/// the caller (a malformed payload refuses through the counterpart's own
+/// explicit exception, never a silently substituted value). The
+/// <c>PgCodecs</c> enum/domain factories register no counterpart: their
+/// binary reads decode through the managed catalog mapping bound by the
+/// result/reader (see <c>PgResult</c>), or refuse explicitly when that
+/// mapping is absent or incomplete.</summary>
 public sealed class PgCodec<T>
 {
     private readonly Func<T, string> _encode;
@@ -60,12 +72,82 @@ public sealed class PgCodec<T>
         return _decode(text);
     }
 
+    // Retained only for PgCodecs.Domain codecs: the base codec whose binary
+    // decoder (or catalog decode, for an enum base) reads a domain payload
+    // once the catalog mapping confirms the base OID. Internal: no public
+    // registry/catalog surface is added.
+    internal PgCodec<T>? BinaryBaseCodec { get; init; }
+
+    internal bool HasBinaryDecoder => _decodeBinary is not null;
+
     public T DecodeBinary(byte[] value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        if (_decodeBinary is null)
-            throw new NotSupportedException($"PostgreSQL OID {TypeOid} has no binary decoder; binary result fields cannot be read as {typeof(T).Name}.");
-        return _decodeBinary(value) ?? throw new InvalidOperationException("A binary codec cannot decode SQL NULL as bytes.");
+        if (_decodeBinary is not null)
+            return _decodeBinary(value) ?? throw new InvalidOperationException("A binary codec cannot decode SQL NULL as bytes.");
+        var catalog = PgBinaryCatalogAmbient.Current.Value;
+        if (catalog is not null && TryDecodeViaCatalog(catalog, value, 0, out T? decoded))
+            return decoded ?? throw new InvalidOperationException("A binary codec cannot decode SQL NULL as bytes.");
+        throw new NotSupportedException($"PostgreSQL OID {TypeOid} has no binary decoder; binary result fields cannot be read as {typeof(T).Name}.");
+    }
+
+    // Catalog decode for codecs registered without a decodeBinary
+    // counterpart (PgCodecs enum/domain factories). Enum: 4-byte value OID ->
+    // label -> this codec's text decoder. Domain: catalog base OID must
+    // match the retained base codec, whose binary/catalog decode then reads
+    // the payload (a deferred enum base without a mapping refuses here, at
+    // the nested level). Returns false only when the catalog has no mapping
+    // for this OID at all; known-mapping malformed/unknown-value and
+    // source-failure cases refuse explicitly from the catalog helpers.
+    internal bool TryDecodeViaCatalog(IPgBinaryTypeCatalog catalog, byte[] value, int depth, out T? decoded)
+    {
+        decoded = default;
+        if (depth > 8) return false;
+        if (PgBinaryCatalogDecode.TryGetEnumLabel(TypeOid, value, catalog, out string label))
+        {
+            decoded = Decode(label);
+            return true;
+        }
+        if (PgBinaryCatalogDecode.TryGetDomainBaseOid(TypeOid, catalog, out uint baseOid))
+        {
+            if (BinaryBaseCodec is not null)
+            {
+                if (BinaryBaseCodec.TypeOid != baseOid)
+                    throw new NotSupportedException(
+                        $"PostgreSQL domain OID {TypeOid} maps to base OID {baseOid} in the binary catalog, which does not match the domain codec base OID {BinaryBaseCodec.TypeOid}; the binary domain field cannot be read.");
+                if (BinaryBaseCodec.HasBinaryDecoder)
+                {
+                    decoded = BinaryBaseCodec.DecodeBinary(value);
+                    return true;
+                }
+                if (BinaryBaseCodec.TryDecodeViaCatalog(catalog, value, depth + 1, out decoded))
+                    return true;
+                throw new NotSupportedException(
+                    $"PostgreSQL OID {baseOid}, the base of domain OID {TypeOid}, has no binary decoder in the binary catalog mapping; the binary domain field cannot be read.");
+            }
+            try
+            {
+                decoded = PgScalarCodec.DecodeBinary<T>(baseOid, value);
+                return true;
+            }
+            catch (NotSupportedException)
+            {
+                if (PgBinaryCatalogDecode.TryGetEnumLabel(baseOid, value, catalog, out string baseLabel))
+                {
+                    decoded = Decode(baseLabel);
+                    return true;
+                }
+                if (PgBinaryCatalogDecode.TryDecodeGeneric<T>(baseOid, value, catalog, depth + 1, out object? generic))
+                {
+                    decoded = generic is T typed
+                        ? typed
+                        : throw new InvalidCastException($"PostgreSQL OID {baseOid} cannot be read as {typeof(T).Name}.");
+                    return true;
+                }
+                throw;
+            }
+        }
+        return false;
     }
 
     public PgParameter Bind(T value)

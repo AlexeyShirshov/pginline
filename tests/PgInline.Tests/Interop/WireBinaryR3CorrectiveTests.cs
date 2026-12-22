@@ -215,6 +215,13 @@ public sealed partial class WireBinaryResultTests
         Assert.Throws<NotSupportedException>(() => rangeCodec.DecodeBinary(payload));
         var result = BinaryResult((16440u, payload));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, rangeCodec));
+        // S4-sup conversion (step-4): same payload with a complete fake
+        // enum mapping decodes the range bounds through the element codec.
+        var catalog = new FakeBinaryCatalog();
+        catalog.Enums[16400] = [new(7, "happy"), new(9, "ok")];
+        var decoded = BinaryResultWithCatalog(catalog, (16440u, payload)).Get(0, 0, rangeCodec);
+        Assert.Equal("happy", decoded.Lower.Value);
+        Assert.Equal("ok", decoded.Upper.Value);
     }
 
     [Fact]

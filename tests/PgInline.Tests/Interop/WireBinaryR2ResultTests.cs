@@ -217,10 +217,11 @@ public sealed partial class WireBinaryResultTests
     }
 
     // --- E-90-4: deferred families still refuse (representative new guard) ----
-    // Full refusal set stays in WireBinaryResultTests.cs D-90-4 cases (array,
-    // composite, custom encode-only, Enum, Domain over int, range, multirange);
-    // this case pins the boundary that a domain over a now-decoding base type
-    // still refuses, because Domain carries no binary decoder.
+    // S4-sup conversion (step-4): a domain over a decoding base refuses
+    // without a catalog mapping (original asserts below) and decodes the
+    // same payload with a complete fake domain->base mapping. The rest of
+    // the D-90-4 refusal set is converted in its own S4-sup methods;
+    // custom encode-only refusals are not superseded.
 
     [Fact]
     public void BinaryRefusal_DomainOverText_E90_4()
@@ -230,6 +231,9 @@ public sealed partial class WireBinaryResultTests
         var result = BinaryResult((16405u, Encoding.UTF8.GetBytes("hello")));
         Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, codec));
+        var positive = BinaryResultWithCatalog(FullFakeBinaryCatalog(), (16405u, Encoding.UTF8.GetBytes("hello")));
+        Assert.Equal(codec.Decode("hello"), positive.Get(0, 0, codec));
+        Assert.Equal("hello", positive.Get<string>(0, 0));
     }
 
     // --- E-90-5: R2 buffered == streaming reader values -----------------------

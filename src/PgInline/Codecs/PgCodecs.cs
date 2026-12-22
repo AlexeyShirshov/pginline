@@ -80,12 +80,20 @@ public static partial class PgCodecs
         }
     }
 
+    /// <summary>Enum labels as text. Binary-format results carry a 4-byte
+    /// value OID instead of a label: reading one through a result/reader
+    /// bound to a catalog mapping converts the value OID to its label and
+    /// then applies this codec; without a complete mapping the read refuses
+    /// explicitly. Text results are unchanged.</summary>
     public static PgCodec<string> EnumLabel(PgTypeInfo type)
     {
         RequireKind(type, PgTypeKind.Enum);
         return new(type.Oid, value => value, text => text);
     }
 
+    /// <summary>Enum values through caller label conversion. Binary-format
+    /// results decode the same way as <see cref="EnumLabel(PgTypeInfo)"/>:
+    /// catalog value OID -> label -> <paramref name="decodeLabel"/>.</summary>
     public static PgCodec<T> Enum<T>(PgTypeInfo type, Func<T, string> encodeLabel, Func<string, T> decodeLabel)
         where T : struct, System.Enum
     {
@@ -95,13 +103,18 @@ public static partial class PgCodecs
 
     /// <summary>Bind using the domain OID, letting PostgreSQL enforce its constraints.
     /// PostgreSQL can expose the base OID rather than the domain in RowDescription;
-    /// in that case read using the base codec.</summary>
+    /// in that case read using the base codec. Binary-format domain results
+    /// carry the base payload: reading one through a result/reader bound to
+    /// a catalog mapping (domain OID -> base OID) decodes it through
+    /// <paramref name="baseCodec"/> (or refuses explicitly when the mapping
+    /// is absent/incomplete, the catalog base differs, or the base itself
+    /// cannot be decoded).</summary>
     public static PgCodec<T> Domain<T>(PgTypeInfo type, PgCodec<T> baseCodec)
     {
         RequireKind(type, PgTypeKind.Domain);
         ArgumentNullException.ThrowIfNull(baseCodec);
         if (type.BaseTypeOid != baseCodec.TypeOid) throw new ArgumentException("Domain base OID mismatch.", nameof(baseCodec));
-        return new(type.Oid, baseCodec.Encode, baseCodec.Decode);
+        return new(type.Oid, baseCodec.Encode, baseCodec.Decode) { BinaryBaseCodec = baseCodec };
     }
 
     private static void RequireKind(PgTypeInfo type, PgTypeKind kind)

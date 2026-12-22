@@ -17,6 +17,12 @@ public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<strin
     // in binary format. A null entry is SQL NULL for a binary field; text-field
     // slots stay null here and are read from Rows instead.
     internal byte[]?[][]? BinaryRows { get; init; }
+
+    // Managed catalog mapping for binary enum/domain fields, bound by the
+    // producing PgInline lifetime (buffered production fetch) or by tests
+    // (fake seam). Null preserves the previous explicit refusal for
+    // enum/domain/custom-without-counterpart fields. Internal only.
+    internal IPgBinaryTypeCatalog? BinaryCatalog { get; set; }
     public string CommandTag { get; init; } = "";
     /// <summary>DML affected rows; null for commands without a DML count.</summary>
     public long? AffectedRows => ParseAffectedRows(CommandTag);
@@ -49,6 +55,7 @@ public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<strin
         if (IsBinary(ordinal))
         {
             byte[] value = BinaryValue(row, ordinal) ?? throw new InvalidOperationException("The PostgreSQL field is NULL.");
+            using var catalogScope = PgBinaryCatalogAmbient.Enter(BinaryCatalog);
             return PgScalarCodec.DecodeBinary<T>(Fields[ordinal].TypeOid, value);
         }
         string text = Rows[row][ordinal] ?? throw new InvalidOperationException("The PostgreSQL field is NULL.");
@@ -61,9 +68,10 @@ public sealed record PgResult(IReadOnlyList<string> Columns, IReadOnlyList<strin
     public PgValue<T> GetValue<T>(int row, int ordinal, PgCodec<T> codec)
     {
         ArgumentNullException.ThrowIfNull(codec);
-        return IsBinary(ordinal)
-            ? codec.ReadBinary(Fields[ordinal].TypeOid, BinaryValue(row, ordinal))
-            : codec.Read(Fields[ordinal].TypeOid, Rows[row][ordinal]);
+        if (!IsBinary(ordinal))
+            return codec.Read(Fields[ordinal].TypeOid, Rows[row][ordinal]);
+        using var catalogScope = PgBinaryCatalogAmbient.Enter(BinaryCatalog);
+        return codec.ReadBinary(Fields[ordinal].TypeOid, BinaryValue(row, ordinal));
     }
 
     public T? GetNullable<T>(int row, int ordinal) where T : struct =>

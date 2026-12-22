@@ -169,6 +169,17 @@ internal static partial class PgScalarCodec
                 decoded = DecodeBinaryInt32Array<T>(value, oid);
                 break;
             default:
+                // Catalog-bound results/readers only (ambient scope set by
+                // PgResult/PgRowReader): an enum OID reads as its label and
+                // a domain OID as its base payload when the mapping is
+                // complete. Without a scope/mapping the previous explicit
+                // refusal is unchanged.
+                var catalog = PgBinaryCatalogAmbient.Current.Value;
+                if (catalog is not null && PgBinaryCatalogDecode.TryDecodeGeneric<T>(oid, value, catalog, 0, out object? catalogDecoded))
+                {
+                    decoded = catalogDecoded!;
+                    break;
+                }
                 throw new NotSupportedException($"No binary codec for PostgreSQL OID {oid}; read this field in text result format.");
         }
         return decoded is T typed ? typed :

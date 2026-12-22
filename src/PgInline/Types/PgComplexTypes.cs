@@ -111,6 +111,7 @@ public sealed class PgMultirange<T>
 public sealed class PgComposite
 {
     private readonly byte[]?[]? _binaryValues;
+    private readonly IPgBinaryTypeCatalog? _binaryCatalog;
 
     public IReadOnlyList<PgCompositeField> Fields { get; }
     public IReadOnlyList<string?> Values { get; }
@@ -142,6 +143,11 @@ public sealed class PgComposite
         Fields = Array.AsReadOnly(shape);
         Values = Array.AsReadOnly((string?[])values.Clone());
         _binaryValues = (byte[]?[])binaryValues.Clone();
+        // Capture the catalog bound for the decode that produced these
+        // bytes (result/reader scope), so later typed field reads decode
+        // enum/domain fields through the same mapping. A composite decoded
+        // outside any catalog scope keeps the previous refusal.
+        _binaryCatalog = PgBinaryCatalogAmbient.Current.Value;
     }
 
     internal bool HasBinaryValues => _binaryValues is not null;
@@ -170,9 +176,10 @@ public sealed class PgComposite
     {
         ArgumentNullException.ThrowIfNull(codec);
         uint fieldOid = Fields[ordinal].TypeOid;
-        return _binaryValues is not null
-            ? codec.ReadBinary(fieldOid, _binaryValues[ordinal])
-            : codec.Read(fieldOid, Values[ordinal]);
+        if (_binaryValues is null)
+            return codec.Read(fieldOid, Values[ordinal]);
+        using var catalogScope = PgBinaryCatalogAmbient.Enter(_binaryCatalog);
+        return codec.ReadBinary(fieldOid, _binaryValues[ordinal]);
     }
 
     public T Get<T>(int ordinal, PgCodec<T> codec) => GetValue(ordinal, codec).Value;

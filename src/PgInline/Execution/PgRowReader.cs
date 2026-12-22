@@ -33,11 +33,24 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private string?[]? _row;
     private byte[]?[]? _binaryRow;
     private readonly bool _binaryResults;
+    private IPgBinaryTypeCatalog? _binaryCatalog;
+
+    // Catalog bound at reader creation from the owning PgInline lifetime
+    // (tests may set a fake seam). Streaming cannot fetch the catalog while
+    // the reader owns the session, so production streaming enum/domain
+    // reads use only mappings already cached in this lifetime and refuse
+    // explicitly otherwise; see PgInline.BinaryCatalog.cs.
+    internal IPgBinaryTypeCatalog? BinaryCatalog
+    {
+        get => _binaryCatalog;
+        set => _binaryCatalog = value;
+    }
     private bool _hasResult, _resultEnded, _finished, _disposed;
 
     internal PgRowReader(PgInline owner, CancellationToken token, PgFormat resultFormat = PgFormat.Text)
     {
         _owner = owner;
+        _binaryCatalog = owner.BinaryCatalog;
         _binaryResults = resultFormat == PgFormat.Binary;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         _token = _cancellation.Token;
@@ -77,6 +90,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
         if (IsBinary(ordinal))
         {
             byte[] value = BinaryValue(ordinal) ?? throw new InvalidOperationException("The PostgreSQL field is NULL.");
+            using var catalogScope = PgBinaryCatalogAmbient.Enter(_binaryCatalog);
             return PgScalarCodec.DecodeBinary<T>(Fields[ordinal].TypeOid, value);
         }
         return PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid,
@@ -88,9 +102,10 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec)
     {
         ArgumentNullException.ThrowIfNull(codec);
-        return IsBinary(ordinal)
-            ? codec.ReadBinary(Fields[ordinal].TypeOid, BinaryValue(ordinal))
-            : codec.Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
+        if (!IsBinary(ordinal))
+            return codec.Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
+        using var catalogScope = PgBinaryCatalogAmbient.Enter(_binaryCatalog);
+        return codec.ReadBinary(Fields[ordinal].TypeOid, BinaryValue(ordinal));
     }
 
     public T? GetNullable<T>(int ordinal) where T : struct => IsNull(ordinal) ? null : Get<T>(ordinal);

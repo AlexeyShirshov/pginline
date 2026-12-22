@@ -32,12 +32,13 @@ public sealed partial class PgInline
             if (total > 64L * 1024 * 1024) throw new ArgumentException("Batch request exceeds 64 MiB.", nameof(commands));
             packets.Add(packet);
         }
-        return Enqueue(() =>
+        var enqueued = Enqueue(() =>
         {
             EnsureUsable();
             if (transaction is not null) EnsureTransaction(transaction);
             return RunBatch(packets, mode, options);
         }, options.CancellationToken);
+        return AttachBinaryCatalogAfterBatchAsync(enqueued, options.CancellationToken);
     }
 
     private PgBatchResult RunBatch(List<byte[]> packets, PgBatchMode mode, PgCommandOptions options)

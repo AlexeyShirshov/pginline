@@ -27,6 +27,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private int _transactionState = (int)PgTransactionState.Idle;
     private PgTransaction? _transaction;
     private PgRowReader? _reader; // reserved under _gate, including queued starts
+    private readonly PgBinaryTypeCatalogCache _binaryCatalog = new(); // per-lifetime, never static
 
     private PgInline() { }
 
@@ -126,12 +127,20 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private Task<PgResult> SubmitQuery(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
     {
         options.Validate();
-        return Enqueue(() =>
+        var enqueued = Enqueue(() =>
         {
             EnsureUsable();
             if (transaction is not null) EnsureTransaction(transaction);
             return Exchange(packet, ReplyKind.Query, options).Result;
         }, options.CancellationToken);
+        return AttachBinaryCatalogAfterAsync(enqueued, options.CancellationToken);
+    }
+
+    private async Task<PgResult> AttachBinaryCatalogAfterAsync(Task<PgResult> enqueued, CancellationToken cancellationToken)
+    {
+        var result = await enqueued.ConfigureAwait(false);
+        await AttachBinaryCatalogAsync(result, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     public PgPreparedStatement Prepare(string sql, params PgType[] parameterTypes) =>

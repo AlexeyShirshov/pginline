@@ -572,6 +572,34 @@ public sealed partial class WireBinaryResultTests
             ArrayBinaryPayload((uint)PgType.Record, [(1, 1)], payload));
         Assert.Equal(11, records.GetValue(1).Value.Get(1, PgCodecs.Int32));
         Assert.Throws<NotSupportedException>(() => records.GetValue(1).Value.Get(0, enumCodec));
+
+        // S4-sup conversion (step-4): the direct calls above are the
+        // no-catalog (incomplete) refusal half. The same payloads through
+        // catalog-bound results decode the enum/domain nested halves with
+        // a complete fake mapping (enum value OID 7 -> "happy"); the
+        // custom encode-only element still refuses (not superseded).
+        var catalog = new FakeBinaryCatalog();
+        catalog.Enums[16400] = [new(7, "happy")];
+        catalog.Domains[16406] = (uint)PgType.Int32;
+        Assert.Equal("happy", BinaryResultWithCatalog(catalog, (16413u, enumArrayPayload))
+            .Get(0, 0, enumArray).GetValue(1).Value);
+        Assert.Equal(3, BinaryResultWithCatalog(catalog, (16415u,
+            ArrayBinaryPayload(16406u, [(1, 1)], BinaryInt32(3))))
+            .Get(0, 0, domainArray).GetValue(1).Value);
+        var positiveRange = BinaryResultWithCatalog(catalog, (16417u,
+            RangeBinaryPayload(0x02, BinaryInt32(1), BinaryInt32(5)))).Get(0, 0, domainRange);
+        Assert.Equal(1, positiveRange.Lower.Value);
+        Assert.Equal(5, positiveRange.Upper.Value);
+        var positiveComposite = BinaryResultWithCatalog(catalog, ((uint)PgType.Record, payload))
+            .Get(0, 0, recordCodec);
+        Assert.Equal("happy", positiveComposite.Get(0, enumCodec));
+        Assert.Equal(11, positiveComposite.Get(1, PgCodecs.Int32));
+        var positiveRecords = BinaryResultWithCatalog(catalog, (16418u,
+            ArrayBinaryPayload((uint)PgType.Record, [(1, 1)], payload))).Get(0, 0, arrayOfRecords);
+        Assert.Equal("happy", positiveRecords.GetValue(1).Value.Get(0, enumCodec));
+        Assert.Equal(11, positiveRecords.GetValue(1).Value.Get(1, PgCodecs.Int32));
+        Assert.Throws<NotSupportedException>(() => BinaryResultWithCatalog(catalog, (16416u,
+            ArrayBinaryPayload(99998u, [(1, 1)], BinaryInt32(3)))).Get(0, 0, customArray));
     }
 
     // --- F-90-6: buffered == streaming reader for included families ---------------

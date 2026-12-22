@@ -500,20 +500,31 @@ public sealed partial class WireBinaryResultTests
             ((uint)PgType.Numeric, [0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94]),
             ((uint)PgType.Int32Array, arrayPayload),
             // Corrective ACT-S3-MIX-1 (additions only, F-90-S3-MIX-1): a
-            // still-deferred Enum column (OID 16400, OID-value payload) in the
-            // same row, restored as the deferred-refusal half.
+            // Enum column (OID 16400, OID-value payload) in the same row;
+            // S4-sup conversion binds a fake mapping for value OID 7 below.
             (16400u, [0, 0, 0, 7]));
         Assert.Equal(5, result.Get<int>(0, 0));
         Assert.Equal(123.45m, result.Get<decimal>(0, 1));
         Assert.Equal(123.45m, result.Get(0, 1, PgCodecs.Numeric));
         Assert.Equal([1, 2], result.Get<int[]>(0, 2));
         Assert.Equal([1, 2], result.Get(0, 2, PgCodecs.Int32Array));
-        // Deferred half: the Enum column refuses explicitly without a value
-        // (generic scalar route and EnumLabel codec route) while the array
-        // column above decodes in the same row.
-        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 3));
+        // S4-sup conversion, both halves in the same row shape: with a
+        // complete fake mapping the Enum column decodes (generic scalar
+        // route and EnumLabel codec route) while the array column decodes;
+        // without any catalog it refuses explicitly while the Int32 column
+        // in the same row still decodes.
         var enumInfo = new PgTypeInfo(16400, "public", "mood", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 3, PgCodecs.EnumLabel(enumInfo)));
+        var mixedCatalog = new FakeBinaryCatalog();
+        mixedCatalog.Enums[16400] = [new(7, "happy")];
+        result.BinaryCatalog = mixedCatalog;
+        Assert.Equal("happy", result.Get<string>(0, 3));
+        Assert.Equal("happy", result.Get(0, 3, PgCodecs.EnumLabel(enumInfo)));
+        var refusalResult = BinaryResult(
+            ((uint)PgType.Int32, PayloadOf(PgParameter.Int32(5))),
+            (16400u, [0, 0, 0, 7]));
+        Assert.Equal(5, refusalResult.Get<int>(0, 0));
+        Assert.Throws<NotSupportedException>(() => refusalResult.Get<string>(0, 1));
+        Assert.Throws<NotSupportedException>(() => refusalResult.Get(0, 1, PgCodecs.EnumLabel(enumInfo)));
 
         // Original step-1 payloads preserved: [9,9] numeric is truncated ->
         // explicit malformed refusal; the S_min column still reads.
@@ -639,20 +650,39 @@ public sealed partial class WireBinaryResultTests
     [Fact]
     public void BinaryRefusal_Enum_D90_4()
     {
+        // S4-sup conversion (step-4): original payload and refusal asserts
+        // kept as the incomplete-catalog half; mapping-positive half added.
         var info = new PgTypeInfo(16400, "public", "mood", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
         var result = BinaryResult((16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.EnumLabel(info)));
+        // Same preserved payload with a complete fake mapping: the label
+        // bytes are not a 4-byte value OID, so it now refuses as malformed
+        // rather than returning a value.
+        var catalog = FullFakeBinaryCatalog();
+        var malformed = BinaryResultWithCatalog(catalog, (16400u, Encoding.UTF8.GetBytes("happy")));
+        Assert.Throws<FormatException>(() => malformed.Get<string>(0, 0));
+        Assert.Throws<FormatException>(() => malformed.Get(0, 0, PgCodecs.EnumLabel(info)));
+        // Mapping-positive: 4-byte value OID -> label via both routes.
+        var positive = BinaryResultWithCatalog(catalog, (16400u, BinaryInt32(16421)));
+        Assert.Equal("happy", positive.Get<string>(0, 0));
+        Assert.Equal(PgCodecs.EnumLabel(info).Decode("happy"), positive.Get(0, 0, PgCodecs.EnumLabel(info)));
     }
 
     [Fact]
     public void BinaryRefusal_Domain_D90_4()
     {
+        // S4-sup conversion (step-4): original payload/refusal asserts kept
+        // as the incomplete-catalog half; full fake mapping decodes the
+        // same payload through both routes.
         var info = new PgTypeInfo(16401, "public", "positive_int", PgTypeKind.Domain, 0, 0, (uint)PgType.Int32, ',', 0, 0, 0, 0);
         var codec = PgCodecs.Domain(info, PgCodecs.Int32);
         var result = BinaryResult((16401u, PayloadOf(PgParameter.Int32(3))));
         Assert.Throws<NotSupportedException>(() => result.Get<int>(0, 0));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, codec));
+        var positive = BinaryResultWithCatalog(FullFakeBinaryCatalog(), (16401u, PayloadOf(PgParameter.Int32(3))));
+        Assert.Equal(codec.Decode("3"), positive.Get(0, 0, codec));
+        Assert.Equal(3, positive.Get<int>(0, 0));
     }
 
     [Fact]
