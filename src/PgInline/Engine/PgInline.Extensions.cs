@@ -1,7 +1,8 @@
 namespace PgInline;
 
 /// <summary>Catalog availability and installed version. Reviewed identifies
-/// only extensions shipped and tested by this release, not arbitrary modules.</summary>
+/// only extensions shipped and tested by this release, not arbitrary modules;
+/// consumer-staged extensions are likewise not marked Reviewed.</summary>
 public sealed record PgExtensionInfo(string Name, string DefaultVersion, string? InstalledVersion, bool Reviewed);
 
 public sealed partial class PgInline

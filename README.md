@@ -8,9 +8,9 @@ Native in-process PostgreSQL for .NET, with the original PostgreSQL 17.5 C engin
 
 - Linux x64 or ARM64 with glibc 2.39 or later (Ubuntu 24.04 is the CI reference), Linux kernel 5.9+ and a filesystem supporting atomic rename and directory fsync. The host must permit private native-thread filesystem and file-descriptor tables.
 - Windows x64 on a local fixed drive (Windows Server 2022 is the CI reference). Windows preview path roots are limited to 700 UTF-8 bytes; no UNC/reparse-point database directories.
-- macOS 13.0+ on native Apple Silicon or Intel (macOS 15 is the CI reference). Local filesystem, 700 UTF-8-byte path limit; no arbitrary native extensions or parallel backend workers. Ordinary ad-hoc signed hosts are tested, not hardened/notarized app bundles.
+- macOS 13.0+ on native Apple Silicon or Intel (macOS 15 is the CI reference). Local filesystem, 700 UTF-8-byte path limit; consumer extension files can be staged by the managed API, but native acceptance on macOS remains limited to the reviewed static registry, and there are no parallel backend workers. Ordinary ad-hoc signed hosts are tested, not hardened/notarized app bundles.
 - .NET 10 or .NET 11, regular JIT by default; Native AOT is optional. On Linux install the system zlib shared library (`zlib1g` on Ubuntu).
-- Run as an unprivileged user with a writable data directory. Windows ARM64, musl, arbitrary native extensions and single-file packaging are not supported by this candidate.
+- Run as an unprivileged user with a writable data directory. Windows ARM64, musl, end-to-end loading of arbitrary consumer extensions (native acceptance, see below) and single-file packaging are not supported by this candidate.
 
 ## Install
 
@@ -115,13 +115,38 @@ var nearest = db.Query(
 
 The package ships the pinned pgvector 0.8.2 extension, including HNSW and IVFFlat. Native COPY FROM/TO supports binary, text and CSV streams; the typed binary importer validates target OIDs and encodes rows lazily. See [COPY and pgvector](docs/copy-and-pgvector.md) for cancellation, stream ownership, version limits and codec examples.
 
+## Consumer-supplied extensions (managed staging)
+
+The overload `PgInline.Open(dataDirectory, runtimeDirectory, extensions)` accepts an explicit, hash-pinned set of consumer files — there is no auto-discovery and no network access. Each `PgConsumerExtensionFile` declares a source path, a destination file name, a kind (`Library`, `Control`, or `Sql`), and the expected SHA-256 of its bytes:
+
+~~~csharp
+using System.Security.Cryptography;
+using PgInline;
+
+static string Sha256(string path) =>
+    Convert.ToHexString(SHA256.HashData(File.OpenRead(path))).ToLowerInvariant();
+
+var set = new PgConsumerExtensionSet([
+    new PgConsumerExtensionFile("/path/to/myext.so", "myext.so", PgConsumerExtensionFileKind.Library, Sha256("/path/to/myext.so")),
+    new PgConsumerExtensionFile("/path/to/myext.control", "myext.control", PgConsumerExtensionFileKind.Control, Sha256("/path/to/myext.control")),
+    new PgConsumerExtensionFile("/path/to/myext--1.0.sql", "myext--1.0.sql", PgConsumerExtensionFileKind.Sql, Sha256("/path/to/myext--1.0.sql")),
+]);
+using var db = PgInline.PgInline.Open("./data", null, set);
+~~~
+
+On every such Open — including an existing cluster — the declared files are verified and staged before the native engine starts: libraries into `lib/postgresql` and control/SQL files into `share/postgresql/extension` of the resolved runtime, copies pass through a temporary file in the destination directory and are hash-checked again after placement, previously staged files for the same data/runtime directories that are not in the new set are removed, and one managed `dynamic_library_path` line (`$libdir`, the runtime library directory, and any pre-existing entries, without duplicates) is written to `postgresql.conf` in the data directory. Repeating the same set is idempotent. Files PgInline did not stage are never deleted, bundled extension files cannot be shadowed by a consumer file name, and any missing source, hash mismatch, unsafe destination, or unwritable target fails the Open before native startup. An empty set removes the previously staged files and the managed configuration line. The shipped runtime manifest (schema 1) is unchanged; staged files are tracked in `.pginline-consumer-extensions.json` in the data directory. The legacy `Open(dataDirectory, runtimeDirectory?)` signature is unchanged and performs no consumer staging.
+
+Trust warning: a consumer library (`.so`/`.dylib`/`.dll`) is native code running in your process if the engine loads it. Only stage trusted files whose SHA-256 you verified out of band; PgInline is not a sandbox for them.
+
+Limitation: managed staging and configuration are not an end-to-end loading guarantee. Native acceptance of a staged library is a separate platform remainder and is not asserted for every RID — in particular, the macOS and Windows loaders currently reject modules outside their reviewed static registry. Treat `CREATE EXTENSION` for a consumer extension as unproven until the native layer for your RID accepts it.
+
 ## Native AOT validation (0.1.8)
 
 The release candidate requires native execution of the installed multi-RID NuGet package under JIT and Native AOT on Linux x64/ARM64, Windows x64, and macOS x64/ARM64. JIT remains the default. Each architecture must pass its own CI gate. The verified [candidate run](https://github.com/AlexeyShirshov/pginline/actions/runs/48477131492) also passed all ten installed JIT/AOT combinations of the 17-case SQL differential fixture against stock PostgreSQL 17.5. This does not establish exhaustive SQL parity; publication still requires the exact release commit to pass. See [runtime and regression validation](docs/runtime-validation.md).
 
 ## Current limitations
 
-One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level row-reader streaming, binary query result sets and arbitrary extensions are future work. COPY supports STDIN/STDOUT streams (not server files or PROGRAM); only PL/pgSQL and pgvector are reviewed bundled extensions. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
+One native engine lifetime and one shared session per process. Sync and async commands share a FIFO dispatcher and a dedicated native worker; transactions belong to the shared session, not a caller thread. A streaming reader reserves that session until drained or disposed. Dispose closes the lifetime and an independent process can reopen persisted data. Same-process reopen, independent sessions, field-level row-reader streaming and binary query result sets are future work. COPY supports STDIN/STDOUT streams (not server files or PROGRAM); only PL/pgSQL and pgvector are reviewed bundled extensions. Consumer-supplied extension files can be declared and staged by the managed Open overload described above, but end-to-end native loading remains a platform remainder and is not claimed for every RID. Complex values currently use PostgreSQL text codecs (custom binary parameter encoders are supported). Buffered queries retain the 16 MiB request/response cap; the reader streams bounded transport chunks without that aggregate response cap and materializes one row at a time. Cancellation and command timeouts are cooperative, not hard deadlines; uninterruptible native code can delay recovery. See [parameters and typed results](docs/parameters-and-results.md) for supported scalar codecs and precision limits. Native PANIC, abort and hardware faults are not safely recoverable. This is not a security sandbox for hostile SQL.
 
 See [initialization and lifecycle](https://github.com/AlexeyShirshov/pginline/blob/main/docs/bootstrap-lifecycle.md), [native ABI](https://github.com/AlexeyShirshov/pginline/blob/main/docs/native-abi.md) and [architecture](https://github.com/AlexeyShirshov/pginline/blob/main/docs/architecture.md).
 

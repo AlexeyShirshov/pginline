@@ -33,12 +33,37 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     public PgTransactionState TransactionState => (PgTransactionState)Volatile.Read(ref _transactionState);
 
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
+        => OpenCore(dataDirectory, runtimeDirectory, null);
+
+    /// <summary>Opens the engine after managed staging of an explicit consumer extension set:
+    /// every declared file is SHA-256-verified, copied into the resolved runtime layout
+    /// (<c>lib/postgresql</c> for libraries, <c>share/postgresql/extension</c> for control/SQL),
+    /// stale files staged by a previous consumer Open for the same directories are removed, and
+    /// the managed <c>dynamic_library_path</c> line is written to <c>postgresql.conf</c> — all
+    /// fail-closed before the native engine starts.</summary>
+    /// <remarks><para>Trust warning: a consumer library (<c>.so</c>/<c>.dylib</c>/<c>.dll</c>) is
+    /// native code running in this process if the engine accepts and loads it. Supply only trusted
+    /// files with out-of-band verified hashes; PgInline does not sandbox them.</para>
+    /// <para>Managed staging does not by itself prove end-to-end loading: acceptance of a staged
+    /// library by the native engine is a separate platform remainder and is not asserted for every
+    /// RID. An empty set removes previously staged consumer files and the managed configuration
+    /// line; the legacy Open without a set leaves managed staging untouched.</para></remarks>
+    /// <param name="dataDirectory">Cluster data directory.</param>
+    /// <param name="runtimeDirectory">Runtime directory override, or null for the packaged runtime.</param>
+    /// <param name="extensions">Explicit consumer extension set for this Open.</param>
+    public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory, PgConsumerExtensionSet extensions)
+        => OpenCore(dataDirectory, runtimeDirectory,
+            extensions ?? throw new ArgumentNullException(nameof(extensions)));
+
+    private static unsafe PgInline OpenCore(string dataDirectory, string? runtimeDirectory, PgConsumerExtensionSet? extensions)
     {
         _ = RuntimePackage.CurrentRid; // reject unsupported OS/architecture before native startup
 
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         if (dataDirectory.Contains('\0'))
             throw new ArgumentException("Data directory contains a NUL character.", nameof(dataDirectory));
+        if (extensions is not null)
+            PgConsumerExtensionValidation.ValidateSources(extensions);
         var dataPath = Path.GetFullPath(dataDirectory);
 
         lock (s_openGate)
@@ -60,6 +85,10 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 ClusterBootstrapMacOS.EnsureInitialized(dataPath, runtimePath);
             else
                 throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
+            // Consumer staging runs on every Open with a set, including an existing cluster that
+            // bootstrap returned from early. A staging failure here still precedes native startup.
+            if (extensions is not null)
+                ConsumerExtensionStaging.Stage(extensions, runtimePath, dataPath);
             // Argument/preparation failures above do not consume the native
             // lifetime. Once native startup is attempted, a failure leaves
             // stale backend globals that cannot be reused: fail closed.
