@@ -97,7 +97,8 @@ public sealed partial class PgInline
         linked.Token.ThrowIfCancellationRequested();
         ulong id = checked(++_nextRequest);
         transfer.RequestId = id;
-        using var control = new CommandControl(id, options with { CancellationToken = linked.Token }, transfer.StopIo);
+        transfer.Session = _session;
+        using var control = new CommandControl(id, options with { CancellationToken = linked.Token }, transfer.StopIo, _session);
         var handle = GCHandle.Alloc(transfer);
         try
         {
@@ -105,7 +106,8 @@ public sealed partial class PgInline
             fixed (uint* expected = types)
             {
                 delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> read = import ? &CopyTransfer.Read : null;
-                int rc = NativeMethods.Copy(input, (nuint)packet.Length, id, import ? 1 : 2,
+                _session.ValidateSupported();
+                int rc = NativeMethods.Copy(_session.Value, input, (nuint)packet.Length, id, import ? 1 : 2,
                     expected, types?.Length ?? -1, read, &CopyTransfer.Write,
                     GCHandle.ToIntPtr(handle), out byte ready, out var output);
                 try

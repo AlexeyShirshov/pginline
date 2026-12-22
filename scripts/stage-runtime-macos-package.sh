@@ -124,7 +124,7 @@ required = {"pginline-template.zip", "share/postgresql/postgres.bki",
             "share/postgresql/extension/vector.control", "share/postgresql/extension/vector--0.8.2.sql"}
 if not required <= files.keys():
     raise SystemExit(f"Missing runtime files: {required - files.keys()}")
-manifest = {"schema": 1, "abi": 8, "rid": rid, "postgresql": version,
+manifest = {"schema": 1, "abi": 9, "rid": rid, "postgresql": version,
             "macos_min": "13.0", "native_sha256": sha(native), "files": files}
 (runtime / "pginline-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 print(f"PASS: macos-package-manifest {rid}, {len(files)} runtime files")

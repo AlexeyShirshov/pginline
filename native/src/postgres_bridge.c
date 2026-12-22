@@ -776,11 +776,14 @@ static bool absolute_path(const char *path)
 #endif
 }
 
-PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir,
+PGINLINE_API int32_t PGINLINE_CALL pginline_open(pginline_session_handle session_handle,
+                                               const char *data_dir, const char *runtime_dir,
                                                pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (session_handle != PGINLINE_DEFAULT_SESSION)
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     if (!absolute_path(data_dir) || !absolute_path(runtime_dir))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Data and runtime paths must be absolute");
     pginline_mutex_lock(&api_lock);
@@ -895,7 +898,8 @@ static int valid_request(const uint8_t *input, size_t length)
            !strcmp(kinds, "BDES") || !strcmp(kinds, "CS");
 }
 
-static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t request_id,
+static int32_t exchange_request(pginline_session_handle session_handle,
+                                const uint8_t *input, size_t length, uint64_t request_id,
                                 bool batch_guard, pginline_write_callback writer, void *context,
                                 pginline_read_callback reader, int copy_mode,
                                 const uint32_t *types, int type_count,
@@ -903,6 +907,8 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (session_handle != PGINLINE_DEFAULT_SESSION)
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     if (ready) *ready = 0;
     if ((writer && !ready) || (!writer && ready))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid streaming arguments");
@@ -942,24 +948,28 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
     }
     pginline_mutex_unlock(&api_lock); return rc;
 }
-PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(pginline_session_handle session_handle,
+                                                     const uint8_t *input, size_t length, pginline_buffer *out)
 {
-    return exchange_request(input, length, 0, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, 0, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, request_id, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, true, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, request_id, true, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
 {
@@ -967,10 +977,11 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
         if (!out) return PGINLINE_INVALID_ARGUMENT;
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Streaming requires a callback and status output");
     }
-    return exchange_request(input, length, request_id, false, writer, context, NULL, 0, NULL, -1, ready, out);
+    return exchange_request(session_handle, input, length, request_id, false, writer, context, NULL, 0, NULL, -1, ready, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, int32_t direction,
     const uint32_t *types, int32_t type_count, pginline_read_callback reader,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
@@ -978,14 +989,16 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     if (direction != 1 && direction != 2)
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid COPY direction");
-    return exchange_request(input, length, request_id, false, writer, context,
+    return exchange_request(session_handle, input, length, request_id, false, writer, context,
                             reader, direction, types, type_count, ready, out);
 }
 
-PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
+PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_session_handle session_handle, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (session_handle != PGINLINE_DEFAULT_SESSION)
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     pginline_mutex_lock(&api_lock);
     int32_t rc = PGINLINE_OK;
     /* Only a proven-healthy OP_CLOSE (state was active, close_call ran the

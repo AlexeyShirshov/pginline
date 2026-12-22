@@ -24,6 +24,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private bool _closeClean; // dispatcher-owned; read after the close task completes
     private long _nextStatement;
     private ulong _nextRequest;
+    private readonly SessionHandle _session = SessionHandle.Default;
     private int _transactionState = (int)PgTransactionState.Idle;
     private PgTransaction? _transaction;
     private PgRowReader? _reader; // reserved under _gate, including queued starts
@@ -66,7 +67,9 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             s_lifetimeState = LifetimeState.Active;
             // PostgreSQL's native Windows path routines expect forward-slash
             // local-drive paths; the Win32 adapter converts to UTF-16.
-            int rc = NativeMethods.Open(
+            var session = SessionHandle.Default;
+            session.ValidateSupported();
+            int rc = NativeMethods.Open(session.Value,
                 OperatingSystem.IsWindows() ? dataPath.Replace('\\', '/') : dataPath,
                 OperatingSystem.IsWindows() ? runtimePath.Replace('\\', '/') : runtimePath,
                 out var output);
@@ -89,7 +92,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 // The native engine started but this instance could not be
                 // constructed. Close it deterministically; only a healthy
                 // native close makes the process reusable.
-                int closeRc = NativeMethods.Close(out var close);
+                int closeRc = NativeMethods.Close(session.Value, out var close);
                 NativeMethods.Free(close.Data);
                 s_lifetimeState = closeRc == 0 ? LifetimeState.CleanlyClosed : LifetimeState.Poisoned;
                 throw;
@@ -303,13 +306,14 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         options.CancellationToken.ThrowIfCancellationRequested();
         ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
             ? checked(++_nextRequest) : 0;
-        using var control = new CommandControl(requestId, options);
+        _session.ValidateSupported();
+        using var control = new CommandControl(requestId, options, session: _session);
         fixed (byte* input = packet)
         {
             NativeBuffer output;
             int rc = batchMember
-                ? NativeMethods.ExchangeBatch(input, (nuint)packet.Length, requestId, out output)
-                : NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out output);
+                ? NativeMethods.ExchangeBatch(_session.Value, input, (nuint)packet.Length, requestId, out output)
+                : NativeMethods.ExchangeControlled(_session.Value, input, (nuint)packet.Length, requestId, out output);
             try
             {
                 if (rc != 0 && rc != 1) Fail();
@@ -375,7 +379,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             if (transaction is not null) EnsureTransaction(transaction);
             reader.Token.ThrowIfCancellationRequested();
             var control = new CommandControl(checked(++_nextRequest),
-                options with { CancellationToken = reader.Token }, reader.StopOutput);
+                options with { CancellationToken = reader.Token }, reader.StopOutput, _session);
             try
             {
                 var handle = GCHandle.Alloc(reader);
@@ -383,7 +387,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 {
                     fixed (byte* input = packet)
                     {
-                        int rc = NativeMethods.ExchangeStream(input, (nuint)packet.Length, _nextRequest,
+                        _session.ValidateSupported();
+                        int rc = NativeMethods.ExchangeStream(_session.Value, input, (nuint)packet.Length, _nextRequest,
                             &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
                         try
                         {
@@ -461,7 +466,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private unsafe void CloseCore()
     {
         SetState(PgTransactionState.Unavailable);
-        int rc = NativeMethods.Close(out var output);
+        _session.ValidateSupported();
+        int rc = NativeMethods.Close(_session.Value, out var output);
         _closeClean = rc == 0 && !_failed;
         try { CheckStatus(rc, output, "Native PostgreSQL shutdown failed"); }
         finally { NativeMethods.Free(output.Data); _copyShutdown.Dispose(); }

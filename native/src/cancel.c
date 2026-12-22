@@ -15,9 +15,11 @@ static _Atomic uint64_t cancelled_id;
 static uint64_t worker_id;
 static bool delivered;
 
-PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id)
+PGINLINE_API void PGINLINE_CALL pginline_cancel(pginline_session_handle session_handle, uint64_t request_id)
 {
-    if (!request_id) return;
+    /* No return channel exists to report a rejected handle; publish nothing
+     * for a non-default session instead of cancelling the default one. */
+    if (!request_id || session_handle != PGINLINE_DEFAULT_SESSION) return;
     /* Monotonic IDs: a late old callback cannot overwrite a newer cancel. */
     uint64_t current = atomic_load_explicit(&cancelled_id, memory_order_relaxed);
     while (current < request_id &&

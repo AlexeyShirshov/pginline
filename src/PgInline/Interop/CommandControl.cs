@@ -6,14 +6,20 @@ internal sealed class CommandControl : IDisposable
 {
     private readonly PgCommandOptions _options;
     private readonly ulong _id;
+    private readonly SessionHandle _session;
     private readonly Action? _stopOutput;
     private readonly CancellationTokenSource? _timer;
     private readonly CancellationTokenRegistration _userRegistration, _timerRegistration;
     private int _reason; // 0 none, 1 user, 2 timeout
 
-    internal CommandControl(ulong id, PgCommandOptions options, Action? stopOutput = null)
+    internal CommandControl(ulong id, PgCommandOptions options, Action? stopOutput = null,
+        SessionHandle session = default)
     {
+        // Reject a non-default session before any registration can publish
+        // a cancel: a foreign cancel must never reach the default session.
+        session.ValidateSupported();
         options.Validate();
+        _session = session;
         _options = options;
         _id = id;
         _stopOutput = stopOutput;
@@ -29,7 +35,7 @@ internal sealed class CommandControl : IDisposable
     private void Signal(int reason)
     {
         if (Interlocked.CompareExchange(ref _reason, reason, 0) != 0) return;
-        NativeMethods.Cancel(_id);
+        NativeMethods.Cancel(_session.Value, _id);
         _stopOutput?.Invoke();
     }
 

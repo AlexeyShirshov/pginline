@@ -172,7 +172,7 @@ fi
 clang -std=c11 -O2 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -pthread \
     -I"$root/native/include" "$root/tests/native/abi_smoke.c" \
     -L"$output/bridge" -Wl,-rpath,"$output/bridge" -lpginline -lproc -o "$output/macos_abi_smoke"
-echo "PASS: macos-provider-dylib-abi8"
+echo "PASS: macos-provider-dylib-abi9"
 {
     cat "$root/native/upstream.lock"
     printf '\nPORT=%s-managed-jit-bootstrap\nARCH=%s\nMACOSX_DEPLOYMENT_TARGET=%s\n' "$rid" "$arch" "$MACOSX_DEPLOYMENT_TARGET"
