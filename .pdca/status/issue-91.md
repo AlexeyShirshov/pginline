@@ -4,12 +4,12 @@
 
 - task: `issue-91` · form: `incremental` · specialized skill: `pdca-dotnet` (overlay user-named)
 - mode: `autonomous`
-- cycle: `N=1` · revision: `r=3` · attempt: `n=1`
-- scope: `issue #91 — G0 remainder (consumer extension live) не закрыт; increment r2 слои (2)-(4)+docs C1-C6, слой (5) native исключён; step A (r3): Linux native acceptance A1-A5, macOS/Windows будущие boundary` · status path: `.pdca/status/issue-91.md`
+- cycle: `N=1` · revision: `r=3` · attempt: `n=2` (top-level после accepted CHECK шага B; step B step-local n=1, step C booking после credit-коммитов B)
+- scope: `issue #91 — G0 remainder (consumer extension live) не закрыт; increment r2 слои (2)-(4)+docs C1-C6, слой (5) native исключён; step A (r3): Linux native acceptance A1-A5 credited local; step B (r3): macOS darwin_loader staged acceptance B1-B6, Windows будущий boundary` · status path: `.pdca/status/issue-91.md`
 - goal: `consumer-supplied extension (library + control/SQL) загружается в embedded engine с тем же детерминированным lifecycle, что bundled` — the §PLAN record and §Original task are authoritative; G0 remainder unmet/unverified
-- phase: `ACT` · record: `completed` · outcome: `step A credited local (CHECK r2 accepted; retrospective persisted); campaign running, checkpoint seed = step B macOS; whole-goal G0 NOT met` (r2 outcome STOP blocked/increment credited и r1 terminal outcome сохранены в истории ниже)
+- phase: `ACT` · record: `completed` · outcome: `step B credited local (CHECK r2 accepted; retrospective persisted); campaign running, checkpoint seed = step C Windows; whole-goal G0 NOT met` (r2 outcome STOP blocked/increment credited и r1 terminal outcome сохранены в истории ниже)
 - source: `GitHub issue #91 (OPEN) + terminal PLAN planner ses_d624bef8fffelYgFbn1QxYWlf0` · context refs: `.pdca/issue-91/rv1/terminal-plan.md`, `.pdca/issue-91/rv1/issue91.json`, `.pdca/issue-91/rv1/probe-report.md`
-- criteria: `r1 terminal measurability (история) + r2 increment C1-C6 (Expected неизменен) + step A r3 A1-A5 Linux native acceptance` — exact text in §PLAN record `r2` (source: `.pdca/issue-91/rv2/plan-r2.md`) and step A demoted record below (source: `.pdca/issue-91/rv3/stepA-plan.md`), not retyped here
+- criteria: `r1 terminal measurability (история) + r2 increment C1-C6 (Expected неизменен) + step A r3 A1-A5 Linux native acceptance + step B r3 B1-B6 macOS staged acceptance` — exact text in §PLAN record `r2` (source: `.pdca/issue-91/rv2/plan-r2.md`) and step A/B demoted records below (sources: `.pdca/issue-91/rv3/stepA-plan.md`, `.pdca/issue-91/rv3/stepB-plan.md`), not retyped here
 
 ## Original task
 
@@ -184,6 +184,15 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv2/retr
 - `.pdca/issue-91/rv3/**` → evidence step A (plan, symbol audit, скрипты прогонов/integrity, логи)
 - `.pdca/issue-91/rv2/**` → evidence r2 (plan, config-evidence, digest/integrity скрипты, логи прогонов)
 - `.pdca/issue-91/rv2/check-report-r2.md`, `.pdca/issue-91/rv2/boundary-stop-blocked.md`, `.pdca/issue-91/rv2/retrospective-packet-final.md`, `.pdca/issue-91/rv2/retrospective-final-report.md` → CHECK r2 / boundary / retrospective packet+report (ACT closure)
+- `native/platform/macos/darwin_loader.c` / `.h` → macOS staged-identity dlopen + provenance-handle dlsym/dlclose (r3 step B, без изменения bundled семантики и экспортов)
+- `native/platform/macos/darwin_worker.c` → запись staged data-dir в loader при isolate, clear при release (r3 step B)
+- `src/PgInline/Bootstrap/ConsumerExtensionStaging.cs` → комментарий: tracking-имя читают Linux wrap и macOS loader (r3 step B, без логики)
+- `src/PgInline/Engine/PgInline.cs` → XML-doc: macOS staged acceptance authored, Windows registry (r3 step B)
+- `tests/native/consumer_fixture/**` → macOS build script + README recipe/runbook + C-комментарий link contract (r3 step B, не shipped payload)
+- `.github/workflows/macos-port.yml` → build-only fixture step + path trigger + evidence upload (r3 step B; live env activation gated)
+- `tests/PgInline.IntegrationTests/ConsumerExtensionLiveTests.cs` → macOS-gated authored сценарии step B (r3, compile-only локально)
+- `README.md`, `docs/bootstrap-lifecycle.md`, `docs/copy-and-pgvector.md`, `docs/parameters-and-results.md`, `docs/provider-contract.md`, `docs/runtime-validation.md`, `docs/macos-port.md` → macOS-формулировки B6 (r3 step B)
+- `.pdca/issue-91/rv3/stepB-*` → evidence step B (plan, symbol audit, скрипты runs/integrity/yaml, DO report, логи)
 
 ## Git state
 
@@ -191,6 +200,8 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv2/retr
 Notice: planner payload5003 назвал ветку без issue-91 сегмента — использован кампанийный паттерн caller'а `work/0.1.12-issue-91-arbitrary-extensions`; критерии это не меняет.
 r2 ledger: product commit `700079e2a5a000e30b11a8bfc1b07b0c2a6c6f9c` (`issue-91: consumer extension staging (resume r2)`, 11 файлов product/tests/docs); этот статус коммитится отдельным следующим коммитом `issue-91: ACT closed — campaign blocked (status)`; push/merge не выполнялись.
 r3 step A ledger: credit `N=1 r=3 step-A n=1` зафиксирован product-коммитом `e8ba0ac6b1fe23cf46701415ad0ab2098a331c1c` (`issue-91: Linux staged extension acceptance (step A)`, 16 файлов: host_isolation.c/.h, postgres_bridge.c, ConsumerExtensionStaging.cs/PgInline.cs, fixture 4 файла, ConsumerExtensionLiveTests.cs, README + 5 docs) поверх базы `6ad25f4`; этот статус коммитится отдельным следующим коммитом `issue-91: ACT step A closed — checkpoint step B (status)`; push/merge не выполнялись.
+r3 step B ledger: коммитов нет (инструкция драйвера шага B); candidate pending CHECK поверх базы `fbc38c968fb6cb9e2708ca9aaa343f455444efb7` (status A), task-owned изменения — Changed files выше; push/merge не выполнялись.
+r3 step B ACT ledger: credit `N=1 r=3 step-B n=1` зафиксирован product-коммитом `0fd501d7a1c9560206ac0595fc664ef331fd1935` (`issue-91: macOS staged extension acceptance (step B)`, 17 файлов: darwin_loader.c/.h, darwin_worker.c, ConsumerExtensionStaging.cs/PgInline.cs, fixture build-macos.sh+README/C, macos-port.yml, ConsumerExtensionLiveTests.cs, README + 6 docs) поверх базы `fbc38c9`; booking: вход N=1 r=3 step-B n=1 → campaign credit после коммитов, top-level n=2; этот статус коммитится отдельным следующим коммитом `issue-91: ACT step B closed — checkpoint step C (status)`; step C только после credit-коммитов; push/merge не выполнялись.
 
 ## Step records
 
@@ -242,6 +253,55 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv3/step
 
 2026-12-22T15:49:12Z | r2 → r3 | step A Linux native acceptance (planner booking); outgoing r2/n1 — ACT closed STOP blocked, increment r2 credited
 
+### Step step-B-macos-acceptance
+
+#### Current state
+
+- step: `step-B-macos-acceptance` · cycle: `N=1` · revision: `r=3` · attempt: `n=1` (step-local; top-level n=2 после accepted CHECK шага B) · phase: `ACT` · record: `open`
+- basis: HEAD `fbc38c968fb6cb9e2708ca9aaa343f455444efb7` (status A; product A `e8ba0ac6b1fe23cf46701415ad0ab2098a331c1c`); ABI в ветке 8; baseline unit 222; checkpoint A credited + boundary-B seed (`.pdca/issue-91/rv3/stepA-boundary-B.md`) сверены на handover, tree clean
+- evidence root: `.pdca/issue-91/rv3/` (stepB- префиксы)
+- defect `env-wsl-vsock-accept4-110` сохраняется открытым для live remainder (fixes applied: 0)
+- remainders carried, не закрываются молча: F-B2-STAGE-05, F-A4-CIWIRE-04 (Linux CI wiring), F-A1-HASH-05, F-A2-STAGE-06, macOS live compile receipt absent
+- outcome: `credited local scope pending retrospective+credit commits (CHECK r2 accepted; checkpoint seed step C; whole-goal G0 NOT met)`
+
+#### PLAN record
+
+`.pdca/issue-91/rv3/stepB-plan.md` — planner brief шага B дословно по существу: B1 staged-identity dlopen gate macOS, B2 symbol/link audit, B3 dlsym только по provenance handle, B4 fixture+authored тесты CI-pending, B5 ABI gate, B6 supersession только staged case; scope только macOS (Windows шаг C будущий boundary); stop conditions brief'а сохранены.
+
+#### DO result
+
+Candidate step B готов для CHECK (DO report: `.pdca/issue-91/rv3/stepB-do-report.md`): B2 аудит (`stepB-symbol-audit.md`) — вердикт «нужен ограниченный export/link механизм», существующие 13 экспортов недостаточны, provider export/ABI gate назван remainder'ом за пределами scope шага B; B1/B3 `darwin_loader.c/.h` staged-identity dlopen (canonical pkglib + tracking, bundled прежний путь, unstaged reject EPERM до загрузки) + provenance-handle dlsym/dlclose, roots через `darwin_worker.c` isolate (mac-only точка, аналог Linux bridge); fixture `build-macos.sh` authored + build-only CI step в `macos-port.yml` (live env activation отсутствует с явной причиной — export gate), authored macOS integration тесты compile-only. Runs: loader syntax gcc rc=0 (clang/apple-target невозможны локально — toolchain limitation записан), worker syntax rc=1 только из-за pre-existing generated `pg_config.h`, fixture syntax rc=1 нет `postgres.h` (CI-pending), bash -n rc=0, build slnx rc=0 0/0, full unit 222/222 rc=0, integrity vs `fbc38c9` (win/ABI/baseline/exports diffs пусты, CRLF clean) — логи `.pdca/issue-91/rv3/logs/`. Live macOS загрузка не выполнялась и не заявляется (symbol gate); CHECK r1→EV→r2 accepted local (см. CHECK record ниже).
+
+#### CHECK record
+
+CHECK r1: B1–B4 met local; B6 docs unverified; findings F-SCOPE/F-EV-03/F-A4-CIWIRE/F-HASH/F-STAGE и F-TESTBASE-03/F-EV-06 — substance в `.pdca/issue-91/rv3/stepB-check-packet-r2.md` brief.
+EV actions round 1 completed (evidence-only, candidate frozen):
+- ACT-B1B3 completed — scout source observation pinned в `.pdca/issue-91/rv3/scout-observations-stepB.md` (canonical/tracking/EPERM/provenance roots по file:line).
+- ACT-B6 completed — та же scout pin (docs per-file; staged-only supersession; no live claim).
+- ACT-TESTBASE completed (F-TESTBASE-03) — `.pdca/issue-91/rv3/stepB-testbase-receipt.md` + `logs/stepB-testbase-1.log` (Linux bodies identical by hash, UnstagedLoads plumbing only/asserts identical, macOS additive, baseline outside empty, src comment-only).
+- F-EV-06 completed ранее — `.pdca/issue-91/rv3/logs/stepB-run-index.json` (run_id→argv→exit→log, clang synthesized typed).
+CHECK r2 accepted: B1–B6 met local scope (`stepB-check-report-r2.md`); closed F-B1-01, F-B6-02, F-TESTBASE-03, F-EV-06, F-A4-CIWIRE (content; CI exec remainder), F-STOP-07 refuted; open remainders F-B2-STAGE-05, F-A4-CIWIRE-04, F-A1-HASH-05, F-A2-STAGE-06, F-EV-07-style low (scout pin записан в ACT-стадии), macOS live compile receipt absent. Independence: reused checker ses_d618966f8ffel0NDRKXvpf4vOq (minimax) / producer muse-ember effort unknown. No product defect.
+
+#### ACT record
+
+Step B credited (local scope, CHECK r2 accepted; whole-goal G0 NOT met): basis HEAD `fbc38c9` + diff по integrity receipt; credited = macOS staged-identity dlopen (B1) + symbol/link audit limited-export verdict (B2) + provenance dlsym (B3) + authored fixture/tests compile-evidence (B4) + ABI 8 preserved (B5) + macOS docs staged supersession (B6). Retrospective reused checker получен и сохранён (`.pdca/issue-91/rv3/stepB-retrospective-report.md`); record завершён этим же обновлением статуса вместе с demoted Lessons learned и closure-событием Progress log.
+Checkpoint: campaign `running`; disposition `open`; credited increment `N=1 r=3 step-B n=1` (вход booking N=1 r=3 step-B n=1; campaign credit после коммитов — credit фиксируется product-коммитом кандидата B поверх `fbc38c9`, sha в Git state ниже; top-level n=2 после accepted CHECK); next-step seed = step C Windows (boundary `.pdca/issue-91/rv3/stepB-boundary-C.md`); resume point: booking шага C после credit-коммитов (C только после credit-коммитов). Remainders без молчаливого закрытия: F-B2-STAGE-05, F-A4-CIWIRE-04, F-A1-HASH-05, F-A2-STAGE-06, macOS live compile receipt absent, defect env-wsl-vsock-accept4-110, live/CI proof, symbol-export gate. Top-level Lessons learned кампании: pending (финальная кампания не закрыта; per-step Scope A записан в demoted record шага).
+
+#### Lessons learned
+
+Retrospective report сохранён дословно: `.pdca/issue-91/rv3/stepB-retrospective-report.md` (reused checker ses_d618966f8ffel0NDRKXvpf4vOq, minimax; packet `.pdca/issue-91/rv3/stepB-retrospective-packet.md`). Completion: отчёт получен, outcome шага B (credited local) сохранён без нового verdict retrospective'а; record завершён этим же обновлением статуса.
+
+- Worked: local-credit framing judgeable без live route (authored+compile+tests, loading CI remainder; loader syntax rc0 gcc, worker rc1 pre-existing pg_config.h, fixture rc1 postgres.h honest, bash-n0, build0/0 unit222); managed/native separation (src comments/XML only, tracked tests unchanged — Linux bodies hash-identical, Unstaged plumbing only, mac additive, baseline 222 preserved); B2 machine script facts (13 exports hidden+force_load, zero PG exports staged+repo, 0 export-dynamic/flat hits, bundled static locators, both link routes fail closed → verdict limited mechanism как remainder, не silent gap); stop conditions прочитаны буквально, не сработали — bounded mechanism существует (DO phrasing imprecise corrected, не понижение gate); EV round закрыл шесть findings на frozen без attempt (scout source/docs + baseline machine log + run index); packaging right first time (scout file persisted + testbase machine log re-readable, без extra dispatch).
+- Did not: platform code никогда не собирался real macOS toolchain (loader только Linux gcc syntax без apple target, у worker compile receipt нет вообще — roots point source-observed, never compiled anywhere); CI wiring behavior на mac runner unproven (bash-n + YAML/step presence, новые path triggers перезапускают весь mac port workflow — cost/exposure unmeasured, expected outcomes не заявлены); export gate назван, не спроектирован (нет export list/ABI bump plan/probe/doc/restaging authored; mac live gated документирован, supported way на платформе unproven); receipts audit/yaml/integrity argv honestly not preserved + run index честно типизирует synthesized clang127.
+- Uncertain: audited surface == candidate rebuild — inference по неизменным inputs/pins (F-B2-STAGE-05); loader semantics runtime (dyld/16-slot/>16/host interaction) — source-exact indirect code path, не runtime; staged security posture documented, never exercised; bounded effort (archive PG set size на mac) unestimated.
+- Differently: plan verification method booking per platform без toolchain — named observation fields file:line, не discovered в CHECK r1; compile receipt per changed native file с state possible local+honest rc (worker не rc1-no-plan-defect); label нового CI step build-only/live/gated + expected outcome на current tree до triggers; stop clauses quoted answered point-by-point в DO report (bounded vs unbounded explicit); uniform run index argv на каждый run (script-driven тоже).
+- Lessons: 1) platform boundary without toolchain — planned observation method. 2) evidence packaging — deliverable; persisted file + in-place baseline machine log сделали recheck decidable без второго раунда. 3) stop condition quoted answered clause-by-clause: bounded = future step, не spurious STOP.
+- Limits: packet-only, новой верификации нет, продукт не тронут retrospective'ом; whole-goal unmet, live remainders + B/C platforms outstanding, parent (campaign) pending.
+
+#### Revision history
+
+`none: r=3 сохранён для шага B (новый step в той же ревизии, evidence rv3)`
+
 ## Progress log
 
 2026-12-22T12:31:52Z | PLAN | r1 | n=0 | plan ready (terminal): goal cannot be measured under the available means | .pdca/issue-91/rv1/terminal-plan.md
@@ -266,3 +326,14 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv3/step
 2026-12-22T16:04:03Z | CHECK | r3 | n=1 | CHECK r2 accepted step A local scope (A1-A5 met local; F-A5-01/F-SCOPE-02/F-EV-03 closed; F-A4-CIWIRE-04/F-A1-HASH-05/F-A2-STAGE-06 open remainders; no product defect) | .pdca/issue-91/rv3/stepA-check-report-r2.md
 2026-12-22T16:04:03Z | ACT | r3 | n=1 | ACT packet prepared: step A credited local, checkpoint seed step B macOS, campaign running, record open pending retrospective (F-EV-07 repaired) | .pdca/issue-91/rv3/stepA-retrospective-packet.md
 2026-12-22T16:07:02Z | ACT | r3 | n=1 | ACT closed: retrospective persisted, step A credited local scope N=1 r=3 step-A n=1, checkpoint seed step B, campaign running, whole-goal G0 NOT met | .pdca/issue-91/rv3/stepA-retrospective-report.md
+2026-12-22T16:10:36Z | PLAN | r3 | n=1 | plan ready (step B): booking step-B-macos-acceptance, N=1/r=3 сохранены, step-local n=1 до acceptance, macOS B1-B6, defect env-wsl открыт; handover HEAD fbc38c9 + checkpoint A сверены | .pdca/issue-91/rv3/stepB-plan.md
+2026-12-22T16:10:36Z | DO | r3 | n=1 | DO started (step B: B2 symbol audit → B1/B3 darwin_loader staged acceptance+provenance → fixture wiring/tests → docs B6) | .pdca/issue-91/rv3/stepB-plan.md
+2026-12-22T16:24:13Z | DO | r3 | n=1 | candidate ready for CHECK: B2 audit verdict limited export mechanism needed; loader syntax rc0 (clang absent recorded, worker/fixture generated-header rc1 honest); build slnx exit0 0/0; full unit 222/222; integrity vs fbc38c9 win/ABI/baseline diffs empty; live macOS gated on provider symbol exports | .pdca/issue-91/rv3/stepB-do-report.md
+2026-12-22T16:26:36Z | DO | r3 | n=1 | CHECK packet packed (candidate mode, check.md verbatim + 14 overlay sections, end marker verified); candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/stepB-check-packet.md
+2026-12-22T16:53:32Z | DO | r3 | n=1 | EV receipt index (F-EV-06, evidence only, counters unchanged): run_id/argv/exit/log bound in stepB-run-index.json; candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/logs/stepB-run-index.json
+2026-12-22T16:55:47Z | DO | r3 | n=1 | ACT-B1B3 source obs completed (EV round 1, evidence only, counters unchanged): scout observations pinned | .pdca/issue-91/rv3/scout-observations-stepB.md
+2026-12-22T16:55:47Z | DO | r3 | n=1 | ACT-B6 docs completed (EV round 1, evidence only, counters unchanged): macOS docs formulations observed in scout pin, no live claim | .pdca/issue-91/rv3/scout-observations-stepB.md
+2026-12-22T16:55:47Z | DO | r3 | n=1 | ACT-TESTBASE completed (F-TESTBASE-03, evidence only, counters unchanged): Linux asserts preserved by method hashes, src comment-only; recheck packet r2 packed, candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/stepB-testbase-receipt.md
+2026-12-22T16:58:11Z | CHECK | r3 | n=1 | CHECK r2 accepted step B local scope (B1-B6 met; F-B1-01/F-B6-02/F-TESTBASE-03/F-EV-06 closed, F-A4-CIWIRE content closed, F-STOP-07 refuted; F-B2-STAGE-05/F-A4-CIWIRE-04/F-A1-HASH-05/F-A2-STAGE-06 open remainders; no product defect) | .pdca/issue-91/rv3/stepB-check-report-r2.md
+2026-12-22T16:58:11Z | ACT | r3 | n=1 | ACT packet prepared: step B credited local, checkpoint seed step C Windows, campaign running, record open pending retrospective (reused checker); credit commits separately after retrospective | .pdca/issue-91/rv3/stepB-retrospective-packet.md
+2026-12-22T17:00:19Z | ACT | r3 | n=1 | ACT closed: retrospective persisted, step B credited local scope N=1 r=3 step-B n=1, checkpoint seed step C, campaign running, whole-goal G0 NOT met | .pdca/issue-91/rv3/stepB-retrospective-report.md
