@@ -84,7 +84,9 @@ extern void pgl_plancache_reset(void);
 extern int postmaster_alive_fds[2];
 #endif
 
-/* A single experimental engine for the entire process. */
+/* A single experimental engine for the entire process on the default
+ * (--single) path. In a gated lifetime (#88 S3+) the worker instead
+ * supervises one child postmaster process; see the spawn section. */
 static int state;
 static const uint8_t *input_bytes;
 static size_t input_size, input_offset;
@@ -574,6 +576,20 @@ static void spawn_cleanup_sockdir(void)
     spawn_sock_path[0] = spawn_log_path[0] = spawn_sock_dir[0] = '\0';
 }
 
+/* Reap-check the supervised child (#88 S6-C2/C3; worker context only --
+ * serialized with the stop ladder by api_lock/the single worker).
+ * Returns 1 when the child has exited: it is reaped here and spawn_pid
+ * cleared, so a later stop only removes the socket directory. Returns
+ * 0 while it runs (a waitpid error leaves the I/O path to decide). */
+static int spawn_child_exited(void)
+{
+    if (spawn_pid <= 0) return 0;
+    int status = 0;
+    pid_t rc = waitpid(spawn_pid, &status, WNOHANG);
+    if (rc == spawn_pid) { spawn_pid = -1; return 1; }
+    return 0;
+}
+
 /* Returns 1 when reaped (status stored), 0 on timeout, -1 on error. */
 static int spawn_wait_ms(pid_t pid, int timeout_ms, int *status)
 {
@@ -894,7 +910,7 @@ static int32_t spawn_pool_add(pginline_session_handle handle,
     }
     long long deadline = spawn_now_ms() + 15000;
     for (;;) {
-        if (spawn_pid > 0 && spawn_host_kill(spawn_pid, 0) != 0 && errno == ESRCH) {
+        if (spawn_child_exited()) {
             spawn_set_error(err, err_size,
                 "Spawn-child postmaster exited before session allocation completed; refusing to fall back to the default backend");
             return PGINLINE_ENGINE_FAILED;
@@ -1305,6 +1321,24 @@ static void gated_poison_slot(int slot, pginline_session_handle handle)
     pginline_mutex_unlock(&spawn_pool_lock);
 }
 
+/* Poison every pooled slot (#88 S6-C2): the supervised postmaster
+ * itself exited, so no session connection can be trusted any more.
+ * Every later gated exchange/alloc then rejects explicitly on its own
+ * slot; nothing reconnects and nothing falls back to a default. */
+static void gated_poison_all_slots(void)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used) {
+            spawn_pool[i].poisoned = 1;
+            if (spawn_pool[i].fd >= 0)
+                close(spawn_pool[i].fd);
+            spawn_pool[i].fd = -1;
+        }
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+}
+
 /* Gated exchange (worker context): forward the managed wire bytes
  * verbatim over the handle's own connection and read the framed
  * response through its single ReadyForQuery into the same bounded
@@ -1329,11 +1363,25 @@ static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
         }
     }
     pginline_mutex_unlock(&spawn_pool_lock);
+    /* Engine-level loss (#88 S6-C2): a dead postmaster was reaped by
+     * the check; poison every slot so all sessions fail closed on
+     * their next operation instead of discovering EOF one by one --
+     * and never silently reuse a default backend. The exchange ends
+     * here with an explicit error, it cannot hang on the socket. */
+    if (spawn_child_exited()) {
+        gated_poison_all_slots();
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child postmaster exited; all session connections are poisoned, refusing to fall back to the default backend");
+    }
     if (slot < 0)
         return fail(out, PGINLINE_INVALID_ARGUMENT,
             "Unknown or released spawn-child session handle; rejecting before sending");
     if (poisoned || fd < 0)
-        return fail(out, PGINLINE_INVALID_STATE,
+        /* Slot-scoped status (#88 S6-C1/C2): this slot is already
+         * poisoned; the managed layer faults only this session for
+         * PGINLINE_ENGINE_FAILED, so the reuse reject must not use
+         * the engine-scoped PGINLINE_INVALID_STATE. */
+        return fail(out, PGINLINE_ENGINE_FAILED,
             "Spawn-child session connection is poisoned; refusing to reuse or reconnect it");
     if (spawn_send_exact(fd, input, length) != 0) {
         gated_poison_slot(slot, handle);
@@ -1513,7 +1561,10 @@ static int32_t close_engine(pginline_buffer *out)
 }
 
 /* One synchronous slot, serialized API callers. PG globals and jump buffers
- * never leave this native thread. Scheduling/cancellation remains future work. */
+ * never leave this native thread. Gated-lifetime connections (#88 S3+) are
+ * likewise serviced serially by this one worker; sessions isolate
+ * transaction state, they do not execute in parallel. Scheduling remains
+ * future work. */
 enum operation { OP_OPEN, OP_EXCHANGE, OP_CLOSE, OP_STOP,
                  OP_ALLOC_SESSION, OP_FREE_SESSION };
 struct request {
@@ -1545,6 +1596,15 @@ static bool pending, finished, worker_created;
 
 static int release_bridge_resources(void)
 {
+    /* #88 S6-C2/C3: every worker-stop path (healthy OP_CLOSE, poisoned
+     * OP_STOP after a transport error, failed OP_OPEN) must reach the
+     * supervised stop ladder -- pool connections closed first by the
+     * stop itself, then SIGINT/SIGTERM/SIGKILL to the group, reap, and
+     * socket-directory removal. Previously OP_STOP only closed the
+     * pool, leaving the child to the PDEATHSIG backstop with no reap
+     * and no socketdir cleanup. Idempotent after a healthy close: the
+     * pid is already -1 and the socket directory already removed. */
+    (void)spawn_child_stop(NULL, 0);
     spawn_pool_close_all();
     end_exchange();
     free(response);
@@ -1896,7 +1956,13 @@ static int32_t exchange_request(pginline_session_handle session_handle,
                 .reader = reader, .copy_mode = copy_mode, .types = types, .type_count = type_count,
                 .ready = ready, .out = out};
             rc = submit(req);
-            if (rc != PGINLINE_OK) state = 2;
+            /* #88 S6-C1/C2: a gated failure is slot-scoped --
+             * gated_exchange_engine already poisoned exactly that
+             * slot (or, on postmaster exit, every slot). The engine
+             * lifetime latch (state) therefore stays 1 so sibling
+             * sessions remain usable; the managed layer faults only
+             * the owning PgSession. Engine-scoped rejection still
+             * happens above via state != 1. */
         }
     }
     else if (session_handle != PGINLINE_DEFAULT_SESSION)

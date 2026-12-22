@@ -6,8 +6,10 @@ namespace PgInline;
 
 /// <summary>One embedded PostgreSQL session. Sync and async callers share a
 /// FIFO dispatcher, which submits work to the single private native worker.</summary>
-/// <remarks>Transactions belong to the shared session. A streaming reader
-/// exclusively owns the session until consumed or disposed.</remarks>
+/// <remarks>Transactions begun here belong to the default session; use
+/// <see cref="PgSession"/> (gated child transport) for independent
+/// sessions. A streaming reader exclusively owns its session until
+/// consumed or disposed.</remarks>
 public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwner, IPreparedStatementOwner
 {
     private static readonly object s_openGate = new();
@@ -227,7 +229,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
         {
             EnsureUsable();
             if (TransactionState != PgTransactionState.Idle)
-                throw new InvalidOperationException("The shared session already has a transaction.");
+                throw new InvalidOperationException("The default session already has a transaction.");
             // Transaction boundary commands accept queued cancellation only.
             _ = Exchange(WireRequest.Simple("BEGIN ISOLATION LEVEL " + level + (readOnly ? " READ ONLY" : " READ WRITE")), ReplyKind.Query);
             if (TransactionState != PgTransactionState.Active)
@@ -284,6 +286,21 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
         SetState(PgTransactionState.Unavailable);
     }
 
+    // #88 S6-C1: a nonzero (gated PgSession) connection fault is scoped
+    // to that session's slot. Slot-scoped native statuses (3 OOM, 5
+    // engine/connection failed on this slot, 7 response limit) already
+    // poison only the native slot (gated_poison_slot in the bridge), so
+    // they must not trip the engine latch here; the session layer marks
+    // the owning PgSession faulted instead. Engine-scoped statuses
+    // (2 not-usable, 4 startup, ...) keep the engine Fail() so every
+    // session fail-closes. The default handle keeps the pre-S6 Fail()
+    // semantics byte-identically (it is the engine object itself).
+    private void FailForFault(SessionHandle handle, int rc)
+    {
+        if (handle.IsDefault || rc is not (3 or 5 or 7))
+            Fail();
+    }
+
     private Task<T> Enqueue<T>(Func<T> action, CancellationToken token = default)
     {
         lock (_gate)
@@ -337,14 +354,14 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
                 : NativeMethods.ExchangeControlled(handle.Value, input, (nuint)packet.Length, requestId, out output);
             try
             {
-                if (rc != 0 && rc != 1) Fail();
+                if (rc != 0 && rc != 1) FailForFault(handle, rc);
                 CheckStatus(rc, output, "Native PostgreSQL request failed");
                 WireReply reply;
                 try
                 {
                     reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
                 }
-                catch (InvalidDataException) { Fail(); throw; }
+                catch (InvalidDataException) { if (handle.IsDefault) Fail(); throw; }
                 catch (NotSupportedException)
                 {
                     // The native boundary is valid even if the buffered API
@@ -434,7 +451,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
                             &PgRowReader.Receive, GCHandle.ToIntPtr(gh), out byte ready, out var output);
                         try
                         {
-                            if (rc != 0 && rc != 1) Fail();
+                            if (rc != 0 && rc != 1) FailForFault(handle, rc);
                             CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
                             ApplyState((PgTransactionState)ready, stateSink);
                         }

@@ -172,6 +172,7 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
     private bool _streamReserved;
     private bool _disposed;
     private bool _nativeAllocated;
+    private int _faulted; // #88 S6-C1: this session's connection faulted
     private long _nextStatement;
 
     internal PgSession(SessionHandle handle, SessionPool pool, ISessionTransport transport,
@@ -202,6 +203,30 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
     /// from this session's ReadyForQuery replies.</summary>
     public PgTransactionState TransactionState => (PgTransactionState)Volatile.Read(ref _transactionState);
 
+    /// <summary>True when this session can no longer be used because its
+    /// connection faulted (transport/child connection lost; only this
+    /// session is marked) or because the owning engine is poisoned or
+    /// closed (every session fail-closes together). Further operations
+    /// on a faulted session are rejected before any transport call and
+    /// never fall back to the default session; disposing it still
+    /// releases its pooled slot.</summary>
+    public bool IsFaulted => Volatile.Read(ref _faulted) != 0 || _ownerUnavailable?.Invoke() == true;
+
+    /// <summary>Connection-fault classification (#88 S6-C1): slot-scoped
+    /// native statuses (3 OOM, 5 connection/engine failed on this slot,
+    /// 7 response limit) and malformed wire bytes fault only this
+    /// session's connection. Engine-scoped statuses (1/2/4), SQL errors
+    /// (PgSqlException, which arrive with a ReadyForQuery) and caller
+    /// cancellation do not fault the session.</summary>
+    internal static bool IsConnectionFault(Exception ex) =>
+        ex is PgNativeException { Status: 3 or 5 or 7 } || ex is InvalidDataException;
+
+    private void MarkFaulted()
+    {
+        Volatile.Write(ref _faulted, 1);
+        SetState(PgTransactionState.Unavailable);
+    }
+
     internal bool OwnsTransaction(PgSessionTransaction transaction)
         => ReferenceEquals(Volatile.Read(ref _transaction), transaction);
 
@@ -216,6 +241,9 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
     {
         lock (_gate)
             ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Volatile.Read(ref _faulted) != 0)
+            throw new InvalidOperationException(
+                "This session's connection is faulted; further operations on this session are rejected and never fall back to the default session. Other sessions are unaffected.");
         if (_ownerUnavailable?.Invoke() == true)
             throw new InvalidOperationException(
                 "The PgInline engine is closed or poisoned; this session can no longer be used.");
@@ -237,7 +265,8 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
                 throw new ObjectDisposedException(nameof(PgSession));
             if (_nativeAllocated)
                 return;
-            _transport.AllocateNative(_handle);
+            try { _transport.AllocateNative(_handle); }
+            catch (Exception ex) when (IsConnectionFault(ex)) { MarkFaulted(); throw; }
             _nativeAllocated = true;
         }
     }
@@ -257,8 +286,16 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
         EnsureGateAndAllocated();
         EnsureNoStreamReserved();
         EnsureNativeAllocated();
-        var reply = await _transport.ExchangeAsync(_handle, packet, kind, options, SetState)
-            .ConfigureAwait(false);
+        WireReply reply;
+        try
+        {
+            reply = await _transport.ExchangeAsync(_handle, packet, kind, options, SetState)
+                .ConfigureAwait(false);
+        }
+        // #88 S6-C1: a connection fault faults only this session. The
+        // original exception propagates unchanged; other sessions'
+        // managed state is untouched and no default fallback occurs.
+        catch (Exception ex) when (IsConnectionFault(ex)) { MarkFaulted(); throw; }
         SetState(reply.State);
         if (reply.Error is { } error)
             throw error;
@@ -392,10 +429,12 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
                 _readerReserved = reader;
             return reader;
         }
-        catch
+        catch (Exception ex)
         {
             lock (_gate)
                 _streamReserved = false;
+            if (IsConnectionFault(ex))
+                MarkFaulted();
             throw;
         }
     }
@@ -444,6 +483,7 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
             return await _transport.CopyAsync(_handle, import, sql, stream,
                 options with { CancellationToken = linked.Token }, progress, SetState).ConfigureAwait(false);
         }
+        catch (Exception ex) when (IsConnectionFault(ex)) { MarkFaulted(); throw; }
         finally
         {
             lock (_gate)
@@ -511,7 +551,7 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
     {
         lock (_gate)
         {
-            if (cleanup && (_disposed || !OwnsTransaction(transaction)))
+            if (cleanup && (_disposed || Volatile.Read(ref _faulted) != 0 || !OwnsTransaction(transaction)))
                 return;
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_streamReserved)
@@ -533,8 +573,15 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
                 return;
             throw new InvalidOperationException("This session transaction is no longer active.");
         }
-        var reply = await ExchangeTrackedAsync(WireRequest.Simple(sql), ReplyKind.Query,
-            new PgCommandOptions(cancellationToken)).ConfigureAwait(false);
+        WireReply reply;
+        try
+        {
+            reply = await ExchangeTrackedAsync(WireRequest.Simple(sql), ReplyKind.Query,
+                new PgCommandOptions(cancellationToken)).ConfigureAwait(false);
+        }
+        // Cleanup rollback over a just-faulted connection is a no-op:
+        // the backend transaction died with the connection (#88 S6-C1).
+        catch (Exception ex) when (cleanup && IsConnectionFault(ex)) { return; }
         if (commit && (reply.Result.CommandTag != "COMMIT" || TransactionState != PgTransactionState.Idle))
             throw new InvalidOperationException("PostgreSQL did not commit the transaction on this session.");
     }
@@ -562,6 +609,10 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
         lock (_gate)
         {
             if (_disposed)
+                return;
+            // A faulted connection took its prepared statements with
+            // it; closing one is a no-op, never a transport call (#88 S6-C1).
+            if (Volatile.Read(ref _faulted) != 0)
                 return;
             if (_streamReserved)
                 throw new InvalidOperationException(

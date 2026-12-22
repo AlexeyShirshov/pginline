@@ -19,12 +19,16 @@ extern "C" {
 
 #define PGINLINE_ABI_VERSION 9u
 
-/* Internal session handle (#88 S2 handle plumbing). PGINLINE_DEFAULT_SESSION
- * is the only session that exists until the backend construction step;
- * every handle-bearing entry point validates the handle and rejects a
- * nonzero handle with PGINLINE_INVALID_ARGUMENT (pginline_cancel, whose
- * return type is void, silently publishes nothing for a nonzero handle).
- * A nonzero handle never falls back to the default session. */
+/* Internal session handle (#88 S2 handle plumbing; S3/S4 gated child
+ * construction). PGINLINE_DEFAULT_SESSION (0) is the default session of
+ * the current lifetime. In the gated Linux lifetime
+ * (PGINLINE_SPAWN_CHILD_PROTOTYPE=1) a nonzero handle routes to its own
+ * pooled connection on the supervised child postmaster; outside that
+ * lifetime (gate off, or non-Linux) every handle-bearing entry point
+ * validates the handle and rejects a nonzero handle with
+ * PGINLINE_INVALID_ARGUMENT (pginline_cancel, whose return type is
+ * void, silently publishes nothing for a nonzero handle). A nonzero
+ * handle never falls back to the default session. */
 typedef uint64_t pginline_session_handle;
 #define PGINLINE_DEFAULT_SESSION ((pginline_session_handle)0)
 typedef struct pginline_buffer {

@@ -126,7 +126,7 @@ public sealed partial class PgInline
                     GCHandle.ToIntPtr(gh), out byte ready, out var output);
                 try
                 {
-                    if (rc != 0 && rc != 1) Fail();
+                    if (rc != 0 && rc != 1) FailForFault(handle, rc);
                     CheckStatus(rc, output, "Native COPY failed");
                     ApplyState((PgTransactionState)ready, stateSink);
                     if (transfer.SqlError is { } sqlError)
