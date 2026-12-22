@@ -86,6 +86,20 @@ public sealed class ConsumerExtensionLiveTests
             // runtime path is known from the environment, place the file
             // first; without it the $libdir load below still proves the
             // unstaged form fails (absent file or identity rejection).
+            //
+            // The placed copy uses a distinct module name that no earlier
+            // test in this testhost has loaded: PostgreSQL's dfmgr keeps a
+            // process-wide list of already-loaded libraries and returns the
+            // existing handle WITHOUT calling dlopen (hence without reaching
+            // the staged-identity wrap), and sequential engine lifetimes in
+            // one process share that list. Live CI evidence (run
+            // 51129683375, linux-x64/arm64): LOAD of the previously staged
+            // 'consumer_fixture' name succeeded in this unstaged lifetime
+            // with no exception, while the identity rule itself is enforced
+            // at first load by __wrap_dlopen (Linux) / the platform loaders.
+            // A never-loaded name exercises exactly that first-load rule.
+            string unstagedLibraryName = LibraryFileName.Replace(
+                "consumer_fixture", "consumer_fixture_unstaged", StringComparison.Ordinal);
             string? runtimeDir = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
             if (!string.IsNullOrWhiteSpace(runtimeDir))
             {
@@ -93,7 +107,7 @@ public sealed class ConsumerExtensionLiveTests
                 Directory.CreateDirectory(pkglib);
                 File.Copy(
                     Path.Combine(fixtureDir, LibraryFileName),
-                    Path.Combine(pkglib, LibraryFileName),
+                    Path.Combine(pkglib, unstagedLibraryName),
                     overwrite: true);
             }
 
@@ -108,7 +122,7 @@ public sealed class ConsumerExtensionLiveTests
             try
             {
                 using var engine = Engine.Open(dataDirectory, runtimeDir);
-                Assert.Throws<PgSqlException>(() => engine.Execute("LOAD '$libdir/consumer_fixture'"));
+                Assert.Throws<PgSqlException>(() => engine.Execute("LOAD '$libdir/consumer_fixture_unstaged'"));
                 string escaped = outsidePath.Replace("'", "''");
                 Assert.Throws<PgSqlException>(() => engine.Execute($"LOAD '{escaped}'"));
                 Assert.Equal(42, engine.Scalar<int>("SELECT 42"));
