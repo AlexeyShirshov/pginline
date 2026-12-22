@@ -4,12 +4,12 @@
 
 - task: `issue-91` · form: `incremental` · specialized skill: `pdca-dotnet` (overlay user-named)
 - mode: `autonomous`
-- cycle: `N=1` · revision: `r=3` · attempt: `n=2` (top-level после accepted CHECK шага B; step B step-local n=1, step C booking после credit-коммитов B)
-- scope: `issue #91 — G0 remainder (consumer extension live) не закрыт; increment r2 слои (2)-(4)+docs C1-C6, слой (5) native исключён; step A (r3): Linux native acceptance A1-A5 credited local; step B (r3): macOS darwin_loader staged acceptance B1-B6, Windows будущий boundary` · status path: `.pdca/status/issue-91.md`
+- cycle: `N=1` · revision: `r=3` · attempt: `n=2` (top-level после accepted CHECK шага B; step C step-local n=1 на старте DO)
+- scope: `issue #91 — G0 remainder (consumer extension live) не закрыт; increment r2 слои (2)-(4)+docs C1-C6, слой (5) native исключён; step A (r3): Linux native acceptance A1-A5 credited local; step B (r3): macOS darwin_loader staged acceptance B1-B6 credited local; step C (r3): Windows win_engine_loader staged acceptance C1-C6` · status path: `.pdca/status/issue-91.md`
 - goal: `consumer-supplied extension (library + control/SQL) загружается в embedded engine с тем же детерминированным lifecycle, что bundled` — the §PLAN record and §Original task are authoritative; G0 remainder unmet/unverified
-- phase: `ACT` · record: `completed` · outcome: `step B credited local (CHECK r2 accepted; retrospective persisted); campaign running, checkpoint seed = step C Windows; whole-goal G0 NOT met` (r2 outcome STOP blocked/increment credited и r1 terminal outcome сохранены в истории ниже)
+- phase: `ACT` · record: `completed` · outcome: `step C credited local (CHECK r2 accepted; retrospective persisted); campaign running, checkpoint seed = step D export/ABI gate; whole-goal G0 NOT met` (r2 outcome STOP blocked/increment credited и r1 terminal outcome сохранены в истории ниже)
 - source: `GitHub issue #91 (OPEN) + terminal PLAN planner ses_d624bef8fffelYgFbn1QxYWlf0` · context refs: `.pdca/issue-91/rv1/terminal-plan.md`, `.pdca/issue-91/rv1/issue91.json`, `.pdca/issue-91/rv1/probe-report.md`
-- criteria: `r1 terminal measurability (история) + r2 increment C1-C6 (Expected неизменен) + step A r3 A1-A5 Linux native acceptance + step B r3 B1-B6 macOS staged acceptance` — exact text in §PLAN record `r2` (source: `.pdca/issue-91/rv2/plan-r2.md`) and step A/B demoted records below (sources: `.pdca/issue-91/rv3/stepA-plan.md`, `.pdca/issue-91/rv3/stepB-plan.md`), not retyped here
+- criteria: `r1 terminal measurability (история) + r2 increment C1-C6 (Expected неизменен) + step A r3 A1-A5 Linux native acceptance + step B r3 B1-B6 macOS staged acceptance + step C r3 C1-C6 Windows staged acceptance` — exact text in §PLAN record `r2` (source: `.pdca/issue-91/rv2/plan-r2.md`) and step A/B/C demoted records below (sources: `.pdca/issue-91/rv3/stepA-plan.md`, `.pdca/issue-91/rv3/stepB-plan.md`, `.pdca/issue-91/rv3/stepC-plan.md`), not retyped here
 
 ## Original task
 
@@ -193,6 +193,17 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv2/retr
 - `tests/PgInline.IntegrationTests/ConsumerExtensionLiveTests.cs` → macOS-gated authored сценарии step B (r3, compile-only локально)
 - `README.md`, `docs/bootstrap-lifecycle.md`, `docs/copy-and-pgvector.md`, `docs/parameters-and-results.md`, `docs/provider-contract.md`, `docs/runtime-validation.md`, `docs/macos-port.md` → macOS-формулировки B6 (r3 step B)
 - `.pdca/issue-91/rv3/stepB-*` → evidence step B (plan, symbol audit, скрипты runs/integrity/yaml, DO report, логи)
+- `native/platform/windows/win_engine_loader.c` → Windows staged-identity LoadLibrary + provenance GetProcAddress/FreeLibrary (r3 step C)
+- `native/platform/windows/win_engine_loader.h` → новый: roots setter/clear декларации loader'а (r3 step C, untracked)
+- `native/platform/windows/win_worker.c` → clear staged provenance/roots при release (r3 step C)
+- `native/src/postgres_bridge.c` → `#ifdef _WIN32` roots-вызов в open_engine + guarded include (r3 step C; Linux/mac hunks без изменений)
+- `src/PgInline/Bootstrap/ConsumerExtensionStaging.cs` → комментарий: tracking-имя читают Linux wrap, macOS и Windows loaders (r3 step C, без логики)
+- `src/PgInline/Engine/PgInline.cs` → XML-doc: Windows staged acceptance authored, live proof pending export gate (r3 step C)
+- `tests/native/consumer_fixture/build-windows.sh` → новый authored Windows build test-only .dll (r3 step C, untracked, не shipped payload); `README.md`/`consumer_fixture.c` → Windows recipe/комментарий link contract (control/SQL без изменений)
+- `.github/workflows/windows-port.yml` → build-only fixture step + path triggers + evidence upload (r3 step C; live env activation gated)
+- `tests/PgInline.IntegrationTests/ConsumerExtensionLiveTests.cs` → Windows ветка step C: `.dll` имя, Windows skip с export-gate причиной, Windows-gated incompatible сценарий (r3, compile-only локально)
+- `README.md`, `docs/bootstrap-lifecycle.md`, `docs/copy-and-pgvector.md`, `docs/parameters-and-results.md`, `docs/provider-contract.md`, `docs/runtime-validation.md`, `docs/windows-port.md` → Windows-формулировки C6 (r3 step C)
+- `.pdca/issue-91/rv3/stepC-*`, `.pdca/issue-91/rv3/logs/stepC-*`, `.pdca/issue-91/rv3/stubs/` → evidence step C (plan, symbol audit+raw, скрипты normalize/syntax/runs/integrity/run-index, DO report, synthesized stub headers, логи)
 
 ## Git state
 
@@ -202,6 +213,8 @@ r2 ledger: product commit `700079e2a5a000e30b11a8bfc1b07b0c2a6c6f9c` (`issue-91:
 r3 step A ledger: credit `N=1 r=3 step-A n=1` зафиксирован product-коммитом `e8ba0ac6b1fe23cf46701415ad0ab2098a331c1c` (`issue-91: Linux staged extension acceptance (step A)`, 16 файлов: host_isolation.c/.h, postgres_bridge.c, ConsumerExtensionStaging.cs/PgInline.cs, fixture 4 файла, ConsumerExtensionLiveTests.cs, README + 5 docs) поверх базы `6ad25f4`; этот статус коммитится отдельным следующим коммитом `issue-91: ACT step A closed — checkpoint step B (status)`; push/merge не выполнялись.
 r3 step B ledger: коммитов нет (инструкция драйвера шага B); candidate pending CHECK поверх базы `fbc38c968fb6cb9e2708ca9aaa343f455444efb7` (status A), task-owned изменения — Changed files выше; push/merge не выполнялись.
 r3 step B ACT ledger: credit `N=1 r=3 step-B n=1` зафиксирован product-коммитом `0fd501d7a1c9560206ac0595fc664ef331fd1935` (`issue-91: macOS staged extension acceptance (step B)`, 17 файлов: darwin_loader.c/.h, darwin_worker.c, ConsumerExtensionStaging.cs/PgInline.cs, fixture build-macos.sh+README/C, macos-port.yml, ConsumerExtensionLiveTests.cs, README + 6 docs) поверх базы `fbc38c9`; booking: вход N=1 r=3 step-B n=1 → campaign credit после коммитов, top-level n=2; этот статус коммитится отдельным следующим коммитом `issue-91: ACT step B closed — checkpoint step C (status)`; step C только после credit-коммитов; push/merge не выполнялись.
+r3 step C ledger: candidate pending CHECK поверх базы `5a7ab2eb13e1ee9bbae4409cb9d7a024c8605127` (status B; product B `0fd501d7a1c9560206ac0595fc664ef331fd1935`); diffstat vs базы: 17 tracked файлов (574 insertions, 44 deletions — включая этот статус), untracked product: `native/platform/windows/win_engine_loader.h`, `tests/native/consumer_fixture/build-windows.sh`; task-owned изменения — Changed files выше (integrity receipt `logs/stepC-integrity.log`); push/merge не выполнялись.
+r3 step C ACT ledger: credit `N=1 r=3 step-C n=1` зафиксирован product-коммитом `9f70f4558e105107d9bfef7ba30fc9dc4d2395ab` (`issue-91: Windows staged extension acceptance (step C)`, 18 файлов: win_engine_loader.c/.h, win_worker.c, postgres_bridge.c, ConsumerExtensionStaging.cs/PgInline.cs, fixture build-windows.sh+README/C, windows-port.yml, ConsumerExtensionLiveTests.cs, README + 6 docs) поверх базы `5a7ab2e`; booking: вход basis top n=2 после B, step-C n=1 → campaign credit после коммитов; этот статус коммитится отдельным следующим коммитом `issue-91: ACT step C closed — checkpoint step D (status)`; step D только после credit-коммитов; push/merge не выполнялись.
 
 ## Step records
 
@@ -302,6 +315,58 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv3/step
 
 `none: r=3 сохранён для шага B (новый step в той же ревизии, evidence rv3)`
 
+### Step step-C-windows-acceptance
+
+#### Current state
+
+- step: `step-C-windows-acceptance` · cycle: `N=1` · revision: `r=3` · attempt: `n=1` (step-local; top-level n=2 база после accepted CHECK шага B) · phase: `ACT` · record: `open`
+- basis: HEAD `5a7ab2eb13e1ee9bbae4409cb9d7a024c8605127` (status B; product B `0fd501d7a1c9560206ac0595fc664ef331fd1935`); ABI в ветке 8; baseline unit 222; checkpoint B credited top n=2 + boundary-C seed (`.pdca/issue-91/rv3/stepB-boundary-C.md`) сверены на handover, tree clean
+- evidence root: `.pdca/issue-91/rv3/` (stepC- префиксы)
+- defect `env-wsl-vsock-accept4-110` сохраняется открытым для live remainder (fixes applied: 0)
+- remainders carried, не закрываются молча: F-B2-STAGE-05, F-A4-CIWIRE-04 (Linux CI wiring), F-A1-HASH-05, F-A2-STAGE-06, macOS live compile receipt absent, provider symbol-export gate (macOS B2 + Windows C3)
+- outcome: `credited local scope (CHECK r2 accepted; retrospective persisted; checkpoint seed step D; whole-goal G0 NOT met)`
+
+#### PLAN record
+
+`.pdca/issue-91/rv3/stepC-plan.md` — planner brief шага C дословно по существу: C1 staged-identity перед LoadLibrary в win_engine_loader (canonical pkglib + tracking membership fail-closed, bundled vector canonical/plpgsql registry без изменений), C2 provenance GetProcAddress/FreeLibrary только originating staged handle, C3 Windows symbol/link audit (вердикты sufficient/отдельный export gate/unbounded; реализация экспорта вне C), C4 authored fixture CI Windows test-only .dll + Windows ветка IntegrationTests, C5 ABI8 loader policy only, C6 supersession только staged case в Windows docs; stop STOP blocked условия brief'а сохранены дословно в файле плана.
+
+#### DO result
+
+Candidate step C готов для CHECK (DO report: `.pdca/issue-91/rv3/stepC-do-report.md`): C3 аудит (`stepC-symbol-audit.md`) — вердикт «нужен отдельный ограниченный export gate», существующие 13 экспортов недостаточны, bounded механизм назван remainder'ом за пределами scope шага C; C1/C2 `win_engine_loader.c/.h` staged-identity `LoadLibraryW` (canonical pkglib из runtime roots + tracking, bundled прежний путь, unstaged reject до загрузки) + provenance-handle `GetProcAddress`/`FreeLibrary` (bounded 16 слотов), roots через bridge `#ifdef _WIN32` вызов в `open_engine`, clear в `win_worker.c` release; fixture `build-windows.sh` authored + build-only CI step в `windows-port.yml` (live env activation отсутствует с явной причиной — export gate), authored Windows ветка `ConsumerExtensionLiveTests` compile-only. Runs: loader direct syntax rc=1 честно (нет PG/windows заголовков и mingw на Linux хосте), loader/worker synthesized-stub syntax rc=0 0 warnings, bridge win32 syntax rc=1 честно (`__declspec` host gcc), fixture bash-n rc=0 + host guard rc=1, YAML parse rc=0, build slnx rc=0 0/0, full unit 222/222 rc=0, integrity vs `5a7ab2eb` (mac/linux native + ABI + baseline diffs пусты, CRLF/LF классы OK) — логи `.pdca/issue-91/rv3/logs/` (index `stepC-run-index.json`). Live Windows загрузка не выполнялась и не заявляется (symbol gate); CHECK не запускался, verdict нет.
+
+#### CHECK record
+
+CHECK r1: C3/C5 met; C1/C2/C4/C6 unverified (findings F-C1-01, F-C2-01, F-C-PATH-01, F-C4-01, F-C6-01, F-C-EV-01, INT/PROC) — substance в пакете `.pdca/issue-91/rv3/stepC-check-packet.md` brief.
+EV actions round 1 completed (evidence-only, candidate frozen):
+- ACT-C1-SRC-01 completed — scout source observation pinned в `.pdca/issue-91/rv3/scout-observations-stepC.md` (gate order/canonicalization/direct-child/tracking/roots/bundled/three spellings + mismatch risks).
+- ACT-C2-SRC-02 completed — та же scout pin (16-slot provenance, GetProcAddress/FreeLibrary bound to originating handle).
+- ACT-C4-AUTH-03 completed — та же scout pin (build-windows.sh, windows-port.yml build-only, test bodies by name).
+- ACT-C6-DOC-04 completed — та же scout pin (docs per-file; staged-only supersession; no live claim).
+- ACT-C-SCOPE-05 completed — `.pdca/issue-91/rv3/stepC-ev-scope-receipt.md` + `logs/stepC-ev-unfiltered-diff.txt` (unfiltered recount, bridge hunk intact).
+- ACT-TESTBASE completed — `.pdca/issue-91/rv3/stepC-testbase-receipt.md` (method-body hashes vs 5a7ab2eb, src comment-only).
+F-C-EV-02 closed этой записью ACT: run-index v2 `.pdca/issue-91/rv3/logs/stepC-run-index-v2.json` (12 frozen + 4 EV entries, оригиналы не перезаписаны) + EV Progress rows выше (17:13:40Z/17:15:22Z).
+CHECK r2 accepted: C1–C6 met local scope (`stepC-check-report-r2.md`); closed F-C1-01/F-C2-01/F-C-PATH-01 (refuted, fail-closed residuals)/F-C4-01/F-C6-01/F-C-EV-01/F-C-EV-02; open remainders F-C-RISK-01, F-B2-STAGE-05, F-A4-CIWIRE-04, F-A1-HASH-05, F-A2-STAGE-06, macOS live compile receipt absent, defect env-wsl-vsock-accept4-110. Independence: reused checker ses_d61447835ffeDbaBKLg7mVkWkJ (minimax) / producer muse-ember effort unknown. No product defect.
+
+#### ACT record
+
+Step C credited (local scope, CHECK r2 accepted; whole-goal G0 NOT met): basis HEAD `5a7ab2eb` + diff по integrity receipt; credited = Windows staged-identity LoadLibrary (C1) + provenance GetProcAddress/FreeLibrary (C2) + symbol/link audit separate-bounded-export-gate verdict (C3) + authored fixture/tests compile-evidence (C4) + ABI 8 preserved (C5) + Windows docs staged supersession (C6). Retrospective reused checker получен и сохранён (`.pdca/issue-91/rv3/stepC-retrospective-report.md`); record завершён этим же обновлением статуса вместе с demoted Lessons learned и closure-событием Progress log. Booking credit C: вход basis top n=2 после B, step-C n=1; campaign credit фиксируется после коммитов ниже (product → status).
+Checkpoint: campaign `running`; disposition `open`; credited increment `N=1 r=3 step-C n=1` (вход booking N=1 r=3 step-C n=1; campaign credit после коммитов — credit фиксируется product-коммитом кандидата C поверх `5a7ab2e`, sha в Git state ниже; top-level n=2 база после accepted CHECK шага B); next-step seed = step D export/ABI gate (boundary `.pdca/issue-91/rv3/stepC-boundary-D.md`); resume point: booking шага D после credit-коммитов (D только после credit-коммитов). Remainders без молчаливого закрытия: F-C-RISK-01, F-B2-STAGE-05, F-A4-CIWIRE-04, F-A1-HASH-05, F-A2-STAGE-06, macOS live compile receipt absent, defect env-wsl-vsock-accept4-110, live/CI proof, symbol-export gate (step D). Top-level Lessons learned кампании: pending (финальная кампания не закрыта; per-step Scope A записан в demoted record шага C после retrospective).
+
+#### Lessons learned
+
+Retrospective report сохранён дословно: `.pdca/issue-91/rv3/stepC-retrospective-report.md` (reused checker ses_d61447835ffeDbaBKLg7mVkWkJ, minimax; packet `.pdca/issue-91/rv3/stepC-retrospective-packet.md`). Completion: отчёт получен, outcome шага C (credited local) сохранён без нового verdict retrospective'а; record завершён этим же обновлением статуса.
+
+- Worked: audit-first machine facts reusable (C3 первым артефактом, subjects pginline.h/win scripts шагом не тронуты — установлено EV scope receipt, вердикт применим в обоих раундах без перезапуска); failures recorded kept (loader direct rc1 нет заголовков/mingw, fixture guard rc1, bridge _WIN32 rc1 `__declspec`/нет winsock2 — checker разделяет not-compiled vs compiled-broken; synthesized stub rc0 только syntax, не SDK/семантика); EV round code-grade (digest-pinned unfiltered diff одну команду `git diff HEAD native/src` exit0 sha ee927e… дал checker'у код кандидата для C1/C2 вместо прозы, опроверг собственный F-C-EV-01 hunk header/body mismatch от blank-context filtering integrity log); scope isolation byte-level (mac/linux host_isolation diff EMPTY, ABI pins diff EMPTY, pginline.h/native-abi нетронуты, managed src comment-only, baseline tests diff EMPTY, ConsumerExtensionLiveTests per-method хэши: 10 идентичны + 1 ternary с сохранённой Linux `.so` + аддитивный Windows gated); fail-closed design observed (один LoadLibraryW после canonical+tracking, direct-child pkglib, cap 256K, provenance только originating, снята при нуле, bundled без изменений).
+- Did not: первый CHECK не мог верифицировать C1/C2/C4/C6 по прозе (тот же класс шагов A/B); в pack'е не было candidate-side native code view — audit raw = базовый loader, читался как кандидат; run index отстал от pack'а (F-C-EV-02, ACT записал v2); fidelity: отфильтрованный integrity diff уронил blank lines → ложный finding header/body mismatch и цену повторного доказательства; Windows compile не было нигде (loader/worker/bridge _WIN32; stub syntax ≠ SDK/семантика); authored CI scenario latent red (Windows incompatible исполняется, а не skip'ается, когда fixture unset; integration step бросает на nonzero exit — F-C-RISK-01 carried).
+- Uncertain: PG LOAD expansion реально приземляется в runtime/lib/postgresql на Windows (loader не использует backend pkglib_path для staged gate, upstream construction вне дерева); mingw/MSVC compile/behavior без evidence; root cause повтора no-native-compile (cross-compiler / push-unauthorized CI) — plausible, not established.
+- Differently: поставлять changed source в DO pack как семантику критерия по умолчанию — unfiltered digest-pinned diff с intact headers (одна команда, первый CHECK решающий, снимает blank-context дефект); применять аудит к кандидату через аргумент «subjects unchanged diff», а не предположение; расширять unified run index в том же действии, что артефакт (без lag и v2-repair); именовать platform compile receipt первоклассным DO deliverable (файл/toolchain/owner CI/expected); для authored CI scenario — явный skip/fail unset-gate контракт с кросс-проверкой распространения workflow до авторства; authored≠executed держать раздельными предложениями/артефактами/статусами.
+- Lessons: L1 форма evidence должна соответствовать критерию — семантика кода доказывается только кодом в pack'е, проза не evidence (рекуррентность 3 шага). L2 fidelity — первоклассный дефект pack'а: header/body mismatch, filtering, lag индекса. L3 toolchain-less platform compile/live receipt должен быть scoped CI deliverable с owner'ом, или его не существует (3 occurrences — системный ceiling кампании, settle once с owner'ом, не по шагам).
+- Limits: packet-only, новой верификации нет, продукт не тронут retrospective'ом; inference по PG LOAD landing/mingw compile/root cause рекуррентности помечена; whole-goal unmet, live remainders + D step outstanding, parent (campaign) pending.
+
+#### Revision history
+
+`none: r=3 сохранён для шага C (новый step в той же ревизии, evidence rv3)`
+
 ## Progress log
 
 2026-12-22T12:31:52Z | PLAN | r1 | n=0 | plan ready (terminal): goal cannot be measured under the available means | .pdca/issue-91/rv1/terminal-plan.md
@@ -337,3 +402,18 @@ Retrospective report сохранён дословно: `.pdca/issue-91/rv3/step
 2026-12-22T16:58:11Z | CHECK | r3 | n=1 | CHECK r2 accepted step B local scope (B1-B6 met; F-B1-01/F-B6-02/F-TESTBASE-03/F-EV-06 closed, F-A4-CIWIRE content closed, F-STOP-07 refuted; F-B2-STAGE-05/F-A4-CIWIRE-04/F-A1-HASH-05/F-A2-STAGE-06 open remainders; no product defect) | .pdca/issue-91/rv3/stepB-check-report-r2.md
 2026-12-22T16:58:11Z | ACT | r3 | n=1 | ACT packet prepared: step B credited local, checkpoint seed step C Windows, campaign running, record open pending retrospective (reused checker); credit commits separately after retrospective | .pdca/issue-91/rv3/stepB-retrospective-packet.md
 2026-12-22T17:00:19Z | ACT | r3 | n=1 | ACT closed: retrospective persisted, step B credited local scope N=1 r=3 step-B n=1, checkpoint seed step C, campaign running, whole-goal G0 NOT met | .pdca/issue-91/rv3/stepB-retrospective-report.md
+2026-12-22T17:03:41Z | PLAN | r3 | n=1 | plan ready (step C): booking step-C-windows-acceptance, N=1/r=3 сохранены, step-local n=1 на старте DO, top-level n=2 база после accepted CHECK шага B, Windows C1-C6, defect env-wsl открыт; handover HEAD 5a7ab2eb + checkpoint B сверены | .pdca/issue-91/rv3/stepC-plan.md
+2026-12-22T17:03:41Z | DO | r3 | n=1 | DO started (step C: C3 symbol audit → C1/C2 win_engine_loader staged acceptance+provenance → fixture wiring/tests → docs C6) | .pdca/issue-91/rv3/stepC-plan.md
+2026-12-22T17:09:38Z | DO | r3 | n=1 | candidate ready for CHECK: C3 audit verdict limited export gate needed; loader/worker stub syntax rc0 (direct rc1 honest, no mingw/PG headers; bridge win32 rc1 __declspec); build slnx exit0 0/0; full unit 222/222; integrity vs 5a7ab2eb mac/linux+ABI+baseline diffs empty; live Windows gated on provider symbol exports | .pdca/issue-91/rv3/stepC-do-report.md
+2026-12-22T17:10:06Z | DO | r3 | n=1 | CHECK packet packed (candidate mode, check.md verbatim + 14 overlay sections, end marker verified); candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/stepC-check-packet.md
+2026-12-22T17:13:40Z | DO | r3 | n=1 | ACT-C-SCOPE-05 completed (EV round 1, evidence only, counters unchanged): unfiltered native/src diff + per-file hunk classification receipt pinned; candidate frozen, identity unchanged, no reruns, no commits | .pdca/issue-91/rv3/stepC-ev-scope-receipt.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | ACT-C1-SRC-01 completed (EV round 1, evidence only, counters unchanged): scout source observation pinned (gate order/canonicalization/direct-child/tracking/roots/bundled/three spellings + mismatch risks); candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/scout-observations-stepC.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | ACT-C2 completed (EV round 1, evidence only, counters unchanged): provenance observation in same scout pin (16-slot map, GetProcAddress/FreeLibrary bound to originating handle, bundled rules unchanged) | .pdca/issue-91/rv3/scout-observations-stepC.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | ACT-C4 completed (EV round 1, evidence only, counters unchanged): fixture/build/workflow/test-body observation in same scout pin (build-windows.sh guard/link, windows-port.yml build-only step, no live env, test bodies by name) | .pdca/issue-91/rv3/scout-observations-stepC.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | ACT-C6 completed (EV round 1, evidence only, counters unchanged): Windows docs observation in same scout pin (per-file formulations, no live claim in changed lines) | .pdca/issue-91/rv3/scout-observations-stepC.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | ACT-TESTBASE completed (EV round 1, evidence only, counters unchanged): ConsumerExtensionLiveTests method-body hashes vs 5a7ab2eb (Linux/mac bodies identical except outsideExtension line, Windows additive), src comment-only; recheck packet r2 packed, candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/stepC-testbase-receipt.md
+2026-12-22T17:15:22Z | DO | r3 | n=1 | CHECK recheck packet r2 packed (candidate mode, check.md verbatim + 14 overlay sections, end marker verified; EV-round evidence embedded); candidate frozen, no reruns, no commits | .pdca/issue-91/rv3/stepC-check-packet-r2.md
+2026-12-22T17:20:38Z | CHECK | r3 | n=1 | CHECK r2 accepted step C local scope (C1-C6 met; F-C1-01/F-C2-01/F-C-PATH-01 refuted/F-C4-01/F-C6-01/F-C-EV-01 closed; F-C-EV-02 closed by ACT recording below, F-C-RISK-01 + carried remainders open; no product defect) | .pdca/issue-91/rv3/stepC-check-report-r2.md
+2026-12-22T17:20:38Z | ACT | r3 | n=1 | F-C-EV-02 closed by ACT recording (EV round 1, evidence only, counters unchanged): run-index v2 pinned (12 frozen + 4 EV entries, originals untouched) + EV Progress rows ACT-C1-SRC-01/ACT-C2-SRC-02/ACT-C4-AUTH-03/ACT-C6-DOC-04/ACT-C-SCOPE-05/ACT-TESTBASE verified present | .pdca/issue-91/rv3/logs/stepC-run-index-v2.json
+2026-12-22T17:20:38Z | ACT | r3 | n=1 | ACT packet prepared: step C credited local, checkpoint seed step D export/ABI gate, campaign running, record open pending retrospective (reused checker ses_d61447835ffeDbaBKLg7mVkWkJ); credit commits separately after retrospective | .pdca/issue-91/rv3/stepC-retrospective-packet.md
+2026-12-22T17:21:51Z | ACT | r3 | n=1 | ACT closed: retrospective persisted, step C credited local scope N=1 r=3 step-C n=1, checkpoint seed step D, campaign running, whole-goal G0 NOT met | .pdca/issue-91/rv3/stepC-retrospective-report.md
