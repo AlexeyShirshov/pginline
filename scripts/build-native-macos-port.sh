@@ -150,7 +150,11 @@ mkdir -p "$output/bridge"
 # Generate the bounded archive PG export fragment from the scoped archive
 # symbol dump; the 13 ABI symbols stay in exports.txt, never duplicated.
 nm -g "$output/libpglite-scoped.a" > "$output/provider-archive-symbols.log"
+# Intersect with the probe symtab: the archive dump also lists
+# hidden-visibility symbols (PL/pgSQL module internals) that ld will not
+# export from the dylib; the probe shows the link-level exportable set.
 python3 "$root/scripts/generate-provider-exports.py" --macho \
+    --intersect-with "$output/macho-exports.log" \
     "$output/bridge/pg-provider-exports.txt" "$output/provider-archive-symbols.log"
 LC_ALL=C sort -u "$platform/exports.txt" "$output/bridge/pg-provider-exports.txt" \
     > "$output/bridge/provider-exports.txt"

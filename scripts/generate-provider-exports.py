@@ -26,6 +26,18 @@ defined global text/data symbols from the scoped archive dump, minus
   not the PostgreSQL backend surface a consumer links against;
 - names that are not plain C identifiers (Mach-O ABI variants, labels).
 
+When `--intersect-with` dumps are given, the selection is additionally
+intersected with the defined external symbols of those dumps. The macOS
+build passes the probe executable's `nm -gU` dump: the archive dump also
+lists hidden-visibility symbols (the PL/pgSQL module objects are built
+with hidden visibility; only their PGDLLEXPORT entry points survive a
+link), which `ld` will not export from the provider dylib even when
+listed. The probe — force-linked from the same scoped archive — shows
+the link-level exportable surface, and intersecting with it makes the
+generated fragment match the linked provider exactly (live CI evidence:
+macos-port-evidence-osx-x64, run 51131524576: 67 hidden plpgsql symbols
+in the archive dump were absent from the dylib).
+
 Output is deduplicated and sorted, so repeated CI builds over the same
 pinned archive produce byte-identical fragments.
 """
@@ -58,6 +70,26 @@ def member_name(header):
     if match:
         return match.group(1)
     return Path(text).name
+
+
+def defined_names(dumps, macho):
+    """Defined external symbol names (no exclusions) from nm dumps."""
+    result = set()
+    for dump in dumps:
+        for line in dump.read_text(encoding="utf-8", errors="strict").splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and len(fields[-2]) == 1 and fields[-2].isalpha():
+                kind, name = fields[-2], fields[-1]
+            elif len(fields) == 1 and not fields[0].endswith(":"):
+                kind, name = "T", fields[0]
+            else:
+                continue
+            if kind not in DEFINED_TYPES:
+                continue
+            if macho and name.startswith("_"):
+                name = name[1:]
+            result.add(name)
+    return result
 
 
 def selected(dumps, macho):
@@ -101,11 +133,16 @@ def main():
                         help="Output format (default: macho-list with --macho, def otherwise)")
     parser.add_argument("--min-symbols", type=int, default=100,
                         help="Fail below this many selected symbols (default: 100)")
+    parser.add_argument("--intersect-with", type=Path, action="append", default=[],
+                        help="nm dump(s) whose defined external symbols bound the selection "
+                             "(link-level exportable surface, e.g. the probe executable symtab)")
     parser.add_argument("destination", type=Path)
     parser.add_argument("inputs", nargs="+", type=Path,
                         help="nm dump text file(s) of the scoped provider archive")
     args = parser.parse_args()
     names = selected(args.inputs, args.macho)
+    if args.intersect_with:
+        names &= defined_names(args.intersect_with, args.macho)
     if len(names) < args.min_symbols:
         raise SystemExit(f"Provider PG export set implausibly small: {len(names)} symbols")
     fmt = args.format or ("macho-list" if args.macho else "def")
