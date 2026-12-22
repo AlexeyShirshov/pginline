@@ -4,10 +4,10 @@
 
 - task: `issue-88` · form: `incremental` (resume после терминального r1 PLAN→ACT; только S1 открыт, S2–S4 — remainder по boundary после CHECK) · specialized skill: `pdca-dotnet` (user-named constraint; наследует `pdca-coder`, проектный оверлей `.opencode/skills/dotnet-pdca-overlay/SKILL.md`)
 - mode: `autonomous`
-- cycle: `N=1` · revision: `r=2` · attempt: `n=1` (S1 DO — попытка 1; на входе resume credited n=0)
-- scope: только #88 (independent sessions вместо одной shared session per process); текущий шаг S1 — knowledge only (топология), продукт не менять · status path: `.pdca/status/issue-88.md` · evidence_root: `.pdca/issue-88/rv1/` (r1 история), `.pdca/issue-88/rv2/` (S1)
+- cycle: `N=1` · revision: `r=2` · attempt: `n=2` (ACT credit applied after product commit `4a7c1b72d61af3f9be5ebe6b31ddba2f299700c1`; S2 DO был n=1 — обоснование в Checkpoint/demoted ACT record; S1 история сохранена)
+- scope: только #88 (independent sessions вместо одной shared session per process); текущий шаг S2 — construction-route decision + internal handle plumbing, default single-session сохранно · status path: `.pdca/status/issue-88.md` · evidence_root: `.pdca/issue-88/rv1/` (r1 история), `.pdca/issue-88/rv2/` (S1 + S2; выбор S2 зафиксирован: те же `rv2/`, новые артефакты с префиксом `step2-`, логи в `rv2/step2-logs/`, S1 файлы не перезаписываются)
 - goal: `Callers can obtain independent sessions (isolated transaction state per session) on the same engine/process, so concurrent consumers do not implicitly share a transaction.` — §Original task (campaign) и demoted PLAN record шага являются авторитетными
-- phase: `ACT` · record: `open` (campaign running; demoted step S1 ACT record `completed` ниже) · outcome: `pending` (whole-goal не заявляется; шаг S1 credited по CHECK и retrospective записан; r1-исход `goal cannot be measured under the available means` сохранён как история ниже и не переписывается)
+- phase: `ACT` · record: `open` (campaign running; demoted step S2 ACT record `completed` ниже — retrospective получен, product commit сделан этим writer'ом, status commit этим же обновлением; S3 открывается только после status commit свежим executor handover) · outcome: `pending` (whole-goal не заявляется; шаги S1 и S2 credited по CHECK; r1-исход `goal cannot be measured under the available means` сохранён как история ниже и не переписывается)
 - source: GitHub issue #88 (`gh issue view 88`, exit 0); PLAN re-entry `ses_d62bafda3ffeaUdBfJONWa9tzN`; probe F1–F3 executor `ses_d62ba56c4ffeMzYGl6O3RuE3P1`; S1 CHECK accepted + planner boundary S2 (refs в Checkpoint) · context refs: `.pdca/issue-88/rv1/plan-report.md`, `.pdca/issue-88/rv1/probe-report.md`, `.pdca/issue-88/rv1/retrospective-packet.md`, `.pdca/issue-88/rv2/check-report-s1.md`, `.pdca/issue-88/rv2/boundary-s2.md`, `.pdca/issue-88/rv2/retrospective-packet-s1.md`
 - criteria: supplied Expected из #88 (см. §Original task дословно) — точный текст и терминальное обоснование в §PLAN record `r1` (source: `.pdca/issue-88/rv1/plan-report.md`), здесь не пересказывается
 
@@ -160,9 +160,9 @@ Status: running
 Form: incremental   Overlay: pdca-dotnet
 Goal: supplied Expected из #88 (см. ## Original task дословно) — independent sessions на том же engine/process без implicit разделяемой транзакции
 Global acceptance: supplied Expected #88 без изменений; локальная приёмка шага не является whole-goal приёмкой
-Steps: step-1-topology-decision → basis: r1 terminal PLAN→ACT без candidate/baseline → credited: knowledge topology-decision (capability pinned стека отсутствует, handle→backend-context топология в границах) → verdict: CHECK accepted S1-C1..C5 met → evidence: `.pdca/issue-88/rv2/topology-decision.md`, `.pdca/issue-88/rv2/check-report-s1.md`
-Current step: step-1-topology-decision (ACT closed)   Phase: ACT   Cycle: N=1   Plan revision: r=2   Attempt: n=1/3
-Checkpoint: accepted basis — S1 knowledge credited, ACT S1 closed с retrospective (`ses_d620b97e9ffe5UhcZrRDzeKXvG`, demoted Lessons ниже); HEAD до closure-коммита `78daf8e0e4bff01031b9aa4abb6f45837c297c1f`, product diff пуст кроме статуса; counters N=1/r=2/n=1 unchanged, defect none; disposition: open; resume point — S2 DO после status-only коммита этого ACT (knowledge artifact evidence не версионируется); next-step seed — S2 brief из boundary (`.pdca/issue-88/rv2/boundary-s2.md`: construction-route decision + handle plumbing internal, no fake sessions, no new public surface S2)
+Steps: step-1-topology-decision → basis: r1 terminal PLAN→ACT без candidate/baseline → credited: knowledge topology-decision (capability pinned стека отсутствует, handle→backend-context топология в границах) → verdict: CHECK accepted S1-C1..C5 met → evidence: `.pdca/issue-88/rv2/topology-decision.md`, `.pdca/issue-88/rv2/check-report-s1.md`; step-2-construction-route-handle-plumbing → basis: S1 credited → credited: route decision (R1 spawned postmaster viable unix) + internal handle plumbing ABI9, basis unit 203→227 green → verdict: CHECK r2 accepted S2-C1..C6 → evidence: `.pdca/issue-88/rv2/step2-route-decision.md`, `.pdca/issue-88/rv2/step2-check-report-r2.md`, `.pdca/issue-88/rv2/step2-ev-c5-receipt.md`; ACT S2 open (retrospective + коммиты кредита pending)
+Current step: step-2-construction-route-handle-plumbing (ACT closed)   Phase: ACT   Cycle: N=1   Plan revision: r=2   Attempt: n=2/3 (ACT credit applied)
+Checkpoint: accepted basis — S1 knowledge credited (ACT closed, retrospective `ses_d620b97e9ffe5UhcZrRDzeKXvG`) + S2 credited: CHECK r2 accepted S2-C1..C6 (`.pdca/issue-88/rv2/step2-check-report-r2.md`), basis вырос 203→227 зелёных unit (full-2 exit0, class-2 24/24); product commit `4a7c1b72d61af3f9be5ebe6b31ddba2f299700c1` поверх `2bed85478c38bf19c12e06c92d7d7d4acc720f1d` (22 tracked +126/−78 без статуса +2 новых файла = 24 файла в коммите); counters: вход ACT N=1/r=2/n=1 — booking ACT применён: credit `n→2` после product commit (incremental §Step and counters: N/r сохраняются через шаги, outgoing attempt фиксируется до продвижения; planner booking boundary S3); defect none; retrospective reused checker `ses_d61fe203bffeA8RUyCnJgiZ406` получен, demoted Lessons записан; disposition: open; resume point — S3 DO свежим executor после status commit этого ACT (handover idle); next-step seed — S3 brief (`.pdca/issue-88/rv2/step2-boundary-s3.md`: spawn/supervision prototype unix RID + staging identity `bin/postgres`, no public surface, no transport yet, win gated, ABI9)
 Accepted knowledge: pinned PG17.5/pglite даёт один `--single` backend (scope: текущий bridge; условия: статически по репозиторным источникам, vendored upstream отсутствует; limits: live/native-компиляция не заявлялась) → superseded: нет (r1 исход сохранён историей)
 Blockers: live measurability на хосте glibc 2.35 без маршрута ≥2.39 (runtime-доказательства S2+ — CI remainder); construction route S2 не доказан (boundary предмет S2-C6)
 Lessons learned (campaign): `pending` — финальный campaign-level retrospective при завершении кампании; r1 retrospective выше сохранён как история цикла, не переписывается
@@ -252,6 +252,99 @@ Limits: packet reported substance only artifacts не открывались che
 
 Pointer: shared campaign log `## Progress log` (последний раздел этого файла). Step `step-1-topology-decision`, `N=1`, `r=2`, `n=1`.
 
+### Step step-2-construction-route-handle-plumbing
+
+#### Current state
+
+- task: `issue-88` · form: `incremental` · specialized skill: `pdca-dotnet`
+- mode: `autonomous`
+- cycle: `N=1` · revision: `r=2` · attempt: `n=1` DO шага S2 (ACT credit применён: текущий credited счётчик кампании `n=2` после product commit `4a7c1b7…` — см. Checkpoint)
+- scope: S2 — construction-route decision + internal handle plumbing по инвентарю S1 (S2-C1..C6), без public session surface, без live-обещаний · status path: `.pdca/status/issue-88.md` · evidence_root: `.pdca/issue-88/rv2/` (выбор S2: префикс `step2-`, логи `step2-logs/`; S1 артефакты там же не перезаписываются)
+- goal: decision-grade выбор маршрута конструкции backend-контекстов + handle уже в ABI/managed interop при сохранении default single-session — demoted §PLAN record и campaign §Original task авторитетны
+- phase: `ACT` · record: `completed` · outcome: `pending` (S2 credited; ACT шага закрыт retrospective ниже + product commit, status commit этим же обновлением)
+- source: S1 credited + boundary S2 (`.pdca/issue-88/rv2/boundary-s2.md`); S2 brief дословно закреплён в `.pdca/issue-88/rv2/step2-plan.md` (planner `ses_d62bafda3ffeaUdBfJONWa9tzN`) · context refs: `.pdca/issue-88/rv2/topology-decision.md`, `.pdca/issue-88/rv2/check-report-s1.md`, `.pdca/issue-88/rv2/step2-plan.md`
+- criteria: S2-C1..S2-C6 дословно в pinned плане (source: `.pdca/issue-88/rv2/step2-plan.md`), здесь не пересказываются
+- booking обоснование: `pdca-incremental` §Step and counters — Step это identity, не N; N меняется только в ACT, поэтому кампания остаётся `N=1`; план S2 выдан boundary-решением внутри того же контрактного `rv2` без смены критериев/обязательных строк, поэтому `r=2` сохранён (base §State machine: r растёт только при substantive смене результата/критериев внутри исходной задачи); attempt `n=1` — первая DO-попытка именно этого шага по base («iteration starts at 1 for PLAN(r) → DO»), история S1 `n=1` не переписывается и не суммируется; defect history `none` перенесена без сброса; handover проверен до записи: HEAD `2bed85478c38bf19c12e06c92d7d7d4acc720f1d`, checkpoint S1 credited, step S1 ACT `completed`
+
+#### Original task
+
+Exact reference: campaign `## Original task` в этом файле (единственная verbatim-копия для кампании).
+
+#### PLAN record
+
+##### r2
+
+Exact reference (complete supplied S2 plan pinned unchanged): `.pdca/issue-88/rv2/step2-plan.md` — planner `ses_d62bafda3ffeaUdBfJONWa9tzN` (boundary после S1 CHECK). Booking: N=1, r=2, S2 DO attempt n=1; defect none.
+
+#### Approval record
+
+`not applicable: autonomous mode`
+
+#### DO result
+
+`candidate complete, awaiting CHECK` (без verdict) — кандидат: route decision + internal handle plumbing + ABI v9 sync, default single-session сохранно, public session surface не введён. Артефакты: `.pdca/issue-88/rv2/step2-route-decision.md` (вердикты маршрутов R1 viable-for-construction unix / R1b,R2,R3,R4 rejected / R5 win undecidable / R6 none + bounded construction plan), `.pdca/issue-88/rv2/step2-integrity.md` (changed sets + sha256 vs HEAD `2bed854…`, baseline unit tracked неизменны). Прогоны (логи в `.pdca/issue-88/rv2/step2-logs/`): build-1/2 exit1 (IL2026 в новом тесте, исправлено, логи сохранены) → build-3 exit0 (0 warn/0 err); class-1 exit1 21/24 (2 дефекта теста) → class-2 exit0 24/24 + TRX `step2-sessionhandle-2.trx` + digest `step2-sessionhandle-digest.txt`; full-1 exit5 (`dotnet test` handshake без trx-расширения, 0 выполнено — не green) → full-2 exit0 227/227 (203+24) + TRX `step2-full.trx` + digest. Native compile probe `step2-native-compile-1.log`: syntax-only bridge+abi_smoke exit0 реально; `cancel.c` TU CI-pending (нет configure-generated `pg_config.h`/`postgres.h` локально); live/restaging не заявляются (CI remainder).
+
+#### CHECK record
+
+Accepted (complete supplied CHECK r2 substance pinned unchanged): `.pdca/issue-88/rv2/step2-check-report-r2.md` — S2-C1..C6 met (r1: C5(iv)(v) unverified F-S2-3, закрыто EV round: API diff 0/0/0, guards 49 unchanged); findings F-S2-1 closed, F-S2-2 closed/informational, F-S2-3 refuted, F-S2-4 unchanged CI-pending (cancel TU/restaging/win), F-S2-5 refuted, F-S2-6 minor EV-1 provenance non-load-bearing; no product defect. Reused checker `ses_d61fe203bffeA8RUyCnJgiZ406` (minimax); producer `opencode-go/muse-ember-1.1` effort unknown. Packets: `.pdca/issue-88/rv2/step2-check-packet.md` (r1), `.pdca/issue-88/rv2/step2-check-packet-r2.md` (recheck).
+
+#### ACT record
+
+`completed` — S2 credited по CHECK r2 (route verdicts R1 viable unix spawned postmaster, остальные rejected/undecidable/none; handle plumbing 8+5 ABI9; baseline 203→227 green; EV guards/API met). Retrospective reused checker `ses_d61fe203bffeA8RUyCnJgiZ406` получен и записан в demoted Lessons ниже этим же обновлением; verification-before-completion на accepted snapshot выполнен (HEAD/diff identity + receipts exist, `step2-logs/step2-closure-verification.log`). Коммиты кредита отдельно: product `4a7c1b72d61af3f9be5ebe6b31ddba2f299700c1` (`issue-88: session handle plumbing and ABI9 (step S2)`, 24 файла без статуса) сделан до этой записи; этой записью коммитится только этот status-файл (`issue-88: ACT S2 closed — checkpoint S3 (status)`; хэш status-коммита в файл не вписывается, сообщается драйверу из git log). Booking ACT применён: вход N=1/r=2/n=1, credit `n→2` после product commit по planner boundary + incremental §Step and counters (N/r сохраняются, outgoing записан до продвижения); defect none. Boundary S3: `.pdca/issue-88/rv2/step2-boundary-s3.md`; S3 открывается только после status commit свежим executor handover (исходящий writer idle после коммитов).
+
+#### Lessons learned
+
+Complete original persisted verbatim at `.pdca/issue-88/rv2/step2-retrospective-report.md` (reused checker `ses_d61fe203bffeA8RUyCnJgiZ406`, read back) and recorded here unchanged:
+
+````text
+Worked: decision artifact checkable without rerun per-route verdicts +7 answers file:line search receipts preserved (S1 F-1 lesson applied); CI-pending boundary honest (cancel.c never compiled not PASS, live/restaging/win not claimed, whole-goal unmet preserved); intermediate failures preserved diagnosable (build1/2 IL2026, class1 3failed, full1 exit5 0ran not green, EV baseline NETSDK1241/dump CS1061) green successors bound same candidate; unit complete identity-bound (class24/24 TRX+digest full227 baseline0modified integrity sha per file); EV genuinely evidence-only diff identical arithmetic candidate frozen runs not re-executed no attempt; EV-2 git diff decisive cheap (49 guards unchanged HEAD-ONLY0 gate order + foreign cancel unpublished); loop correctly scoped r1 withheld exactly C5iv/v else accepted.
+Did not: preservation asserted not shown (narrative PgInline/CommandControl changed files — true but author restatement, single cause extra round); preservation check silently weakened by IL2026 (GetExportedTypes→Type.GetType visible only build argv diff, unstated artifact); EV-1 scratch reconstruction unpreserved recipe (archive missing Directory.Build.props fixes, candidate dump path not log, comparator overloads collapse — corroborating only); new test first red self-authored oracle (frame10 vs13 baseline wire oracle existed); native no-silent-fallback partial (3/8 bridge sites + cancel early return quoted, 5 sites+cancel TU unexecuted CI residual now F-S2-4 declared); loop avoidable inference (diff receipt in first artifact would save round, still worth no attempt).
+Differently: diff-level receipt default for preservation criteria on changed files (git diff HEAD + exported dumps both trees); state check reduction before→after paired stronger machine check; prefer in-tree evidence, scratch recipe preserved or corroborating only; derive expected from unchanged baseline artifact not hand fixture; exhaustive per-site validation listing 8 bridge+cancel in construction step.
+Lessons: 1 preservation claim on changed files evidence only from diff. 2 weakened check recorded reduction+pairing. 3 in-tree evidence > scratch reconstruction provenance carried finding.
+Limits: no new verification products untouched; EV-no-change inference diffstat arithmetic per-file sha not regenerated EV; EV-1 HEAD exactness unprovable verdict rests EV-2+inventory; loop cost dispatch-count not wallclock; campaign goal unmet live/full-build/cancel/restaging/win/pgl_shmget carried S3 CI-pending not S2 defects; step-scoped campaign pending.
+````
+
+#### Revision history
+
+`none для шага S2 на booking` — r=2 унаследован от кампании без смены критериев (см. booking обоснование выше)
+
+#### Defect history
+
+`none` (унаследовано от кампании; новых дефектов S2 не зафиксировано)
+
+#### Changed files
+
+- `.pdca/issue-88/rv2/step2-plan.md` → S2 brief закреплён дословно
+- `.pdca/status/issue-88.md` → booking S2 + DO result (demoted step record, N=1 r=2 n=1 шага)
+- `src/PgInline/Interop/SessionHandle.cs` → новый internal handle-тип (default=0, reject nonzero)
+- `src/PgInline/Interop/NativeMethods.cs` → `sessionHandle` первым параметром у 8 функций
+- `src/PgInline/Interop/CommandControl.cs`, `CopyTransfer.cs` → handle в cancel-путях, reject до native
+- `src/PgInline/Engine/PgInline.cs`, `PgInline.Copy.cs` → default session field, валидация+проброс на всех callsites
+- `src/PgInline/Bootstrap/RuntimePackage.cs` → Abi 8→9
+- `native/include/pginline.h` → ABI 9u, `pginline_session_handle`, 8 сигнатур
+- `native/src/postgres_bridge.c`, `native/src/cancel.c` → валидация handle в телах
+- `docs/native-abi.md` → ABI v9 раздел (handle default-only, restaging CI remainder)
+- `tests/PgInline.Tests/Interop/SessionHandleTests.cs` → новый unit класс (24 кейса); baseline файлы не тронуты
+- `tests/PgInline.Smoke/*`, `MacOSSmoke`, `WindowsSmoke`, `PackageConsumer` → abi-probe пины 9
+- `tests/native/abi_smoke.c`, `tests/native/windows/failure_probe.c` → механический default handle во всех вызовах
+- `scripts/*` (manifest-генераторы, verify, macos echo) → abi 9
+- Evidence: `.pdca/issue-88/rv2/step2-route-decision.md`, `step2-integrity.md`, `step2-logs/*` (build/class/full/native-compile/search receipts)
+- `.pdca/issue-88/rv2/step2-check-packet.md`, `step2-check-packet-r2.md` → CHECK packets r1/recheck по handoff.md
+- `.pdca/issue-88/rv2/step2-ev-c5-receipt.md` → EV round1 receipt (API dumps, guard diff, quotes)
+- `.pdca/issue-88/rv2/step2-check-report-r2.md` → CHECK r2 substance закреплён дословно
+- `.pdca/issue-88/rv2/step2-boundary-s3.md` → planner boundary S3 закреплён дословно
+- `.pdca/issue-88/rv2/step2-retrospective-packet.md` → retrospective packet шага S2 для reused checker
+- `.pdca/issue-88/rv2/step2-retrospective-report.md` → retrospective шага S2 закреплён дословно и записан в demoted Lessons learned
+- `.pdca/issue-88/rv2/step2-logs/step2-closure-verification.log` → verification перед коммитами (HEAD/diff identity, receipts exist)
+
+#### Git state
+
+`status path: .pdca/status/issue-88.md — modified this cycle · tracked (product commit 4a7c1b72d61af3f9be5ebe6b31ddba2f299700c1 поверх 2bed85478c38bf19c12e06c92d7d7d4acc720f1d на work/0.1.12-issue-88-independent-sessions)` — коммиты кредита отдельно: product сделан (24 файла без статуса), этим обновлением коммитится только этот status-файл (хэш в файл не вписывается, сообщается драйверу из git log); остальной `.pdca` evidence не стейджится, push/merge/PR не выполняются; credit booking `n→2` применён после product commit (обоснование в ACT record/Checkpoint)
+
+#### Progress log
+
+Pointer: shared campaign log `## Progress log` (последний раздел этого файла). Step `step-2-construction-route-handle-plumbing`, `N=1`, `r=2`, `n=1`.
+
 ## Progress log
 
 2026-12-22T10:24:28Z | PLAN | r1 | n=0 | терминальный исход PLAN→ACT: goal cannot be measured under the available means; ready-контракт не выдан, DO/CHECK не открыты | .pdca/issue-88/rv1/plan-report.md
@@ -266,3 +359,11 @@ Pointer: shared campaign log `## Progress log` (последний раздел 
 2026-12-22T13:36:04Z | CHECK | r2 | n=1 | step-1-topology-decision accepted by checker (S1-C1..C5 met; minor F-1..F-3 non-blocking); planner boundary открыл S2 brief | .pdca/issue-88/rv2/check-report-s1.md
 2026-12-22T13:36:04Z | ACT | r2 | n=1 | S1 credited (knowledge), campaign running, checkpoint записан; ACT шага open до retrospective reused checker, packet подготовлен | .pdca/issue-88/rv2/retrospective-packet-s1.md
 2026-12-22T13:36:56Z | ACT | r2 | n=1 | retrospective reused checker получен и закреплён дословно; demoted Lessons записан, ACT S1 completed, counters unchanged | .pdca/issue-88/rv2/retrospective-s1-report.md
+2026-12-22T13:38:42Z | PLAN | r2 | n=1 | step-2-construction-route-handle-plumbing: план S2 закреплён дословно (S2-C1..C6), handover HEAD 2bed854 совпал, evidence_root rv2/ с step2- префиксом | .pdca/issue-88/rv2/step2-plan.md
+2026-12-22T13:38:42Z | DO | r2 | n=1 | DO started: S2 route research + handle plumbing + ABI v9 sync; booking N=1 r=2 n=1 шага, defect none | .pdca/status/issue-88.md
+2026-12-22T13:46:22Z | DO | r2 | n=1 | candidate complete, awaiting CHECK: route-decision + handle plumbing ABI9; build3 exit0, class2 24/24, full2 227/227, native syntax bridge/abi_smoke exit0 (cancel.c CI-pending); counters unchanged | .pdca/issue-88/rv2/step2-route-decision.md
+2026-12-22T13:47:07Z | DO | r2 | n=1 | CHECK packet S2 prepared (check.md verbatim + 14 overlay sections, candidate mode; candidate frozen, product unchanged) | .pdca/issue-88/rv2/step2-check-packet.md
+2026-12-22T13:51:53Z | DO | r2 | n=1 | EV round1 evidence-only (S2-C5 iv/v): API surface HEAD vs candidate diff 0/0/0, guard hunks unchanged, quotes; candidate frozen, attempt unspent, counters unchanged | .pdca/issue-88/rv2/step2-ev-c5-receipt.md
+2026-12-22T13:52:34Z | DO | r2 | n=1 | recheck packet r2 prepared (check.md verbatim + 14 overlay sections, candidate mode recheck; reused checker ses_d61fe203bffeA8RUyCnJgiZ406; candidate frozen) | .pdca/issue-88/rv2/step2-check-packet-r2.md
+2026-12-22T13:56:13Z | ACT | r2 | n=1 | S2 credited (CHECK r2 accepted C1..C6), checkpoint записан, ACT S2 open до retrospective reused checker; booking credit n→2 после коммитов кредита; boundary S3 закреплён, S3 не открыт | .pdca/issue-88/rv2/step2-check-report-r2.md
+2026-12-22T13:57:27Z | ACT | r2 | n=2 | ACT S2 completed: retrospective записан, product commit 4a7c1b7, credit n→2 применён; status commit этим обновлением, S3 после него свежим handover | .pdca/issue-88/rv2/step2-retrospective-report.md
