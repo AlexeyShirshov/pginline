@@ -92,6 +92,18 @@ echo "PASS: linux-native-regular-stdout"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
 "$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
 
+# Issue #91 Linux CI wiring (F-A4-CIWIRE-04): build the test-only consumer
+# extension fixture against the pinned headers of this same source build,
+# linked against the staged provider, and point the integration tests at
+# it. Without it ConsumerExtensionLiveTests fail closed on the unset
+# PGINLINE_CONSUMER_FIXTURE_DIR (CI run 51127183776, linux-arm64).
+consumer_fixture="$fixture/consumer-fixture"
+bash "$root/tests/native/consumer_fixture/build-linux.sh" \
+    "$build/pglite-rs/native/out/build/src/include" \
+    "$build/pglite-rs/postgres-pglite/src/include" \
+    "$build/bridge" "$consumer_fixture"
+export PGINLINE_CONSUMER_FIXTURE_DIR="$consumer_fixture"
+
 dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
 echo "PASS: integration-tests"
 

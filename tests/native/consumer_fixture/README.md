@@ -33,12 +33,17 @@ gcc -shared -Wl,-z,defs -Wl,-Bsymbolic -o consumer_fixture.so \
 readelf -d consumer_fixture.so | grep -q 'Shared library: \[libpginline.so\]'
 ```
 
-CI places the three artifacts (`consumer_fixture.so`,
-`consumer_fixture.control`, `consumer_fixture--1.0.sql`) in one directory
+`scripts/smoke-linux.sh` builds the fixture with the authored script
+`build-linux.sh` (same recipe as above) right before the integration-test
+step, places the three artifacts (`consumer_fixture.so`,
+`consumer_fixture.control`, `consumer_fixture--1.0.sql`) in one directory,
 and points the integration tests at it with `PGINLINE_CONSUMER_FIXTURE_DIR`.
 The tests stage them through `PgConsumerExtensionSet` (hash-pinned),
 `CREATE EXTENSION consumer_fixture`, call the function, dispose/reopen
 with state preserved, and assert unstaged `LOAD` forms are rejected.
+Without that wiring the Linux tests fail closed on the unset variable
+(CI run 51127183776, linux-arm64) — that failure is what closed the
+step-A Linux CI wiring remainder (F-A4-CIWIRE-04).
 
 ## macOS build (step B, test-only .dylib)
 
@@ -67,7 +72,8 @@ macOS integration tests skip with this explicit reason while the
 variable is unset.
 
 The Linux CI wiring remainder (step A, F-A4-CIWIRE-04) is separate and
-is not closed by this macOS build step.
+is closed by the `build-linux.sh` wiring in `scripts/smoke-linux.sh`, not
+by this macOS build step.
 
 ## Windows build (step C, test-only .dll)
 
@@ -98,7 +104,8 @@ Windows integration tests skip with this explicit reason while the
 variable is unset.
 
 The Linux CI wiring remainder (step A, F-A4-CIWIRE-04) is separate and
-is not closed by this Windows build step either.
+is closed by the `build-linux.sh` wiring in `scripts/smoke-linux.sh`, not
+by this Windows build step either.
 
 ## Status
 
