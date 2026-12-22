@@ -18,27 +18,42 @@ public sealed class ReopenSameDirCollection;
 [Collection("ReopenSameDir")]
 public sealed class ReopenSameDirTests
 {
+    // TEMPORARY diagnostic markers (issue #87 osx-x64 segfault isolation):
+    // appended to a plain file so the last completed step survives a native
+    // crash; removed once the faulting close is identified.
+    private static void Mark(string label)
+    {
+        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "pginline-reopen-markers.log"), label + "\n"); }
+        catch { }
+    }
+
     [Fact]
     public void Dispose_ThenOpenSameDir_ReadsCommittedMarker()
     {
         var dataDirectory = NewDataDirectory();
         try
         {
+            Mark("t1-before-open1");
             using (var engine = Engine.Open(dataDirectory))
             {
+                Mark("t1-after-open1");
                 engine.Execute("CREATE TABLE reopen_marker (id int PRIMARY KEY, note text)");
                 Assert.Equal(1, engine.ExecuteNonQuery(
                     "INSERT INTO reopen_marker VALUES ($1, $2)",
                     PgParameter.Int32(87), PgParameter.Text("committed-before-dispose")));
             }
+            Mark("t1-after-dispose1");
 
+            Mark("t1-before-open2");
             using (var reopened = Engine.Open(dataDirectory))
             {
+                Mark("t1-after-open2");
                 // At most one engine may be active: a concurrent open is refused.
                 Assert.Throws<InvalidOperationException>(() => Engine.Open(dataDirectory));
                 Assert.Equal("committed-before-dispose",
                     reopened.Scalar<string>("SELECT note FROM reopen_marker WHERE id = 87"));
             }
+            Mark("t1-after-dispose2");
         }
         finally { DeleteTree(dataDirectory); }
     }
