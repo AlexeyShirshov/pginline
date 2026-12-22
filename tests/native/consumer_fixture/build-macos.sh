@@ -31,9 +31,16 @@ clang -dynamiclib \
 cp "$here/consumer_fixture.control" "$here/consumer_fixture--1.0.sql" "$out/"
 # The backend reference must be bound to the provider at link time, not
 # left undefined for dyld to fail on (the former dynamic_lookup build).
-nm -u "$out/consumer_fixture.dylib" | tee "$out/consumer-fixture-undefined.log"
-if grep -q "cstring_to_text" "$out/consumer-fixture-undefined.log"; then
-    echo "consumer_fixture.dylib leaves cstring_to_text undefined against the provider" >&2; exit 1
+# Plain `nm -u` lists two-level undefined symbols too (they are still
+# recorded as undefined, bound to a library ordinal), so require the
+# Mach-O binding form instead: with `-m`, nm annotates the origin library,
+# e.g. `_cstring_to_text (undefined) external (from libpginline)`. The
+# former check failed on every correctly linked fixture (live CI evidence:
+# macOS foundation osx-x64 run 51140477865 — LINK succeeded, then the grep
+# matched the bound symbol and the script exited 1).
+nm -u -m "$out/consumer_fixture.dylib" | tee "$out/consumer-fixture-undefined.log"
+if ! grep -Eq "cstring_to_text.*\(from libpginline" "$out/consumer-fixture-undefined.log"; then
+    echo "consumer_fixture.dylib does not bind cstring_to_text to the provider libpginline" >&2; exit 1
 fi
 otool -L "$out/consumer_fixture.dylib" | tee "$out/consumer-fixture-dependencies.log"
 grep -q "libpginline.dylib" "$out/consumer-fixture-dependencies.log"
