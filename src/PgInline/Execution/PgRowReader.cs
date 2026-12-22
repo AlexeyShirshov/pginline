@@ -8,18 +8,16 @@ using PgInline.Interop;
 namespace PgInline;
 
 /// <summary>Sequential, one-row-at-a-time reader. The native producer is
-/// backpressured by bounded buffers; an individual row is materialized in
-/// managed memory. No other session command can run until the reader ends.</summary>
+/// backpressured by bounded buffers; the buffered row path materializes an
+/// individual row in managed memory, while field streaming delivers one
+/// field's portions without materializing the row. No other session command
+/// can run until the reader ends.</summary>
 public sealed class PgRowReader : IDisposable, IAsyncDisposable
 {
-    private readonly PgInline _owner;
-    private readonly Channel<byte[]> _channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
-    {
-        SingleReader = true,
-        SingleWriter = true,
-        FullMode = BoundedChannelFullMode.Wait,
-        AllowSynchronousContinuations = false
-    });
+    private const int MaxTransportChunkSize = 64 * 1024;
+
+    private readonly PgInline? _owner;
+    private readonly Channel<byte[]> _channel;
     private readonly TaskCompletionSource<Exception?> _producer = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _readGate = new(1, 1);
     private readonly object _lifetimeGate = new();
@@ -32,14 +30,37 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private int _chunkOffset;
     private string?[]? _row;
     private bool _hasResult, _resultEnded, _finished, _disposed;
+    private readonly byte[] _fieldCount = new byte[2];
+    private readonly byte[] _fieldSize = new byte[4];
+    private bool _streamingRow, _fieldEndPending;
+    private int _streamNextField, _streamCurrentField = -1, _streamFieldRemaining, _streamRowRemaining;
 
     internal PgRowReader(PgInline owner, CancellationToken token)
+        : this(owner, CreateTransportChannel(), token)
+    {
+    }
+
+    // Internal seam for managed-boundary unit tests without an engine: the
+    // owner is null (release then skips the reservation) and the caller feeds
+    // the transport channel directly and completes it via CompleteProducer.
+    internal PgRowReader(PgInline? owner, Channel<byte[]> transport, CancellationToken token)
     {
         _owner = owner;
+        _channel = transport;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         _token = _cancellation.Token;
         _discardToken = _discard.Token;
     }
+
+    private static Channel<byte[]> CreateTransportChannel() => Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
+    {
+        SingleReader = true,
+        SingleWriter = true,
+        FullMode = BoundedChannelFullMode.Wait,
+        AllowSynchronousContinuations = false
+    });
+
+    private sealed class StreamResultEndedException : Exception;
 
     internal CancellationToken Token => _token;
 
@@ -68,6 +89,211 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
         (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
 
     public T? GetNullable<T>(int ordinal) where T : struct => IsNull(ordinal) ? null : Get<T>(ordinal);
+
+    /// <summary>Reads the next portion of one field's value without materializing
+    /// the row. Portions are the field's wire bytes (the UTF-8 text representation
+    /// returned by <see cref="GetText(int)"/>) in order, each at most one 64 KiB
+    /// transport chunk and possibly less when the transport chunk ends earlier.
+    /// A <see langword="null"/> portion means the field is SQL NULL and has been
+    /// consumed; an empty array means the field is fully delivered (also the single
+    /// result for an empty field). The first call for an ordinal advances to the
+    /// next row, skipping fields before it; calling with the same ordinal after the
+    /// end marker does the same, while calling with a different ordinal abandons
+    /// the remainder of the current field (skipped cleanly, never mixed into the
+    /// next field, row or result) and continues on this row when the target is
+    /// ahead. Row getters are not positioned while a field is being streamed;
+    /// <see cref="ReadAsync(CancellationToken)"/> and
+    /// <see cref="NextResultAsync(CancellationToken)"/> skip any remainder first.</summary>
+    public byte[]? ReadFieldChunk(int ordinal) => ReadFieldChunkAsync(ordinal).GetAwaiter().GetResult();
+
+    /// <summary>Asynchronous counterpart of <see cref="ReadFieldChunk(int)"/>.</summary>
+    public async Task<byte[]?> ReadFieldChunkAsync(int ordinal, CancellationToken cancellationToken = default)
+    {
+        if ((uint)ordinal >= (uint)Fields.Count)
+            throw new ArgumentOutOfRangeException(nameof(ordinal));
+        await _readGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            using var registration = cancellationToken.UnsafeRegister(static value => ((PgRowReader)value!).Abort(), this);
+            if (_finished || !_hasResult || _resultEnded)
+                throw new InvalidOperationException("The reader has no active result row to stream.");
+            _discardToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await ReadFieldChunkCoreAsync(ordinal).ConfigureAwait(false);
+            }
+            catch (StreamResultEndedException)
+            {
+                throw new InvalidOperationException(
+                    "The current result has ended; use NextResultAsync to move to the next result.");
+            }
+            catch (Exception ex)
+            {
+                if (!_finished && !_disposed) await FailReadAsync(ex).ConfigureAwait(false);
+                throw;
+            }
+        }
+        finally { _readGate.Release(); }
+    }
+
+    private async Task<byte[]?> ReadFieldChunkCoreAsync(int ordinal)
+    {
+        if (_fieldEndPending)
+        {
+            _fieldEndPending = false;
+            if (_streamNextField == ordinal + 1) return Array.Empty<byte>();
+        }
+        if (_streamingRow && _streamCurrentField >= 0 && ordinal != _streamCurrentField)
+            await SkipStreamFieldRemainderAsync().ConfigureAwait(false);
+        if (!_streamingRow || ordinal < _streamNextField)
+        {
+            if (_streamingRow) await SkipStreamRowRemainderAsync().ConfigureAwait(false);
+            _row = null;
+            if (!await AdvanceToStreamRowAsync().ConfigureAwait(false))
+                throw new StreamResultEndedException();
+        }
+        while (_streamNextField < ordinal)
+        {
+            int skipped = await ReadStreamFieldSizeAsync().ConfigureAwait(false);
+            if (skipped > 0) await SkipStreamBytesAsync(skipped).ConfigureAwait(false);
+            _streamNextField++;
+        }
+        if (_streamCurrentField < 0)
+        {
+            int size = await ReadStreamFieldSizeAsync().ConfigureAwait(false);
+            if (size < 0)
+            {
+                _streamNextField++;
+                return null;
+            }
+            if (size == 0)
+            {
+                _streamNextField++;
+                return Array.Empty<byte>();
+            }
+            _streamCurrentField = ordinal;
+            _streamFieldRemaining = size;
+        }
+        byte[] chunk = await TakeStreamChunkAsync(Math.Min(_streamFieldRemaining, MaxTransportChunkSize)).ConfigureAwait(false);
+        _streamFieldRemaining -= chunk.Length;
+        if (_streamFieldRemaining == 0)
+        {
+            _streamCurrentField = -1;
+            _streamNextField++;
+            _fieldEndPending = true;
+        }
+        return chunk;
+    }
+
+    private async Task<bool> AdvanceToStreamRowAsync()
+    {
+        while (true)
+        {
+            var (kind, length) = await HeaderAsync().ConfigureAwait(false);
+            switch (kind)
+            {
+                case 'D':
+                    await ConsumeAsync(_fieldCount, _fieldCount.Length, copy: true).ConfigureAwait(false);
+                    int count = BinaryPrimitives.ReadUInt16BigEndian(_fieldCount);
+                    if (count != Fields.Count)
+                        throw new InvalidDataException("DataRow does not match RowDescription.");
+                    _streamingRow = true;
+                    _streamNextField = 0;
+                    _streamCurrentField = -1;
+                    _streamFieldRemaining = 0;
+                    _fieldEndPending = false;
+                    _streamRowRemaining = length - _fieldCount.Length;
+                    return true;
+                case 'C':
+                    CommandTag = WireResult.ReadCommandTag(await BodyAsync(length).ConfigureAwait(false));
+                    _resultEnded = true;
+                    return false;
+                case 'E':
+                    await ErrorAsync(length).ConfigureAwait(false);
+                    throw new InvalidDataException("Unreachable error response.");
+                case 'Z':
+                case 'T':
+                case 'I':
+                    throw new InvalidDataException("Result ended without CommandComplete.");
+                default:
+                    await SkipAsync(length).ConfigureAwait(false);
+                    break;
+            }
+        }
+    }
+
+    private async Task<int> ReadStreamFieldSizeAsync()
+    {
+        await ConsumeAsync(_fieldSize, _fieldSize.Length, copy: true).ConfigureAwait(false);
+        _streamRowRemaining -= _fieldSize.Length;
+        int size = BinaryPrimitives.ReadInt32BigEndian(_fieldSize);
+        if (size < -1 || size > _streamRowRemaining)
+            throw new InvalidDataException("Invalid field length.");
+        return size;
+    }
+
+    private async Task SkipStreamBytesAsync(int count)
+    {
+        await SkipAsync(count).ConfigureAwait(false);
+        _streamRowRemaining -= count;
+    }
+
+    private async Task SkipStreamFieldRemainderAsync()
+    {
+        if (_streamCurrentField < 0) return;
+        await SkipStreamBytesAsync(_streamFieldRemaining).ConfigureAwait(false);
+        _streamFieldRemaining = 0;
+        _streamCurrentField = -1;
+        _streamNextField++;
+    }
+
+    private async Task SkipStreamRowRemainderAsync()
+    {
+        if (!_streamingRow) return;
+        _fieldEndPending = false;
+        await SkipStreamFieldRemainderAsync().ConfigureAwait(false);
+        while (_streamNextField < Fields.Count)
+        {
+            int size = await ReadStreamFieldSizeAsync().ConfigureAwait(false);
+            if (size > 0) await SkipStreamBytesAsync(size).ConfigureAwait(false);
+            _streamNextField++;
+        }
+        if (_streamRowRemaining != 0)
+            throw new InvalidDataException("Unexpected trailing PostgreSQL message bytes.");
+        _streamingRow = false;
+    }
+
+    private async Task<byte[]> TakeStreamChunkAsync(int maxCount)
+    {
+        while (true)
+        {
+            _discardToken.ThrowIfCancellationRequested();
+            if (_chunk is null || _chunkOffset == _chunk.Length)
+            {
+                _chunk = null;
+                if (!await FillChunkAsync().ConfigureAwait(false)) continue;
+                _chunkOffset = 0;
+            }
+            var chunk = _chunk!;
+            int n = Math.Min(maxCount, chunk.Length - _chunkOffset);
+            byte[] portion = chunk.AsMemory(_chunkOffset, n).ToArray();
+            _chunkOffset += n;
+            _streamRowRemaining -= n;
+            return portion;
+        }
+    }
+
+    private async Task<bool> FillChunkAsync()
+    {
+        if (!await _channel.Reader.WaitToReadAsync(_discardToken).ConfigureAwait(false))
+        {
+            var failure = await _producer.Task.ConfigureAwait(false);
+            if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+            throw new EndOfStreamException("PostgreSQL stream ended before ReadyForQuery.");
+        }
+        return _channel.Reader.TryRead(out _chunk);
+    }
 
     /// <summary>Request cooperative cancellation and stop delivering rows.
     /// The session remains reserved until native recovery finishes.</summary>
@@ -101,7 +327,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             var reader = (PgRowReader)GCHandle.FromIntPtr(context).Target!;
             while (count != 0 && !reader._discardToken.IsCancellationRequested)
             {
-                int n = count > (nuint)(64 * 1024) ? 64 * 1024 : checked((int)count);
+                int n = count > (nuint)MaxTransportChunkSize ? MaxTransportChunkSize : checked((int)count);
                 byte[] chunk = new ReadOnlySpan<byte>(bytes, n).ToArray();
                 try
                 {
@@ -156,6 +382,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             _discardToken.ThrowIfCancellationRequested();
             _row = null;
             if (!_hasResult || _resultEnded) return false;
+            if (_streamingRow) await SkipStreamRowRemainderAsync().ConfigureAwait(false);
             return await ReadRowAsync(materialize: true).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -176,6 +403,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             if (_finished) return false;
             _discardToken.ThrowIfCancellationRequested();
             _row = null;
+            if (_streamingRow) await SkipStreamRowRemainderAsync().ConfigureAwait(false);
             while (_hasResult && !_resultEnded)
                 _ = await ReadRowAsync(materialize: false).ConfigureAwait(false);
             if (_finished) return false;
@@ -323,13 +551,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             if (_chunk is null || _chunkOffset == _chunk.Length)
             {
                 _chunk = null;
-                if (!await _channel.Reader.WaitToReadAsync(_discardToken).ConfigureAwait(false))
-                {
-                    var failure = await _producer.Task.ConfigureAwait(false);
-                    if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
-                    throw new EndOfStreamException("PostgreSQL stream ended before ReadyForQuery.");
-                }
-                if (!_channel.Reader.TryRead(out _chunk)) continue;
+                if (!await FillChunkAsync().ConfigureAwait(false)) continue;
                 _chunkOffset = 0;
             }
             var chunk = _chunk!;
@@ -374,9 +596,15 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             _cancellation.Dispose();
             _discard.Dispose();
             _chunk = null;
+            _streamingRow = false;
+            _fieldEndPending = false;
+            _streamCurrentField = -1;
+            _streamFieldRemaining = 0;
+            _streamRowRemaining = 0;
+            _streamNextField = 0;
             while (_channel.Reader.TryRead(out _)) { }
         }
-        _owner.ReleaseReader(this);
+        _owner?.ReleaseReader(this);
     }
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -397,7 +625,10 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
                 if (_discardToken.IsCancellationRequested)
                     await FinishAsync().ConfigureAwait(false);
                 else
+                {
+                    if (_streamingRow) await SkipStreamRowRemainderAsync().ConfigureAwait(false);
                     await DrainAsync().ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
