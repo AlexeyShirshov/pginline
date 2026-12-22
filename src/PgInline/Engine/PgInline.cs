@@ -44,9 +44,13 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     /// <remarks><para>Trust warning: a consumer library (<c>.so</c>/<c>.dylib</c>/<c>.dll</c>) is
     /// native code running in this process if the engine accepts and loads it. Supply only trusted
     /// files with out-of-band verified hashes; PgInline does not sandbox them.</para>
-    /// <para>Managed staging does not by itself prove end-to-end loading: acceptance of a staged
-    /// library by the native engine is a separate platform remainder and is not asserted for every
-    /// RID. An empty set removes previously staged consumer files and the managed configuration
+    /// <para>On Linux the native engine accepts a shared library only when it is a reviewed
+    /// bundled module or was staged by the active consumer set for this data directory (the
+    /// tracking record in the data directory); unstaged loads are rejected before loading, and a
+    /// consumer library must be linked against <c>libpginline.so</c> like the bundled modules.
+    /// On macOS and Windows the loaders still accept only the reviewed static registry. End-to-end
+    /// live proof of the Linux acceptance runs in CI and is not asserted by staging itself. An
+    /// empty set removes previously staged consumer files and the managed configuration
     /// line; the legacy Open without a set leaves managed staging untouched.</para></remarks>
     /// <param name="dataDirectory">Cluster data directory.</param>
     /// <param name="runtimeDirectory">Runtime directory override, or null for the packaged runtime.</param>

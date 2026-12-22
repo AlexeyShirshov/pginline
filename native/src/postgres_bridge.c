@@ -484,6 +484,12 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         snprintf(message, sizeof(message), "Cannot isolate PostgreSQL engine worker: %s", strerror(isolate));
         return fail(out, PGINLINE_ISOLATION_FAILED, message);
     }
+#ifdef __linux__
+    /* Record staged-extension identity roots before backend start (step A,
+     * Linux only); macOS/Windows keep their reviewed-only loaders. */
+    if (pginline_set_staged_extension_roots(data_dir, runtime_dir) != 0)
+        return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot record staged extension roots");
+#endif
     pginline_clear_diagnostics();
     pginline_install_diagnostics();
 #ifdef _WIN32

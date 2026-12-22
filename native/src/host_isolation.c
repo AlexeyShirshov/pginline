@@ -10,11 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 /* GNU linker wraps references from the static engine archive only, not host
- * or libc calls. Unreviewed shared-library extensions are outside this contract.
+ * or libc calls. Shared-library extensions are accepted only under the
+ * staged-identity rule at the dlopen wrap below (step A, Linux).
  * All engine calls execute on one worker. */
 struct entry { char *name, *value; struct entry *next; };
 static struct entry *environment;
@@ -155,10 +157,164 @@ int __wrap_fflush(FILE *stream) { return stream ? __real_fflush(stream) : 0; }
 /* PostgreSQL normally loads extension DSOs with RTLD_GLOBAL. In a shared
  * .NET host that can also promote the engine's dependencies globally.
  * The reviewed PL/pgSQL module explicitly depends on libpginline.so;
- * inter-extension global symbol lookup is outside the embedded contract. */
+ * inter-extension global symbol lookup is outside the embedded contract.
+ *
+ * Step A (Linux) staged-only native acceptance: the bridge records the
+ * cluster data directory and resolved runtime directory at engine open.
+ * A dlopen from the static engine archive is allowed only when the
+ * canonical file lies directly inside <runtime>/lib/postgresql and is
+ * either a reviewed bundled module (plpgsql.so / vector.so, the previous
+ * path) or a library the managed consumer-extension staging placed for
+ * this data directory, i.e. `lib/postgresql/<name>` is present in the
+ * tracking record .pginline-consumer-extensions.json (the file name must
+ * match ConsumerExtensionStaging.TrackingFileName on the managed side).
+ * Managed staging hash-verifies the bytes before and after placement;
+ * native checks canonical path + tracking membership. A same-user writer
+ * who can replace a staged file can equally rewrite the tracking record
+ * and cluster config in the same directories, so the hash is not
+ * re-verified here; loaded code is never sandboxed. Anything else —
+ * a manually placed pkglib file, an unstaged absolute path, a $libdir
+ * load with no staging for this data directory — is rejected with EPERM
+ * before the real dlopen. */
+static char *staged_data_dir;
+static char *staged_runtime_dir;
+
+int pginline_set_staged_extension_roots(const char *data_dir, const char *runtime_dir)
+{
+    if (!data_dir || !runtime_dir) { errno = EINVAL; return errno; }
+    char *data_copy = strdup(data_dir);
+    char *runtime_copy = strdup(runtime_dir);
+    if (!data_copy || !runtime_copy) {
+        int failure = errno ? errno : ENOMEM;
+        free(data_copy); free(runtime_copy);
+        return failure;
+    }
+    free(staged_data_dir); free(staged_runtime_dir);
+    staged_data_dir = data_copy; staged_runtime_dir = runtime_copy;
+    return 0;
+}
+
+static void clear_staged_extension_roots(void)
+{
+    free(staged_data_dir); staged_data_dir = NULL;
+    free(staged_runtime_dir); staged_runtime_dir = NULL;
+}
+
+static char *canonical_candidate(const char *path)
+{
+    char *canonical = realpath(path, NULL);
+    if (canonical) return canonical;
+    /* PostgreSQL appends the loadable suffix in dfmgr before dlopen; retry
+     * the suffixed name defensively. A missing file still fails closed,
+     * and identity is judged on the resolved file either way. */
+    size_t length = strlen(path) + strlen(".so") + 1;
+    char *suffixed = malloc(length);
+    if (!suffixed) return NULL;
+    snprintf(suffixed, length, "%s.so", path);
+    canonical = realpath(suffixed, NULL);
+    free(suffixed);
+    return canonical;
+}
+
+/* Targeted scan of the managed tracking record (fixed schema-1 shape,
+ * written atomically; paths are validated plain relative paths with no
+ * escapes). Missing, oversized or malformed records fail closed. */
+static int tracking_lists(const char *relative)
+{
+    if (!staged_data_dir || !relative) return 0;
+    static const char name[] = "/.pginline-consumer-extensions.json";
+    size_t length = strlen(staged_data_dir) + strlen(name) + 1;
+    char *path = malloc(length);
+    if (!path) return 0;
+    snprintf(path, length, "%s%s", staged_data_dir, name);
+    FILE *file = fopen(path, "r");
+    free(path);
+    if (!file) return 0;
+    struct stat st;
+    if (fstat(fileno(file), &st) != 0 || st.st_size < 0 ||
+        st.st_size > 256u * 1024u) { fclose(file); return 0; }
+    char *text = malloc((size_t)st.st_size + 1);
+    if (!text) { fclose(file); return 0; }
+    size_t got = fread(text, 1, (size_t)st.st_size, file);
+    fclose(file);
+    text[got] = 0;
+    int found = 0;
+    const char *cursor = text;
+    while ((cursor = strstr(cursor, "\"path\"")) != NULL) {
+        cursor += strlen("\"path\"");
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' ||
+               *cursor == '\r' || *cursor == ':') ++cursor;
+        if (*cursor != '"') break; /* malformed after a path key: fail closed */
+        ++cursor;
+        const char *start = cursor;
+        while (*cursor && *cursor != '"' && *cursor != '\\') ++cursor;
+        if (*cursor != '"') break;
+        size_t entry_length = (size_t)(cursor - start);
+        if (entry_length == strlen(relative) &&
+            !strncmp(start, relative, entry_length)) { found = 1; break; }
+        ++cursor;
+    }
+    free(text);
+    return found;
+}
+
+static int dlopen_identity_allowed(const char *filename)
+{
+    /* dlopen(NULL) asks for the main program handle, not a file load. */
+    if (!filename || !*filename) return 1;
+    if (!staged_runtime_dir)
+        /* The bridge records the roots before backend start; without them
+         * no path-bearing load can be attributed to a staged identity. */
+        return strchr(filename, '/') == NULL;
+    char *canonical = canonical_candidate(filename);
+    if (!canonical && !strchr(filename, '/')) {
+        /* Bare names reach dlopen already expanded by PostgreSQL against
+         * the pkglib search path; attribute them there. */
+        size_t length = strlen(staged_runtime_dir) +
+                        strlen("/lib/postgresql/") + strlen(filename) + 1;
+        char *candidate = malloc(length);
+        if (!candidate) return 0;
+        snprintf(candidate, length, "%s/lib/postgresql/%s",
+                 staged_runtime_dir, filename);
+        canonical = canonical_candidate(candidate);
+        free(candidate);
+    }
+    if (!canonical) return 0;
+    size_t length = strlen(staged_runtime_dir) + strlen("/lib/postgresql") + 1;
+    char *pkglib = malloc(length);
+    if (!pkglib) { free(canonical); return 0; }
+    snprintf(pkglib, length, "%s/lib/postgresql", staged_runtime_dir);
+    char *canonical_pkglib = realpath(pkglib, NULL);
+    free(pkglib);
+    if (!canonical_pkglib) { free(canonical); return 0; }
+    /* The file must lie directly inside pkglib (staging places libraries
+     * exactly there), so compare the canonical directory prefix. */
+    const char *slash = strrchr(canonical, '/');
+    int allowed = 0;
+    if (slash && (size_t)(slash - canonical) == strlen(canonical_pkglib) &&
+        !strncmp(canonical, canonical_pkglib, (size_t)(slash - canonical))) {
+        const char *base = slash + 1;
+        if (!strcmp(base, "plpgsql.so") || !strcmp(base, "vector.so")) {
+            allowed = 1; /* reviewed bundled modules: previous path */
+        } else {
+            size_t relative_length = strlen("lib/postgresql/") + strlen(base) + 1;
+            char *relative = malloc(relative_length);
+            if (relative) {
+                snprintf(relative, relative_length, "lib/postgresql/%s", base);
+                allowed = tracking_lists(relative);
+                free(relative);
+            }
+        }
+    }
+    free(canonical_pkglib);
+    free(canonical);
+    return allowed;
+}
+
 void *__real_dlopen(const char *filename, int flags);
 void *__wrap_dlopen(const char *filename, int flags)
 {
+    if (!dlopen_identity_allowed(filename)) { errno = EPERM; return NULL; }
     return __real_dlopen(filename, (flags & ~RTLD_GLOBAL) | RTLD_LOCAL);
 }
 
@@ -181,6 +337,7 @@ int pginline_worker_isolate(const char *data_dir)
 
 int pginline_worker_release(void)
 {
+    clear_staged_extension_roots();
     while (environment) {
         struct entry *e = environment;
         environment = e->next;

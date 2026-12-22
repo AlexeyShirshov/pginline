@@ -1,0 +1,34 @@
+/*
+ * Test-only authored consumer extension fixture (Linux step A, issue #91).
+ *
+ * This is NOT shipped payload and NOT a copy of bundled vector/plpgsql:
+ * it is a minimal hand-written PostgreSQL C extension built separately by
+ * the CI native/test build (see README.md in this directory) and staged
+ * through the managed PgConsumerExtensionSet API by
+ * tests/PgInline.IntegrationTests/ConsumerExtensionLiveTests.cs.
+ *
+ * Link contract (step A2 audit): a consumer module for the embedded Linux
+ * engine must be linked against libpginline.so (DT_NEEDED), like the
+ * bundled vector/plpgsql relinks, because backend symbols are not in the
+ * host global scope. A PostgreSQL MODULE_PATHNAME-only build with no
+ * backend link fails closed at load time with undefined symbols.
+ */
+#include "postgres.h"
+
+#include "fmgr.h"
+#include "utils/builtins.h"
+
+PG_MODULE_MAGIC;
+
+PG_FUNCTION_INFO_V1(consumer_fixture_value);
+
+void
+_PG_init(void)
+{
+}
+
+Datum
+consumer_fixture_value(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_TEXT_P(cstring_to_text("pginline-consumer-fixture"));
+}
