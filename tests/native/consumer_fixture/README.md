@@ -40,8 +40,40 @@ The tests stage them through `PgConsumerExtensionSet` (hash-pinned),
 `CREATE EXTENSION consumer_fixture`, call the function, dispose/reopen
 with state preserved, and assert unstaged `LOAD` forms are rejected.
 
+## macOS build (step B, test-only .dylib)
+
+The same `consumer_fixture.c` builds for macOS with the authored script
+in this directory (stock PostgreSQL module style, `-undefined
+dynamic_lookup`):
+
+```sh
+bash build-macos.sh <pg-build-include> <pg-source-include> <out-dir>
+# produces consumer_fixture.dylib (+ control/SQL copies) in <out-dir>
+```
+
+The script is wired into the macOS port workflow
+(`.github/workflows/macos-port.yml`, step "Build consumer extension
+fixture dylib") right after the pinned native build, using that build's
+configured/source include trees; the result is a CI compile artifact
+only. Live activation — setting `PGINLINE_CONSUMER_FIXTURE_DIR` for the
+integration-test step — is **not** wired yet, deliberately: the step B2
+symbol audit (`.pdca/issue-91/rv3/stepB-symbol-audit.md`) proves the
+provider `libpginline.dylib` exports only the 13 ABI symbols, so this
+fixture's backend reference (`cstring_to_text`) is nowhere resolvable
+and dyld fails the staged load closed until a future bounded provider
+export/ABI gate. Enabling the env now would turn the existing macOS
+integration gate red for that known missing provider mechanism; the
+insertion point is the integration step's environment in the same
+workflow, owned by the export-gate step. The authored macOS integration
+tests skip with this explicit reason while the variable is unset.
+
+The Linux CI wiring remainder (step A, F-A4-CIWIRE-04) is separate and
+is not closed by this macOS build step.
+
 ## Status
 
-Authored in step A with local compile evidence recorded under
-`.pdca/issue-91/rv3/`; live execution is the CI remainder (per-RID Linux
-pipeline) and is not claimed by this directory.
+Authored in step A (Linux) and step B (macOS) with local compile
+evidence recorded under `.pdca/issue-91/rv3/`; live execution is the CI
+remainder (per-RID Linux pipeline; macOS additionally gated on the
+provider symbol-export mechanism above) and is not claimed by this
+directory.

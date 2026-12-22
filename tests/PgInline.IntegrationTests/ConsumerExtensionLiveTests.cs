@@ -4,16 +4,22 @@ using Engine = PgInline.PgInline;
 
 namespace PgInline.IntegrationTests;
 
-// Issue #91 step A (Linux native acceptance): authored live coverage for a
-// hand-written consumer extension fixture (tests/native/consumer_fixture/)
-// staged through the managed PgConsumerExtensionSet API. These tests
-// deliberately do NOT use EngineFixture (it holds one engine opened without
-// a consumer set for the whole testhost): they run in their own serialized
-// collection (pattern of the issue-#87 reopen tests), opening their own
-// engine on their own temporary data directory. The fixture artifact is
-// built by the CI native/test build and located via
-// PGINLINE_CONSUMER_FIXTURE_DIR; step A authors and compiles these tests
-// only — live execution is the CI remainder, not a local proof.
+// Issue #91 step A (Linux native acceptance) + step B (macOS staged
+// acceptance): authored live coverage for a hand-written consumer
+// extension fixture (tests/native/consumer_fixture/) staged through the
+// managed PgConsumerExtensionSet API. These tests deliberately do NOT use
+// EngineFixture (it holds one engine opened without a consumer set for
+// the whole testhost): they run in their own serialized collection
+// (pattern of the issue-#87 reopen tests), opening their own engine on
+// their own temporary data directory. The fixture artifact is built by
+// the CI native/test build and located via PGINLINE_CONSUMER_FIXTURE_DIR;
+// steps A/B author and compile these tests only — live execution is the
+// CI remainder, not a local proof. Linux keeps the step-A fail-closed
+// behavior when the fixture directory is unset; on macOS the tests skip
+// with an explicit reason while CI live activation is pending the
+// provider symbol-export gate (step B2 audit), so the existing macOS
+// integration gate stays honest instead of going red for a known
+// missing provider mechanism. Windows acceptance is a later boundary.
 [CollectionDefinition("ConsumerExtensionLive", DisableParallelization = true)]
 public sealed class ConsumerExtensionLiveCollection;
 
@@ -84,15 +90,16 @@ public sealed class ConsumerExtensionLiveTests
                 string pkglib = Path.Combine(runtimeDir, "lib", "postgresql");
                 Directory.CreateDirectory(pkglib);
                 File.Copy(
-                    Path.Combine(fixtureDir, "consumer_fixture.so"),
-                    Path.Combine(pkglib, "consumer_fixture.so"),
+                    Path.Combine(fixtureDir, LibraryFileName),
+                    Path.Combine(pkglib, LibraryFileName),
                     overwrite: true);
             }
 
+            string outsideExtension = OperatingSystem.IsMacOS() ? ".dylib" : ".so";
             string outsidePath = Path.Combine(
-                Path.GetTempPath(), "pginline-consumer-fixture-outside-" + Guid.NewGuid().ToString("N") + ".so");
+                Path.GetTempPath(), "pginline-consumer-fixture-outside-" + Guid.NewGuid().ToString("N") + outsideExtension);
             File.Copy(
-                Path.Combine(fixtureDir, "consumer_fixture.so"),
+                Path.Combine(fixtureDir, LibraryFileName),
                 outsidePath);
 
             try
@@ -108,22 +115,63 @@ public sealed class ConsumerExtensionLiveTests
         finally { DeleteTree(dataDirectory); }
     }
 
+    [Fact]
+    public void MacOSStagedIncompatibleLibrary_FailsClosedAndSessionRecovers()
+    {
+        if (!OperatingSystem.IsMacOS())
+            Assert.Skip("macOS staged-incompatible coverage (issue #91 step B) is macOS-gated.");
+        string dataDirectory = NewDataDirectory();
+        string fixtureDir = FixtureDir();
+        string bogusSource = Path.Combine(
+            Path.GetTempPath(), "pginline-consumer-fixture-bogus-" + Guid.NewGuid().ToString("N") + ".dylib");
+        try
+        {
+            // Staged identity passes (hash-pinned bytes in tracking) but the
+            // bytes are not a Mach-O library: the real dlopen must fail
+            // closed as a load error, never load, and the session must
+            // recover with the bundled path intact.
+            File.WriteAllText(bogusSource, "not a Mach-O dylib\n");
+            var set = new PgConsumerExtensionSet([
+                Decl(bogusSource, "consumer_fixture.dylib", PgConsumerExtensionFileKind.Library),
+                Decl(Path.Combine(fixtureDir, "consumer_fixture.control"), "consumer_fixture.control", PgConsumerExtensionFileKind.Control),
+                Decl(Path.Combine(fixtureDir, "consumer_fixture--1.0.sql"), "consumer_fixture--1.0.sql", PgConsumerExtensionFileKind.Sql),
+            ]);
+            using var engine = OpenStaged(dataDirectory, set);
+            Assert.Throws<PgSqlException>(() => engine.Execute("CREATE EXTENSION consumer_fixture"));
+            Assert.Equal(42, engine.Scalar<int>("SELECT 42"));
+            engine.Execute("CREATE EXTENSION IF NOT EXISTS vector");
+        }
+        finally
+        {
+            File.Delete(bogusSource);
+            DeleteTree(dataDirectory);
+        }
+    }
+
     private static Engine OpenStaged(string dataDirectory, PgConsumerExtensionSet set)
     {
         string? runtimeDir = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
         return Engine.Open(dataDirectory, string.IsNullOrWhiteSpace(runtimeDir) ? null : runtimeDir, set);
     }
 
+    private static string LibraryFileName =>
+        OperatingSystem.IsMacOS() ? "consumer_fixture.dylib" : "consumer_fixture.so";
+
     private static string FixtureDir()
     {
-        if (!OperatingSystem.IsLinux())
-            Assert.Skip("Consumer extension live fixture is Linux-only in step A (issue #91); macOS/Windows acceptance are later campaign boundaries.");
+        bool macos = OperatingSystem.IsMacOS();
+        if (!OperatingSystem.IsLinux() && !macos)
+            Assert.Skip("Consumer extension live fixture is Linux/macOS-only (issue #91 steps A/B); Windows acceptance is a later campaign boundary.");
         string? dir = Environment.GetEnvironmentVariable(FixtureDirVariable);
         if (string.IsNullOrWhiteSpace(dir))
+        {
+            if (macos)
+                Assert.Skip("macOS consumer fixture directory is not wired for live runs yet (issue #91 step B): CI builds the test-only .dylib, but live activation is gated on the provider symbol-export mechanism (step B2 audit).");
             throw new InvalidOperationException(
                 $"Consumer fixture directory is not set: assign {FixtureDirVariable} to the CI-built fixture directory " +
                 "(consumer_fixture.so/.control/--1.0.sql; see tests/native/consumer_fixture/README.md).");
-        foreach (string file in new[] { "consumer_fixture.so", "consumer_fixture.control", "consumer_fixture--1.0.sql" })
+        }
+        foreach (string file in new[] { LibraryFileName, "consumer_fixture.control", "consumer_fixture--1.0.sql" })
         {
             if (!File.Exists(Path.Combine(dir, file)))
                 throw new InvalidOperationException(
@@ -133,7 +181,7 @@ public sealed class ConsumerExtensionLiveTests
     }
 
     private static PgConsumerExtensionSet FixtureSet(string fixtureDir) => new([
-        Decl(Path.Combine(fixtureDir, "consumer_fixture.so"), "consumer_fixture.so", PgConsumerExtensionFileKind.Library),
+        Decl(Path.Combine(fixtureDir, LibraryFileName), LibraryFileName, PgConsumerExtensionFileKind.Library),
         Decl(Path.Combine(fixtureDir, "consumer_fixture.control"), "consumer_fixture.control", PgConsumerExtensionFileKind.Control),
         Decl(Path.Combine(fixtureDir, "consumer_fixture--1.0.sql"), "consumer_fixture--1.0.sql", PgConsumerExtensionFileKind.Sql),
     ]);

@@ -12,6 +12,13 @@
  * bundled vector/plpgsql relinks, because backend symbols are not in the
  * host global scope. A PostgreSQL MODULE_PATHNAME-only build with no
  * backend link fails closed at load time with undefined symbols.
+ *
+ * macOS (step B2 audit): the same fixture builds stock-style with
+ * -undefined dynamic_lookup (build-macos.sh). The provider
+ * libpginline.dylib exports only the 13 ABI symbols today, so backend
+ * references such as cstring_to_text are nowhere resolvable and dyld
+ * fails the staged load closed until a future bounded provider
+ * export/ABI gate; nothing here claims live macOS load.
  */
 #include "postgres.h"
 

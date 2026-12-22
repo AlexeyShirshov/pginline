@@ -48,8 +48,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     /// bundled module or was staged by the active consumer set for this data directory (the
     /// tracking record in the data directory); unstaged loads are rejected before loading, and a
     /// consumer library must be linked against <c>libpginline.so</c> like the bundled modules.
-    /// On macOS and Windows the loaders still accept only the reviewed static registry. End-to-end
-    /// live proof of the Linux acceptance runs in CI and is not asserted by staging itself. An
+    /// On macOS the Darwin loader applies the same staged-identity rule to a consumer
+    /// <c>.dylib</c> (authored; live proof pending the provider symbol-export gate, unstaged
+    /// loads rejected, symbol lookup bound to the accepted module's handle); on Windows the
+    /// loader still accepts only the reviewed static registry. End-to-end live proof of the
+    /// Linux and macOS acceptance runs in CI and is not asserted by staging itself. An
     /// empty set removes previously staged consumer files and the managed configuration
     /// line; the legacy Open without a set leaves managed staging untouched.</para></remarks>
     /// <param name="dataDirectory">Cluster data directory.</param>
