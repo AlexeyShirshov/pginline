@@ -28,6 +28,11 @@ internal sealed class CopyTransfer : IDisposable
     private long _bytes;
     internal ulong RequestId { get; set; }
     internal SessionHandle Session { get; set; }
+    /// <summary>True only on the #88 S5 session path, where the caller
+    /// already proved pool allocation + child-transport gate before any
+    /// native COPY call; the default-only guard then stays skipped and
+    /// the cancel below routes strictly by <see cref="Session"/>.</summary>
+    internal bool SessionPrevalidated { get; set; }
     internal PgSqlException? SqlError => _sqlError;
     internal Exception? IoError => _ioError;
 
@@ -52,8 +57,10 @@ internal sealed class CopyTransfer : IDisposable
     {
         _ioError ??= error;
         // A non-default session is rejected here, before any native cancel
-        // (callers in native callbacks catch and map it to a failed transfer).
-        Session.ValidateSupported();
+        // (callers in native callbacks catch and map it to a failed transfer),
+        // unless the S5 session path prevalidated allocation+gate.
+        if (!SessionPrevalidated)
+            Session.ValidateSupported();
         NativeMethods.Cancel(Session.Value, RequestId);
         StopIo();
     }

@@ -8,7 +8,7 @@ namespace PgInline;
 /// FIFO dispatcher, which submits work to the single private native worker.</summary>
 /// <remarks>Transactions belong to the shared session. A streaming reader
 /// exclusively owns the session until consumed or disposed.</remarks>
-public sealed partial class PgInline : IDisposable, IAsyncDisposable
+public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwner, IPreparedStatementOwner
 {
     private static readonly object s_openGate = new();
     // Process-wide engine lifetime state, guarded by s_openGate. A new
@@ -25,11 +25,18 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private long _nextStatement;
     private ulong _nextRequest;
     private readonly SessionHandle _session = SessionHandle.Default;
+    private readonly string _dataDirectory;
+    private readonly string _runtimeDirectory;
+    private readonly SessionPool _sessionPool = new(); // #88 S5: nonzero session allocation (bound 5 incl. default)
     private int _transactionState = (int)PgTransactionState.Idle;
     private PgTransaction? _transaction;
     private PgRowReader? _reader; // reserved under _gate, including queued starts
 
-    private PgInline() { }
+    private PgInline(string dataDirectory, string runtimeDirectory)
+    {
+        _dataDirectory = dataDirectory;
+        _runtimeDirectory = runtimeDirectory;
+    }
 
     public PgTransactionState TransactionState => (PgTransactionState)Volatile.Read(ref _transactionState);
 
@@ -86,7 +93,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             {
                 NativeMethods.Free(output.Data);
             }
-            try { return new PgInline(); }
+            try { return new PgInline(dataPath, runtimePath); }
             catch
             {
                 // The native engine started but this instance could not be
@@ -302,18 +309,32 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default, bool batchMember = false)
+        => Exchange(packet, kind, options, batchMember, _session, stateSink: null);
+
+    // #88 S5: handle-parameterized exchange. The default path passes
+    // _session with a null sink and keeps byte-identical semantics
+    // (SetState on this engine). A nonzero handle is reachable only
+    // from the session transport after pool+gate validation in the
+    // session layer; its ReadyForQuery state goes to the sink (the
+    // owning session), never into this engine's default state.
+    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options, bool batchMember,
+        SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         options.CancellationToken.ThrowIfCancellationRequested();
         ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
             ? checked(++_nextRequest) : 0;
-        _session.ValidateSupported();
-        using var control = new CommandControl(requestId, options, session: _session);
+        if (handle.IsDefault)
+            handle.ValidateSupported();
+        else
+            SessionHandle.ValidateChildTransportGate();
+        using var control = new CommandControl(requestId, options, null, handle,
+            sessionPrevalidated: !handle.IsDefault);
         fixed (byte* input = packet)
         {
             NativeBuffer output;
             int rc = batchMember
-                ? NativeMethods.ExchangeBatch(_session.Value, input, (nuint)packet.Length, requestId, out output)
-                : NativeMethods.ExchangeControlled(_session.Value, input, (nuint)packet.Length, requestId, out output);
+                ? NativeMethods.ExchangeBatch(handle.Value, input, (nuint)packet.Length, requestId, out output)
+                : NativeMethods.ExchangeControlled(handle.Value, input, (nuint)packet.Length, requestId, out output);
             try
             {
                 if (rc != 0 && rc != 1) Fail();
@@ -329,15 +350,23 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                     // The native boundary is valid even if the buffered API
                     // cannot materialize the result shape (e.g. multiple sets).
                     var bytes = new ReadOnlySpan<byte>(output.Data, checked((int)output.Length));
-                    if (bytes.Length >= 6) SetState((PgTransactionState)bytes[^1]);
+                    if (bytes.Length >= 6) ApplyState((PgTransactionState)bytes[^1], stateSink);
                     throw;
                 }
-                SetState(reply.State);
+                ApplyState(reply.State, stateSink);
                 if (reply.Error is { } error) throw control.Translate(error);
                 return reply;
             }
             finally { NativeMethods.Free(output.Data); }
         }
+    }
+
+    private void ApplyState(PgTransactionState state, Action<PgTransactionState>? stateSink)
+    {
+        if (stateSink is null)
+            SetState(state);
+        else
+            stateSink(state);
     }
 
     public PgRowReader OpenReader(string sql) => OpenReaderAsync(sql).GetAwaiter().GetResult();
@@ -371,6 +400,15 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     private unsafe void RunStream(PgRowReader reader, byte[] packet, PgCommandOptions options, PgTransaction? transaction)
+        => RunStream(reader, packet, options, transaction, _session, stateSink: null);
+
+    // #88 S5: session-reader variant. Default behavior unchanged when
+    // handle is the default session; a nonzero handle (already
+    // pool+gate validated by the session layer) routes the stream and
+    // its cancel strictly by that handle and reports ReadyForQuery
+    // state to the session sink, never to the default state.
+    private unsafe void RunStream(PgRowReader reader, byte[] packet, PgCommandOptions options, PgTransaction? transaction,
+        SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         Exception? failure = null;
         try
@@ -379,27 +417,31 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             if (transaction is not null) EnsureTransaction(transaction);
             reader.Token.ThrowIfCancellationRequested();
             var control = new CommandControl(checked(++_nextRequest),
-                options with { CancellationToken = reader.Token }, reader.StopOutput, _session);
+                options with { CancellationToken = reader.Token }, reader.StopOutput, handle,
+                sessionPrevalidated: !handle.IsDefault);
             try
             {
-                var handle = GCHandle.Alloc(reader);
+                var gh = GCHandle.Alloc(reader);
                 try
                 {
                     fixed (byte* input = packet)
                     {
-                        _session.ValidateSupported();
-                        int rc = NativeMethods.ExchangeStream(_session.Value, input, (nuint)packet.Length, _nextRequest,
-                            &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
+                        if (handle.IsDefault)
+                            handle.ValidateSupported();
+                        else
+                            SessionHandle.ValidateChildTransportGate();
+                        int rc = NativeMethods.ExchangeStream(handle.Value, input, (nuint)packet.Length, _nextRequest,
+                            &PgRowReader.Receive, GCHandle.ToIntPtr(gh), out byte ready, out var output);
                         try
                         {
                             if (rc != 0 && rc != 1) Fail();
                             CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
-                            SetState((PgTransactionState)ready);
+                            ApplyState((PgTransactionState)ready, stateSink);
                         }
                         finally { NativeMethods.Free(output.Data); }
                     }
                 }
-                finally { handle.Free(); }
+                finally { gh.Free(); }
             }
             finally { control.Dispose(); }
             failure = control.CancellationError();
