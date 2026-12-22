@@ -48,9 +48,11 @@ public static partial class PgCodecs
         FormattableString.Invariant($"{v.Months} mons {v.Days} days {v.Microseconds} microseconds"));
 
     public static PgCodec<JsonElement> Json { get; } =
-        new((uint)PgType.Json, v => v.GetRawText(), ParseJson);
+        new((uint)PgType.Json, v => v.GetRawText(), ParseJson,
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<JsonElement>((uint)PgType.Json, bytes));
     public static PgCodec<JsonElement> Jsonb { get; } =
-        new((uint)PgType.Jsonb, v => v.GetRawText(), ParseJson);
+        new((uint)PgType.Jsonb, v => v.GetRawText(), ParseJson,
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<JsonElement>((uint)PgType.Jsonb, bytes));
 
     internal static JsonElement ParseJson(string text)
     {
@@ -63,15 +65,19 @@ public static partial class PgCodecs
     public static PgCodec<T> JsonObject<T>(JsonTypeInfo<T> typeInfo, bool jsonb = true)
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
-        return new((uint)(jsonb ? PgType.Jsonb : PgType.Json),
+        uint oid = (uint)(jsonb ? PgType.Jsonb : PgType.Json);
+        return new(oid,
             value => JsonSerializer.Serialize(value, typeInfo),
-            text =>
-            {
-                T? value = JsonSerializer.Deserialize(text, typeInfo);
-                return value is null
-                    ? throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec.")
-                    : value;
-            });
+            DecodeJson,
+            decodeBinary: bytes => DecodeJson(PgScalarCodec.DecodeBinaryJsonText(oid, bytes)));
+
+        T DecodeJson(string text)
+        {
+            T? value = JsonSerializer.Deserialize(text, typeInfo);
+            return value is null
+                ? throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec.")
+                : value;
+        }
     }
 
     public static PgCodec<string> EnumLabel(PgTypeInfo type)

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace PgInline;
@@ -43,9 +44,11 @@ internal static partial class PgScalarCodec
 
     // Inverse of the binary parameter definitions in PgParameter (fixed-width
     // big-endian integers, microseconds since the PostgreSQL epoch, and the
-    // timetz/interval field layouts). Types without a binary definition here
-    // refuse with NotSupportedException; malformed lengths and ranges refuse
-    // with FormatException, mirroring the text decoder above.
+    // timetz/interval field layouts) and of the COPY-IN binary definitions in
+    // BinaryCopyInput (numeric base-10000 digits, raw UTF-8 text/JSON, and the
+    // versioned jsonb form). Types without a binary definition here refuse
+    // with NotSupportedException; malformed lengths and ranges refuse with
+    // FormatException, mirroring the text decoder above.
     internal static T DecodeBinary<T>(uint oid, ReadOnlySpan<byte> value)
     {
         void Require(ReadOnlySpan<byte> span, int length)
@@ -147,6 +150,20 @@ internal static partial class PgScalarCodec
                     BinaryPrimitives.ReadUInt32BigEndian(value),
                     BinaryPrimitives.ReadUInt16BigEndian(value.Slice(4)));
                 break;
+            case PgType.Numeric:
+                decoded = DecodeNumericBinary(value, oid);
+                break;
+            case PgType.Text:
+            case PgType.Char:
+            case PgType.Varchar:
+                decoded = StrictUtf8(value, oid);
+                break;
+            case PgType.Json:
+                decoded = PgCodecs.ParseJson(DecodeBinaryJsonText(oid, value));
+                break;
+            case PgType.Jsonb:
+                decoded = PgCodecs.ParseJson(DecodeBinaryJsonText(oid, value));
+                break;
             default:
                 throw new NotSupportedException($"No binary codec for PostgreSQL OID {oid}; read this field in text result format.");
         }
@@ -186,6 +203,106 @@ internal static partial class PgScalarCodec
                 throw new FormatException("PostgreSQL binary timetz offset out of range.");
             return new PgTimeTz(time, TimeSpan.FromSeconds(eastSeconds));
         }
+    }
+
+    private static readonly Encoding s_strictUtf8 = new UTF8Encoding(false, true);
+
+    private static string StrictUtf8(ReadOnlySpan<byte> value, uint oid)
+    {
+        try { return s_strictUtf8.GetString(value); }
+        catch (DecoderFallbackException ex)
+        {
+            throw new FormatException($"Invalid PostgreSQL binary UTF-8 field for OID {oid}.", ex);
+        }
+    }
+
+    // Binary text forms shared by the Json/Jsonb scalar cases and the
+    // JsonObject codecs: Json is raw UTF-8 text; Jsonb is one version byte
+    // (0x01) followed by UTF-8 text — the definitions BinaryCopyInput uses
+    // for binary COPY input.
+    internal static string DecodeBinaryJsonText(uint oid, ReadOnlySpan<byte> value)
+    {
+        if ((PgType)oid == PgType.Jsonb)
+        {
+            if (value.Length == 0 || value[0] != 1)
+                throw new FormatException("Invalid PostgreSQL binary jsonb field: missing or unsupported version byte.");
+            value = value[1..];
+        }
+        return StrictUtf8(value, oid);
+    }
+
+    // Inverse of BinaryCopyInput.EncodeNumeric: int16 digit count, int16
+    // weight of the first base-10000 digit, uint16 sign (0x4000 = negative),
+    // int16 decimal scale, then big-endian base-10000 digits. The value is
+    // rebuilt as a decimal string and passed through the text decoder's
+    // exactness guard, so binary and text agree digit for digit. PostgreSQL
+    // numeric specials (NaN 0xC000, ±Infinity 0xD000/0xF000) have no System.Decimal
+    // form and the text decoder cannot express them either: refuse with
+    // OverflowException, like an unrepresentable finite value.
+    private static decimal DecodeNumericBinary(ReadOnlySpan<byte> value, uint oid)
+    {
+        if (value.Length < 8)
+            throw new FormatException($"Invalid PostgreSQL binary field length for OID {oid}.");
+        int ndigits = BinaryPrimitives.ReadInt16BigEndian(value);
+        long weight = BinaryPrimitives.ReadInt16BigEndian(value.Slice(2));
+        ushort sign = BinaryPrimitives.ReadUInt16BigEndian(value.Slice(4));
+        int dscale = BinaryPrimitives.ReadInt16BigEndian(value.Slice(6));
+        if (ndigits < 0 || dscale < 0 || value.Length != 8 + 2 * ndigits)
+            throw new FormatException($"Invalid PostgreSQL binary numeric field for OID {oid}.");
+        switch (sign)
+        {
+            case 0x0000:
+            case 0x4000:
+                break;
+            case 0xC000:
+            case 0xD000:
+            case 0xF000:
+                if (ndigits != 0)
+                    throw new FormatException($"Invalid PostgreSQL binary numeric field for OID {oid}.");
+                throw new OverflowException("PostgreSQL numeric special value cannot be represented exactly as System.Decimal.");
+            default:
+                throw new FormatException($"Invalid PostgreSQL binary numeric sign for OID {oid}.");
+        }
+
+        var all = new StringBuilder(4 * ndigits);
+        for (int i = 0; i < ndigits; ++i)
+        {
+            short digit = BinaryPrimitives.ReadInt16BigEndian(value.Slice(8 + 2 * i));
+            if ((uint)digit > 9999)
+                throw new FormatException($"Invalid PostgreSQL binary numeric digit for OID {oid}.");
+            all.Append(digit.ToString("D4", s_invariant));
+        }
+
+        string whole, fraction;
+        if (ndigits == 0)
+        {
+            whole = "0";
+            fraction = new string('0', dscale);
+        }
+        else
+        {
+            long wholeLength = (weight + 1) * 4;
+            if (wholeLength <= 0)
+            {
+                whole = "0";
+                fraction = new string('0', (int)-wholeLength) + all;
+            }
+            else if (wholeLength >= all.Length)
+            {
+                whole = all.ToString() + new string('0', (int)(wholeLength - all.Length));
+                fraction = "";
+            }
+            else
+            {
+                whole = all.ToString(0, (int)wholeLength);
+                fraction = all.ToString((int)wholeLength, all.Length - (int)wholeLength);
+            }
+            if (fraction.Length < dscale)
+                fraction += new string('0', dscale - fraction.Length);
+        }
+        string text = (sign == 0x4000 ? "-" : "") + whole +
+            (fraction.Length > 0 ? "." + fraction : "");
+        return DecodeNumeric(text);
     }
 
     private static decimal DecodeNumeric(string value)

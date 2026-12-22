@@ -370,27 +370,51 @@ public sealed partial class WireBinaryResultTests
 
     // --- D-90-4: honest refusal for remainder types ---------------------------
 
+    // Step-2 conversion (revised brief r2): the step-1 D-90-4 refusal cases for
+    // R2 types are superseded — same payloads, now decode-positive plus explicit
+    // malformed refusal. Deferred-family refusals below stay in D-90-4 force.
+
     [Fact]
-    public void BinaryRefusal_Numeric_D90_4()
+    public void BinaryDecode_Numeric_E90_1()
     {
-        var result = BinaryResult(((uint)PgType.Numeric, [1, 2, 3]));
-        Assert.Throws<NotSupportedException>(() => result.Get<decimal>(0, 0));
+        // Original step-1 payload preserved: [1,2,3] is a truncated header
+        // (ndigits would be 0x0102) — malformed refusal, never a silent value.
+        var malformed = BinaryResult(((uint)PgType.Numeric, [1, 2, 3]));
+        Assert.Throws<FormatException>(() => malformed.Get<decimal>(0, 0));
+
+        // Hand-built from the spec: ndigits=2, weight=0, sign=+, dscale=2,
+        // base-10000 digits 123 and 4500 -> 123.45, the text-oracle value.
+        var result = BinaryResult(((uint)PgType.Numeric, [0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94]));
+        Assert.Equal(PgCodecs.Numeric.Decode("123.45"), result.Get<decimal>(0, 0));
+        Assert.Equal(PgCodecs.Numeric.Decode("123.45"), result.Get(0, 0, PgCodecs.Numeric));
     }
 
     [Fact]
-    public void BinaryRefusal_Text_D90_4()
+    public void BinaryDecode_Text_E90_2()
     {
         var result = BinaryResult(((uint)PgType.Text, Encoding.UTF8.GetBytes("hello")));
-        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.Text));
+        Assert.Equal("hello", result.Get<string>(0, 0));
+        Assert.Equal("hello", result.Get(0, 0, PgCodecs.Text));
         Assert.Throws<InvalidOperationException>(() => result.GetText(0, 0));
+
+        var invalid = BinaryResult(((uint)PgType.Text, [0xFF, 0xFE]));
+        Assert.Throws<FormatException>(() => invalid.Get<string>(0, 0));
+        Assert.Throws<FormatException>(() => invalid.Get(0, 0, PgCodecs.Text));
     }
 
     [Fact]
-    public void BinaryRefusal_Json_D90_4()
+    public void BinaryDecode_Json_E90_3()
     {
         var result = BinaryResult(((uint)PgType.Json, Encoding.UTF8.GetBytes("{}")));
-        Assert.Throws<NotSupportedException>(() => result.Get<JsonElement>(0, 0));
+        Assert.Equal(JsonValueKind.Object, result.Get<JsonElement>(0, 0).ValueKind);
+        Assert.Equal("{}", result.Get<JsonElement>(0, 0).GetRawText());
+        Assert.Equal("{}", result.Get(0, 0, PgCodecs.Json).GetRawText());
+
+        var invalidUtf8 = BinaryResult(((uint)PgType.Json, [0xFF]));
+        Assert.Throws<FormatException>(() => invalidUtf8.Get<JsonElement>(0, 0));
+
+        var truncated = BinaryResult(((uint)PgType.Json, Encoding.UTF8.GetBytes("{")));
+        Assert.ThrowsAny<JsonException>(() => truncated.Get<JsonElement>(0, 0));
     }
 
     [Fact]
@@ -419,13 +443,28 @@ public sealed partial class WireBinaryResultTests
     }
 
     [Fact]
-    public void BinaryMixed_SMinReadsAndRRefusesSameRow_D90_4()
+    public void BinaryMixed_R2DecodesAndDeferredRefusesSameRow_E90_1_E90_4()
     {
+        // Both halves mandatory (revised brief r2): the R2 numeric column decodes
+        // post-column, and the deferred array column still refuses explicitly
+        // in the same row with D-90-4 force.
         var result = BinaryResult(
             ((uint)PgType.Int32, PayloadOf(PgParameter.Int32(5))),
-            ((uint)PgType.Numeric, [9, 9]));
+            ((uint)PgType.Numeric, [0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94]),
+            ((uint)PgType.Int32Array, Encoding.UTF8.GetBytes("{1,2}")));
         Assert.Equal(5, result.Get<int>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get<decimal>(0, 1));
+        Assert.Equal(123.45m, result.Get<decimal>(0, 1));
+        Assert.Equal(123.45m, result.Get(0, 1, PgCodecs.Numeric));
+        Assert.Throws<NotSupportedException>(() => result.Get<int[]>(0, 2));
+        Assert.Throws<NotSupportedException>(() => result.Get(0, 2, PgCodecs.Int32Array));
+
+        // Original step-1 payloads preserved: [9,9] numeric is truncated ->
+        // explicit malformed refusal; the S_min column still reads.
+        var malformed = BinaryResult(
+            ((uint)PgType.Int32, PayloadOf(PgParameter.Int32(5))),
+            ((uint)PgType.Numeric, [9, 9]));
+        Assert.Equal(5, malformed.Get<int>(0, 0));
+        Assert.Throws<FormatException>(() => malformed.Get<decimal>(0, 1));
     }
 
     // --- D-90-5: buffered/streaming-core parity -------------------------------
@@ -580,38 +619,63 @@ public sealed partial class WireBinaryResultTests
     }
 
     [Fact]
-    public void BinaryRefusal_Varchar_D90_4()
+    public void BinaryDecode_Varchar_E90_2()
     {
         var result = BinaryResult(((uint)PgType.Varchar, Encoding.UTF8.GetBytes("hello")));
-        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.Varchar));
+        Assert.Equal("hello", result.Get<string>(0, 0));
+        Assert.Equal("hello", result.Get(0, 0, PgCodecs.Varchar));
+
+        var invalid = BinaryResult(((uint)PgType.Varchar, [0xC3, 0x28]));
+        Assert.Throws<FormatException>(() => invalid.Get<string>(0, 0));
+        Assert.Throws<FormatException>(() => invalid.Get(0, 0, PgCodecs.Varchar));
     }
 
     [Fact]
-    public void BinaryRefusal_Char_D90_4()
+    public void BinaryDecode_Char_E90_2()
     {
         var result = BinaryResult(((uint)PgType.Char, Encoding.UTF8.GetBytes("hello")));
-        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.Char));
+        Assert.Equal("hello", result.Get<string>(0, 0));
+        Assert.Equal("hello", result.Get(0, 0, PgCodecs.Char));
+
+        var invalid = BinaryResult(((uint)PgType.Char, [0xC3, 0x28]));
+        Assert.Throws<FormatException>(() => invalid.Get<string>(0, 0));
+        Assert.Throws<FormatException>(() => invalid.Get(0, 0, PgCodecs.Char));
     }
 
     [Fact]
-    public void BinaryRefusal_Jsonb_D90_4()
+    public void BinaryDecode_Jsonb_E90_3()
     {
         var result = BinaryResult(((uint)PgType.Jsonb, [1, .. Encoding.UTF8.GetBytes("{}")]));
-        Assert.Throws<NotSupportedException>(() => result.Get<JsonElement>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.Jsonb));
+        Assert.Equal("{}", result.Get<JsonElement>(0, 0).GetRawText());
+        Assert.Equal("{}", result.Get(0, 0, PgCodecs.Jsonb).GetRawText());
+
+        var wrongVersion = BinaryResult(((uint)PgType.Jsonb, [2, .. Encoding.UTF8.GetBytes("{}")]));
+        Assert.Throws<FormatException>(() => wrongVersion.Get<JsonElement>(0, 0));
+        Assert.Throws<FormatException>(() => wrongVersion.Get(0, 0, PgCodecs.Jsonb));
+
+        var empty = BinaryResult(((uint)PgType.Jsonb, []));
+        Assert.Throws<FormatException>(() => empty.Get<JsonElement>(0, 0));
+
+        var truncated = BinaryResult(((uint)PgType.Jsonb, [1]));
+        Assert.ThrowsAny<JsonException>(() => truncated.Get<JsonElement>(0, 0));
     }
 
     [JsonSerializable(typeof(string))]
     private partial class StringJsonContext : JsonSerializerContext;
 
     [Fact]
-    public void BinaryRefusal_JsonObject_D90_4()
+    public void BinaryDecode_JsonObject_E90_3()
     {
         var codec = PgCodecs.JsonObject(StringJsonContext.Default.String);
         var result = BinaryResult(((uint)PgType.Jsonb, [1, .. Encoding.UTF8.GetBytes("\"abc\"")]));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, codec));
+        Assert.Equal("abc", result.Get(0, 0, codec));
+        Assert.Equal("abc", codec.DecodeBinary([1, .. Encoding.UTF8.GetBytes("\"abc\"")]));
+
+        var malformed = BinaryResult(((uint)PgType.Jsonb, [1, .. Encoding.UTF8.GetBytes("not json")]));
+        Assert.Throws<JsonException>(() => malformed.Get(0, 0, codec));
+
+        var wrongVersion = BinaryResult(((uint)PgType.Jsonb, [0, .. Encoding.UTF8.GetBytes("\"abc\"")]));
+        Assert.Throws<FormatException>(() => wrongVersion.Get(0, 0, codec));
     }
 
     // --- Corrective r2 / ACT-D90-2-STREAM: reader consumer path ---------------
