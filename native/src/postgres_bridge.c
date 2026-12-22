@@ -3,6 +3,9 @@
  * https://github.com/Midwess/pglite-rs/blob/f1bf157a857fdbf623439da804139d9c6ea37361/native/smoke.c
  * and its engine.rs. No Rust runtime is linked.
  */
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1
+#endif
 #include "pginline.h"
 #include "host_isolation.h"
 #include "cancel.h"
@@ -15,6 +18,18 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(_WIN32)
+/* S3 spawn-child prototype (Linux only; see spawn_child_start below). */
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#endif
 
 /* Native engine ABI, pinned by the experimental build script. */
 struct Port;
@@ -476,6 +491,298 @@ static int close_call(int argc, char **argv)
     return CALL_OK;
 }
 
+/* ---- S3 internal spawn-child prototype (issue #88, Linux only) ----
+ * Reachable only through the internal gate PGINLINE_SPAWN_CHILD_PROTOTYPE=1
+ * in the host process environment. There is deliberately no public ABI,
+ * no socket query transport and no per-session routing in this step: a
+ * gated lifetime spawns the bundled bin/postgres from the resolved
+ * runtime directory as a supervised child postmaster on a private unix
+ * socket, waits for socket readiness and stops it under supervision on
+ * close. Every exchange on a gated lifetime is rejected explicitly; a
+ * gated start can never fall back to the default --single backend.
+ *
+ * Orphan safety (Linux): the child sets PR_SET_PDEATHSIG=SIGINT before
+ * exec, so a dying host/worker thread makes the kernel ask the
+ * postmaster for a fast shutdown (SIGINT; a smart SIGTERM shutdown
+ * would wait for connected backends and could leave the orphan alive).
+ * The classic fork/prctl race is closed by comparing getppid() with the
+ * pid captured before fork. Platforms without PR_SET_PDEATHSIG have no
+ * parent-death mechanism usable inside an exec'd postmaster, so the
+ * prototype is explicitly gated off there (spawn_child_start fails and
+ * stays fail-closed) instead of spawning unsupervised. */
+static volatile int spawn_lifetime;
+
+static void spawn_set_error(char *err, size_t err_size, const char *message)
+{
+    if (err && err_size)
+        snprintf(err, err_size, "%s", message);
+}
+
+#if defined(__linux__) && !defined(_WIN32)
+/* The engine link wraps getenv/kill for the embedded archive objects
+ * (host_isolation.c); bridge objects must use the real calls for the
+ * host environment and to signal the supervised child. */
+extern char *__real_getenv(const char *name);
+extern int __real_kill(pid_t pid, int signo);
+
+static pid_t spawn_pid = -1;
+static char spawn_sock_dir[1024];
+static char spawn_sock_path[108];
+static char spawn_log_path[1100];
+
+static long long spawn_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void spawn_sleep_ms(long ms)
+{
+    struct timespec req = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+}
+
+static void spawn_cleanup_sockdir(void)
+{
+    if (spawn_sock_path[0]) unlink(spawn_sock_path);
+    if (spawn_log_path[0]) unlink(spawn_log_path);
+    if (spawn_sock_dir[0]) rmdir(spawn_sock_dir);
+    spawn_sock_path[0] = spawn_log_path[0] = spawn_sock_dir[0] = '\0';
+}
+
+/* Returns 1 when reaped (status stored), 0 on timeout, -1 on error. */
+static int spawn_wait_ms(pid_t pid, int timeout_ms, int *status)
+{
+    long long deadline = spawn_now_ms() + timeout_ms;
+    for (;;) {
+        int st;
+        pid_t rc = waitpid(pid, &st, WNOHANG);
+        if (rc == pid) { *status = st; return 1; }
+        if (rc < 0 && errno != EINTR) return -1;
+        if (spawn_now_ms() >= deadline) return 0;
+        spawn_sleep_ms(25);
+    }
+}
+
+/* One readiness probe: a completed unix connect to the postmaster
+ * socket. Connect-only is the S3 readiness signal; the transport step
+ * must replace it with a full startup handshake. */
+static int spawn_socket_ready(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t len = strlen(path);
+    if (len >= sizeof(addr.sun_path)) { close(fd); return 0; }
+    memcpy(addr.sun_path, path, len + 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        close(fd);
+        return 1;
+    }
+    if (errno != EINPROGRESS) { close(fd); return 0; }
+    struct pollfd pfd = { fd, POLLOUT, 0 };
+    int ready = 0;
+    if (poll(&pfd, 1, 50) > 0) {
+        int so_error = 0;
+        socklen_t opt_len = sizeof(so_error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &opt_len) == 0 && !so_error)
+            ready = 1;
+    }
+    close(fd);
+    return ready;
+}
+#endif /* __linux__ */
+
+static int spawn_prototype_enabled(void)
+{
+#if defined(__linux__) && !defined(_WIN32)
+    const char *value = __real_getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+#else
+    const char *value = getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+#endif
+    return value && !strcmp(value, "1");
+}
+
+static int spawn_child_stop(char *err, size_t err_size);
+
+#if defined(__linux__) && !defined(_WIN32)
+static int spawn_child_start(const char *data_dir, const char *runtime_dir,
+                             char *err, size_t err_size)
+{
+    char message[512];
+    if (spawn_pid > 0) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype already has a supervised child");
+        return -1;
+    }
+    /* sun_path is 108 bytes; reserve room for the mkdtemp suffix and
+     * "/.s.PGSQL.5432" before creating anything. */
+    if (strlen(data_dir) + 30 >= 108) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype: data directory path leaves no room for a private unix socket path (<108 bytes)");
+        return -1;
+    }
+    size_t program_len = strlen(runtime_dir) + strlen("/bin/postgres") + 1;
+    char *program = malloc(program_len);
+    if (!program) {
+        spawn_set_error(err, err_size, "Cannot allocate spawn-child program path");
+        return -1;
+    }
+    snprintf(program, program_len, "%s/bin/postgres", runtime_dir);
+    if (access(program, X_OK) != 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: staged runtime has no executable bin/postgres at '%s' (%s); refusing to fall back to the default backend",
+            program, strerror(saved));
+        spawn_set_error(err, err_size, message);
+        free(program);
+        return -1;
+    }
+    spawn_sock_dir[0] = spawn_sock_path[0] = spawn_log_path[0] = '\0';
+    int dir_len = snprintf(spawn_sock_dir, sizeof(spawn_sock_dir),
+                           "%s/.pgsockXXXXXX", data_dir);
+    if (dir_len < 0 || (size_t)dir_len >= sizeof(spawn_sock_dir)) {
+        spawn_set_error(err, err_size, "Spawn-child prototype: socket directory path too long");
+        free(program);
+        return -1;
+    }
+    if (!mkdtemp(spawn_sock_dir)) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: cannot create private socket directory under data directory: %s",
+            strerror(saved));
+        spawn_set_error(err, err_size, message);
+        free(program);
+        return -1;
+    }
+    snprintf(spawn_sock_path, sizeof(spawn_sock_path), "%s/.s.PGSQL.5432", spawn_sock_dir);
+    snprintf(spawn_log_path, sizeof(spawn_log_path), "%s/postmaster.log", spawn_sock_dir);
+    int log_fd = open(spawn_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (log_fd < 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: cannot create postmaster log file: %s", strerror(saved));
+        spawn_set_error(err, err_size, message);
+        spawn_cleanup_sockdir();
+        free(program);
+        return -1;
+    }
+    char *args[] = {
+        program, "-D", (char *)data_dir, "-k", spawn_sock_dir,
+        "-c", "listen_addresses=",
+        "-c", "max_connections=8",
+        "-c", "shared_memory_type=mmap",
+        "-c", "dynamic_shared_memory_type=mmap",
+        NULL
+    };
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Child between fork and exec: async-signal-safe calls only. */
+        (void)setsid();
+        if (prctl(PR_SET_PDEATHSIG, SIGINT) != 0) _exit(126);
+        if (getppid() != parent_pid) _exit(127);
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0)
+            _exit(126);
+        close_range(3u, UINT_MAX, 0);
+        execv(program, args);
+        _exit(127);
+    }
+    close(log_fd);
+    if (pid < 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: fork failed: %s", strerror(saved));
+        spawn_set_error(err, err_size, message);
+        spawn_cleanup_sockdir();
+        free(program);
+        return -1;
+    }
+    free(program);
+    spawn_pid = pid;
+    long long deadline = spawn_now_ms() + 15000;
+    for (;;) {
+        int status;
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+        if (rc == pid) {
+            snprintf(message, sizeof(message),
+                "Spawn-child prototype: bin/postgres exited during startup (status %d); refusing to fall back to the default backend",
+                status);
+            spawn_set_error(err, err_size, message);
+            spawn_pid = -1;
+            spawn_cleanup_sockdir();
+            return -1;
+        }
+        if (spawn_socket_ready(spawn_sock_path)) return 0;
+        if (spawn_now_ms() >= deadline) {
+            spawn_set_error(err, err_size,
+                "Spawn-child prototype: postmaster never became ready on its private unix socket; supervised stop applied, refusing to fall back to the default backend");
+            (void)spawn_child_stop(NULL, 0);
+            return -1;
+        }
+        spawn_sleep_ms(50);
+    }
+}
+
+static int spawn_child_stop(char *err, size_t err_size)
+{
+    if (spawn_pid <= 0) {
+        spawn_cleanup_sockdir();
+        spawn_lifetime = 0;
+        return 0;
+    }
+    pid_t pid = spawn_pid;
+    int status = 0;
+    /* SIGINT to the postmaster requests fast shutdown (terminates
+     * backends, checkpoints, exits); escalate to the process group. */
+    (void)__real_kill(pid, SIGINT);
+    int done = spawn_wait_ms(pid, 10000, &status);
+    if (done == 0) {
+        (void)__real_kill(-pid, SIGTERM);
+        done = spawn_wait_ms(pid, 2000, &status);
+    }
+    if (done == 0) {
+        (void)__real_kill(-pid, SIGKILL);
+        pid_t rc;
+        do {
+            rc = waitpid(pid, &status, 0);
+        } while (rc < 0 && errno == EINTR);
+        done = rc == pid ? 1 : -1;
+    }
+    spawn_pid = -1;
+    spawn_lifetime = 0;
+    spawn_cleanup_sockdir();
+    if (done != 1) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype: supervised child was not reaped");
+        return -1;
+    }
+    return 0;
+}
+#else /* !__linux__ */
+static int spawn_child_start(const char *data_dir, const char *runtime_dir,
+                             char *err, size_t err_size)
+{
+    (void)data_dir; (void)runtime_dir;
+    spawn_set_error(err, err_size,
+        "Spawn-child prototype is gated off on this platform: no parent-death orphan mechanism in the prototype (Linux PR_SET_PDEATHSIG only); refusing to fall back to the default backend");
+    return -1;
+}
+
+static int spawn_child_stop(char *err, size_t err_size)
+{
+    (void)err; (void)err_size;
+    spawn_lifetime = 0;
+    return 0;
+}
+#endif /* __linux__ */
+
 static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginline_buffer *out)
 {
     int isolate = pginline_worker_isolate(data_dir);
@@ -486,6 +793,18 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     }
     pginline_clear_diagnostics();
     pginline_install_diagnostics();
+    if (spawn_prototype_enabled()) {
+        /* Gated prototype lifetime: supervised child only. Any failure
+         * is an explicit startup failure; there is no fallback to the
+         * --single path below in this branch. */
+        char message[512];
+        message[0] = '\0';
+        if (spawn_child_start(data_dir, runtime_dir, message, sizeof(message)) != 0)
+            return fail(out, PGINLINE_STARTUP_FAILED,
+                message[0] ? message : "Spawn-child prototype start failed");
+        spawn_lifetime = 1;
+        return PGINLINE_OK;
+    }
 #ifdef _WIN32
     const char *program_suffix = "/bin/postgres.exe";
 #else
@@ -588,6 +907,17 @@ static int32_t exchange_engine(const uint8_t *input, size_t length,
 
 static int32_t close_engine(pginline_buffer *out)
 {
+    if (spawn_lifetime) {
+        /* No in-process backend was ever started in a gated lifetime;
+         * supervised stop + reap is the whole shutdown. */
+        char message[512];
+        message[0] = '\0';
+        int stopped = spawn_child_stop(message, sizeof(message));
+        free(response); response = NULL; response_capacity = response_size = 0;
+        return stopped == 0 ? PGINLINE_OK :
+            fail(out, PGINLINE_ENGINE_FAILED,
+                 message[0] ? message : "Spawn-child prototype supervised stop failed");
+    }
     pginline_clear_diagnostics();
     int rc = pgl_native_call(close_call, 0, NULL);
     end_exchange();
@@ -938,6 +1268,8 @@ static int32_t exchange_request(pginline_session_handle session_handle,
     pginline_mutex_lock(&api_lock);
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
+    else if (spawn_lifetime) rc = fail(out, PGINLINE_INVALID_STATE,
+        "Spawn-child prototype lifetime has no socket query transport yet (step S3); refusing to fall back to the default backend");
     else {
         struct request req = {.op = OP_EXCHANGE, .input = input, .length = length,
             .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context,

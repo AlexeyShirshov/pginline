@@ -14,10 +14,21 @@ source "$root/scripts/linux-rid.sh"
 test -f "$build/bridge/libpginline.so"
 test -f "$build/build-info.txt"
 test -x "$install/bin/initdb"
+# S3: the install tree must carry the exact bin/postgres the spawn-child
+# prototype execs. Failing here is explicit: a staged payload is never
+# silently incomplete. Payloads staged before this step have no
+# bin/postgres (and an ABI8 manifest); they keep working on the default
+# --single path and the spawn gate refuses them by name at open.
+test -x "$install/bin/postgres"
 test -f "$install/lib/postgresql/plpgsql.so"
 test ! -e "$stage"
-mkdir -p "$stage/native" "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/notices"
+mkdir -p "$stage/native" "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/notices" "$stage/runtime/bin"
 cp "$build/bridge/libpginline.so" "$stage/native/"
+# Copy before create-runtime-manifest.py runs: its schema-1 files map then
+# records sha256(bin/postgres) automatically, so present/mismatch/missing
+# are distinguished by the manifest identity checks downstream.
+install -m 0755 "$install/bin/postgres" "$stage/runtime/bin/postgres"
+echo "PASS: bin-postgres-staged"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
 # Ship the reviewed PL/pgSQL and pgvector modules, not arbitrary contrib libraries.
 # The stock module expects backend symbols in the executable's global scope.
