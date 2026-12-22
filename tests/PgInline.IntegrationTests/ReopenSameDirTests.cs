@@ -69,19 +69,25 @@ public sealed class ReopenSameDirTests
         var dataDirectory = NewDataDirectory();
         try
         {
+            Mark("t2-before-open1");
             await using (var engine = Engine.Open(dataDirectory))
             {
+                Mark("t2-after-open1");
                 engine.Execute("CREATE TABLE reopen_marker (id int PRIMARY KEY, note text)");
                 Assert.Equal(1, engine.ExecuteNonQuery(
                     "INSERT INTO reopen_marker VALUES ($1, $2)",
                     PgParameter.Int32(87), PgParameter.Text("committed-before-dispose-async")));
             }
+            Mark("t2-after-dispose1");
 
+            Mark("t2-before-open2");
             using (var reopened = Engine.Open(dataDirectory))
             {
+                Mark("t2-after-open2");
                 Assert.Equal("committed-before-dispose-async",
                     reopened.Scalar<string>("SELECT note FROM reopen_marker WHERE id = 87"));
             }
+            Mark("t2-after-dispose2");
         }
         finally { DeleteTree(dataDirectory); }
     }
