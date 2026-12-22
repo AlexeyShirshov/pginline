@@ -20,17 +20,21 @@ public readonly struct PgValue<T>
 }
 
 /// <summary>Explicit, database-local typed conversion. No reflective registry
-/// or automatic invocation on the native worker. Results are PostgreSQL text;
-/// an optional binary encoder is used only for parameter binding.</summary>
+/// or automatic invocation on the native worker. Text results use the text
+/// encoder/decoder; an optional binary encoder is used for parameter binding.
+/// An optional binary decoder reads binary-format results when they are
+/// requested; a codec without one refuses binary fields explicitly instead of
+/// falling back to text decoding.</summary>
 public sealed class PgCodec<T>
 {
     private readonly Func<T, string> _encode;
     private readonly Func<string, T> _decode;
     private readonly Func<T, byte[]>? _encodeBinary;
+    private readonly Func<byte[], T>? _decodeBinary;
     public uint TypeOid { get; }
 
     public PgCodec(uint typeOid, Func<T, string> encode, Func<string, T> decode,
-        Func<T, byte[]>? encodeBinary = null)
+        Func<T, byte[]>? encodeBinary = null, Func<byte[], T>? decodeBinary = null)
     {
         if (typeOid == 0) throw new ArgumentException("An explicit PostgreSQL OID is required.", nameof(typeOid));
         ArgumentNullException.ThrowIfNull(encode);
@@ -39,6 +43,7 @@ public sealed class PgCodec<T>
         _encode = encode;
         _decode = decode;
         _encodeBinary = encodeBinary;
+        _decodeBinary = decodeBinary;
     }
 
     public string Encode(T value)
@@ -53,6 +58,14 @@ public sealed class PgCodec<T>
     {
         ArgumentNullException.ThrowIfNull(text);
         return _decode(text);
+    }
+
+    public T DecodeBinary(byte[] value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (_decodeBinary is null)
+            throw new NotSupportedException($"PostgreSQL OID {TypeOid} has no binary decoder; binary result fields cannot be read as {typeof(T).Name}.");
+        return _decodeBinary(value) ?? throw new InvalidOperationException("A binary codec cannot decode SQL NULL as bytes.");
     }
 
     public PgParameter Bind(T value)
@@ -71,5 +84,12 @@ public sealed class PgCodec<T>
         if (actualOid != TypeOid)
             throw new InvalidCastException($"Expected PostgreSQL OID {TypeOid}, received {actualOid}.");
         return value is null ? PgValue<T>.Null : new PgValue<T>(Decode(value));
+    }
+
+    internal PgValue<T> ReadBinary(uint actualOid, byte[]? value)
+    {
+        if (actualOid != TypeOid)
+            throw new InvalidCastException($"Expected PostgreSQL OID {TypeOid}, received {actualOid}.");
+        return value is null ? PgValue<T>.Null : new PgValue<T>(DecodeBinary(value));
     }
 }

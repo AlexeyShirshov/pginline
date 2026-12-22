@@ -20,7 +20,7 @@ internal sealed class WireRequest
         return w.Finish();
     }
 
-    internal static byte[] Query(string sql, PgParameter[] parameters)
+    internal static byte[] Query(string sql, PgParameter[] parameters, PgFormat resultFormat = PgFormat.Text)
     {
         ArgumentNullException.ThrowIfNull(parameters);
         if (parameters.Length > ushort.MaxValue) throw new ArgumentException("Too many PostgreSQL parameters.", nameof(parameters));
@@ -32,7 +32,7 @@ internal sealed class WireRequest
         }
         var w = new WireRequest();
         w.Parse("", sql, types);
-        w.BindValues("", parameters);
+        w.BindValues("", parameters, resultFormat);
         w.ExecutePortal();
         return w.Sync();
     }
@@ -46,10 +46,10 @@ internal sealed class WireRequest
         return w.Sync();
     }
 
-    internal static byte[] Bind(string name, PgParameter[] parameters)
+    internal static byte[] Bind(string name, PgParameter[] parameters, PgFormat resultFormat = PgFormat.Text)
     {
         var w = new WireRequest();
-        w.BindValues(name, parameters);
+        w.BindValues(name, parameters, resultFormat);
         w.ExecutePortal();
         return w.Sync();
     }
@@ -75,8 +75,10 @@ internal sealed class WireRequest
         End(start);
     }
 
-    private void BindValues(string name, PgParameter[] parameters)
+    private void BindValues(string name, PgParameter[] parameters, PgFormat resultFormat)
     {
+        if (resultFormat is not (PgFormat.Text or PgFormat.Binary))
+            throw new ArgumentOutOfRangeException(nameof(resultFormat));
         int start = Begin('B');
         CString(""); // unnamed portal; a complete Execute consumes it
         CString(name);
@@ -98,7 +100,18 @@ internal sealed class WireRequest
                 Write(bytes);
             }
         }
-        Count(0); // text result format, including unknown OIDs
+        // Result format codes: zero codes mean text for every column (the default,
+        // including unknown OIDs). One code applies to every column, which is the
+        // only binary request this layer can express before execution: the column
+        // list and types are not known until the server describes the portal.
+        // A mixed query therefore delivers binary fields for every column; columns
+        // without a binary decoder refuse explicitly when read.
+        if (resultFormat == PgFormat.Binary)
+        {
+            Count(1);
+            Count((int)PgFormat.Binary);
+        }
+        else Count(0);
         End(start);
     }
 

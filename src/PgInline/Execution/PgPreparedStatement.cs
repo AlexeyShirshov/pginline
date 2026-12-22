@@ -41,7 +41,7 @@ public sealed class PgPreparedStatement : IDisposable, IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_closeTask is not null, this);
-            return _owner.StartReaderAsync(PgInline.PreparedPacket(_name, _types, parameters), options);
+            return _owner.StartReaderAsync(PgInline.PreparedPacket(_name, _types, parameters, options.ResultFormat), options);
         }
     }
 

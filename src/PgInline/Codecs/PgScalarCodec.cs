@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
@@ -35,6 +36,156 @@ internal static partial class PgScalarCodec
         };
         return decoded is T typed ? typed :
             throw new InvalidCastException($"PostgreSQL OID {oid} cannot be read as {typeof(T).Name}.");
+    }
+
+    private static readonly DateOnly s_dateEpoch = new(2000, 1, 1);
+    private static readonly long s_timestampEpochTicks = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Unspecified).Ticks;
+
+    // Inverse of the binary parameter definitions in PgParameter (fixed-width
+    // big-endian integers, microseconds since the PostgreSQL epoch, and the
+    // timetz/interval field layouts). Types without a binary definition here
+    // refuse with NotSupportedException; malformed lengths and ranges refuse
+    // with FormatException, mirroring the text decoder above.
+    internal static T DecodeBinary<T>(uint oid, ReadOnlySpan<byte> value)
+    {
+        void Require(ReadOnlySpan<byte> span, int length)
+        {
+            if (span.Length != length)
+                throw new FormatException($"Invalid PostgreSQL binary field length for OID {oid}.");
+        }
+        long MicrosToTicks(ReadOnlySpan<byte> bytes)
+        {
+            try { return checked(BinaryPrimitives.ReadInt64BigEndian(bytes) * 10); }
+            catch (OverflowException ex) { throw new FormatException("PostgreSQL binary temporal value out of range.", ex); }
+        }
+        long TimestampTicks(ReadOnlySpan<byte> bytes)
+        {
+            try { return checked(s_timestampEpochTicks + MicrosToTicks(bytes)); }
+            catch (OverflowException ex) { throw new FormatException("PostgreSQL binary timestamp out of range.", ex); }
+        }
+        TimeOnly DecodeTimeOfDay(long ticks)
+        {
+            if ((ulong)ticks >= (ulong)TimeSpan.TicksPerDay)
+                throw new FormatException("PostgreSQL binary time of day out of range.");
+            return TimeOnly.FromTimeSpan(new TimeSpan(ticks));
+        }
+
+        object decoded;
+        switch ((PgType)oid)
+        {
+            case PgType.Boolean:
+                Require(value, 1);
+                decoded = value[0] switch
+                {
+                    0 => false,
+                    1 => true,
+                    _ => throw new FormatException("Invalid PostgreSQL boolean.")
+                };
+                break;
+            case PgType.Int16:
+                Require(value, 2);
+                decoded = BinaryPrimitives.ReadInt16BigEndian(value);
+                break;
+            case PgType.Int32:
+                Require(value, 4);
+                decoded = BinaryPrimitives.ReadInt32BigEndian(value);
+                break;
+            case PgType.Int64:
+                Require(value, 8);
+                decoded = BinaryPrimitives.ReadInt64BigEndian(value);
+                break;
+            case PgType.Oid:
+            case PgType.Xid:
+                Require(value, 4);
+                decoded = BinaryPrimitives.ReadUInt32BigEndian(value);
+                break;
+            case PgType.Xid8:
+                Require(value, 8);
+                decoded = BinaryPrimitives.ReadUInt64BigEndian(value);
+                break;
+            case PgType.Float32:
+                Require(value, 4);
+                decoded = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32BigEndian(value));
+                break;
+            case PgType.Float64:
+                Require(value, 8);
+                decoded = BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64BigEndian(value));
+                break;
+            case PgType.Bytea:
+                decoded = value.ToArray();
+                break;
+            case PgType.Uuid:
+                Require(value, 16);
+                decoded = new Guid(value.ToArray(), bigEndian: true);
+                break;
+            case PgType.Date:
+                decoded = DecodeDate(value);
+                break;
+            case PgType.Time:
+                Require(value, 8);
+                decoded = DecodeTimeOfDay(MicrosToTicks(value));
+                break;
+            case PgType.Timestamp:
+                decoded = DecodeTimestamp(value);
+                break;
+            case PgType.TimestampTz:
+                decoded = DecodeTimestampTz(value);
+                break;
+            case PgType.TimeTz:
+                decoded = DecodeTimeTz(value);
+                break;
+            case PgType.Interval:
+                Require(value, 16);
+                decoded = new PgInterval(
+                    BinaryPrimitives.ReadInt32BigEndian(value.Slice(12)),
+                    BinaryPrimitives.ReadInt32BigEndian(value.Slice(8)),
+                    BinaryPrimitives.ReadInt64BigEndian(value));
+                break;
+            case PgType.Tid:
+                Require(value, 6);
+                decoded = new PgTid(
+                    BinaryPrimitives.ReadUInt32BigEndian(value),
+                    BinaryPrimitives.ReadUInt16BigEndian(value.Slice(4)));
+                break;
+            default:
+                throw new NotSupportedException($"No binary codec for PostgreSQL OID {oid}; read this field in text result format.");
+        }
+        return decoded is T typed ? typed :
+            throw new InvalidCastException($"PostgreSQL OID {oid} cannot be read as {typeof(T).Name}.");
+
+        DateOnly DecodeDate(ReadOnlySpan<byte> span)
+        {
+            Require(span, 4);
+            long dayNumber = (long)s_dateEpoch.DayNumber + BinaryPrimitives.ReadInt32BigEndian(span);
+            if (dayNumber < DateOnly.MinValue.DayNumber || dayNumber > DateOnly.MaxValue.DayNumber)
+                throw new FormatException("PostgreSQL binary date out of range.");
+            return DateOnly.FromDayNumber((int)dayNumber);
+        }
+        DateTime DecodeTimestamp(ReadOnlySpan<byte> span)
+        {
+            Require(span, 8);
+            long ticks = TimestampTicks(span);
+            if ((ulong)ticks > (ulong)DateTime.MaxValue.Ticks)
+                throw new FormatException("PostgreSQL binary timestamp out of range.");
+            return DateTime.SpecifyKind(new DateTime(ticks), DateTimeKind.Unspecified);
+        }
+        DateTimeOffset DecodeTimestampTz(ReadOnlySpan<byte> span)
+        {
+            Require(span, 8);
+            long ticks = TimestampTicks(span);
+            if ((ulong)ticks > (ulong)DateTime.MaxValue.Ticks)
+                throw new FormatException("PostgreSQL binary timestamptz out of range.");
+            return new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+        PgTimeTz DecodeTimeTz(ReadOnlySpan<byte> span)
+        {
+            Require(span, 12);
+            TimeOnly time = DecodeTimeOfDay(MicrosToTicks(span[..8]));
+            long eastSeconds = -(long)BinaryPrimitives.ReadInt32BigEndian(span.Slice(8));
+            if (Math.Abs(eastSeconds) > 57_599)
+                throw new FormatException("PostgreSQL binary timetz offset out of range.");
+            return new PgTimeTz(time, TimeSpan.FromSeconds(eastSeconds));
+        }
     }
 
     private static decimal DecodeNumeric(string value)

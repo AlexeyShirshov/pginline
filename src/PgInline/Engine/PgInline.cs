@@ -109,7 +109,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     public Task<PgResult> QueryAsync(string sql, params PgParameter[] parameters) =>
         QueryAsync(sql, default(PgCommandOptions), parameters);
     public Task<PgResult> QueryAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
-        SubmitQuery(WireRequest.Query(sql, parameters), options);
+        SubmitQuery(WireRequest.Query(sql, parameters, options.ResultFormat), options);
 
     public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default) =>
         _ = await QueryAsync(sql, cancellationToken).ConfigureAwait(false);
@@ -169,9 +169,9 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     internal Task<PgResult> ExecutePreparedAsync(string name, uint[] types, PgParameter[] parameters, PgCommandOptions options) =>
-        SubmitQuery(PreparedPacket(name, types, parameters), options);
+        SubmitQuery(PreparedPacket(name, types, parameters, options.ResultFormat), options);
 
-    internal static byte[] PreparedPacket(string name, uint[] types, PgParameter[] parameters)
+    internal static byte[] PreparedPacket(string name, uint[] types, PgParameter[] parameters, PgFormat resultFormat = PgFormat.Text)
     {
         ArgumentNullException.ThrowIfNull(parameters);
         if (types.Length != parameters.Length)
@@ -182,7 +182,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             if (parameters[i].TypeOid != 0 && parameters[i].TypeOid != types[i])
                 throw new ArgumentException($"Parameter {i + 1} expects PostgreSQL OID {types[i]}.", nameof(parameters));
         }
-        return WireRequest.Bind(name, parameters);
+        return WireRequest.Bind(name, parameters, resultFormat);
     }
 
     internal Task ClosePreparedAsync(string name)
@@ -230,7 +230,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     internal bool OwnsTransaction(PgTransaction transaction) => ReferenceEquals(Volatile.Read(ref _transaction), transaction);
     internal Task<PgResult> TransactionQueryAsync(PgTransaction transaction, string sql, PgCommandOptions options, PgParameter[] parameters) =>
-        SubmitQuery(parameters.Length == 0 ? WireRequest.Simple(sql) : WireRequest.Query(sql, parameters), options, transaction);
+        // The simple-query protocol cannot request a result format, so a binary
+        // request always takes the extended path even without parameters.
+        SubmitQuery(parameters.Length == 0 && options.ResultFormat == PgFormat.Text
+            ? WireRequest.Simple(sql)
+            : WireRequest.Query(sql, parameters, options.ResultFormat), options, transaction);
 
     internal Task TransactionCommandAsync(PgTransaction transaction, string sql, bool commit, bool cleanup,
         CancellationToken cancellationToken = default)
@@ -317,7 +321,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 WireReply reply;
                 try
                 {
-                    reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
+                    reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind, options.ResultFormat);
                 }
                 catch (InvalidDataException) { Fail(); throw; }
                 catch (NotSupportedException)
@@ -342,7 +346,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     public Task<PgRowReader> OpenReaderAsync(string sql, CancellationToken cancellationToken = default) =>
         StartReaderAsync(WireRequest.Simple(sql), new PgCommandOptions(cancellationToken));
     public Task<PgRowReader> OpenReaderAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
-        StartReaderAsync(WireRequest.Query(sql, parameters), options);
+        StartReaderAsync(WireRequest.Query(sql, parameters, options.ResultFormat), options);
 
     internal Task<PgRowReader> StartReaderAsync(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
     {
@@ -353,7 +357,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_closeTask is not null, this);
             EnsureNoReader();
-            reader = new PgRowReader(this, options.CancellationToken);
+            reader = new PgRowReader(this, options.CancellationToken, options.ResultFormat);
             _reader = reader;
             // Do not skip the producer job on queued cancellation: it must
             // always complete the reader and release its reservation on failure.

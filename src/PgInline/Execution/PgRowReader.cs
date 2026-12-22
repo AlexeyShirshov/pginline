@@ -31,11 +31,14 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private byte[]? _chunk;
     private int _chunkOffset;
     private string?[]? _row;
+    private byte[]?[]? _binaryRow;
+    private readonly bool _binaryResults;
     private bool _hasResult, _resultEnded, _finished, _disposed;
 
-    internal PgRowReader(PgInline owner, CancellationToken token)
+    internal PgRowReader(PgInline owner, CancellationToken token, PgFormat resultFormat = PgFormat.Text)
     {
         _owner = owner;
+        _binaryResults = resultFormat == PgFormat.Binary;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         _token = _cancellation.Token;
         _discardToken = _discard.Token;
@@ -57,15 +60,38 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     }
 
     private string?[] CurrentRow => _row ?? throw new InvalidOperationException("The reader is not positioned on a row.");
-    public bool IsNull(int ordinal) => CurrentRow[ordinal] is null;
-    public string? GetText(int ordinal) => CurrentRow[ordinal];
-    public T Get<T>(int ordinal) => PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid,
-        CurrentRow[ordinal] ?? throw new InvalidOperationException("The PostgreSQL field is NULL."));
-    public T Get<T>(int ordinal, PgCodec<T> codec) =>
-        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]).Value;
+    private bool IsBinary(int ordinal) => Fields[ordinal].Format == PgFormat.Binary;
+    private byte[]? BinaryValue(int ordinal) =>
+        (_binaryRow ?? throw new InvalidOperationException("The reader is not positioned on a row."))[ordinal];
 
-    public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec) =>
-        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
+    public bool IsNull(int ordinal) =>
+        IsBinary(ordinal) ? BinaryValue(ordinal) is null : CurrentRow[ordinal] is null;
+
+    public string? GetText(int ordinal) =>
+        IsBinary(ordinal)
+            ? throw new InvalidOperationException("The field is in binary result format and has no text representation; read it with a typed getter.")
+            : CurrentRow[ordinal];
+
+    public T Get<T>(int ordinal)
+    {
+        if (IsBinary(ordinal))
+        {
+            byte[] value = BinaryValue(ordinal) ?? throw new InvalidOperationException("The PostgreSQL field is NULL.");
+            return PgScalarCodec.DecodeBinary<T>(Fields[ordinal].TypeOid, value);
+        }
+        return PgScalarCodec.Decode<T>(Fields[ordinal].TypeOid,
+            CurrentRow[ordinal] ?? throw new InvalidOperationException("The PostgreSQL field is NULL."));
+    }
+
+    public T Get<T>(int ordinal, PgCodec<T> codec) => GetValue(ordinal, codec).Value;
+
+    public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec)
+    {
+        ArgumentNullException.ThrowIfNull(codec);
+        return IsBinary(ordinal)
+            ? codec.ReadBinary(Fields[ordinal].TypeOid, BinaryValue(ordinal))
+            : codec.Read(Fields[ordinal].TypeOid, CurrentRow[ordinal]);
+    }
 
     public T? GetNullable<T>(int ordinal) where T : struct => IsNull(ordinal) ? null : Get<T>(ordinal);
 
@@ -155,6 +181,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             if (_finished) return false;
             _discardToken.ThrowIfCancellationRequested();
             _row = null;
+            _binaryRow = null;
             if (!_hasResult || _resultEnded) return false;
             return await ReadRowAsync(materialize: true).ConfigureAwait(false);
         }
@@ -176,6 +203,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             if (_finished) return false;
             _discardToken.ThrowIfCancellationRequested();
             _row = null;
+            _binaryRow = null;
             while (_hasResult && !_resultEnded)
                 _ = await ReadRowAsync(materialize: false).ConfigureAwait(false);
             if (_finished) return false;
@@ -193,6 +221,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     {
         _hasResult = false;
         _resultEnded = false;
+        _binaryRow = null;
         Fields = Array.Empty<PgField>();
         CommandTag = "";
         while (true)
@@ -201,7 +230,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             switch (kind)
             {
                 case 'T':
-                    Fields = Array.AsReadOnly(WireResult.ReadFields(await BodyAsync(length).ConfigureAwait(false)));
+                    Fields = Array.AsReadOnly(WireResult.ReadFields(await BodyAsync(length).ConfigureAwait(false), _binaryResults));
                     _hasResult = true;
                     return true;
                 case 'C':
@@ -239,7 +268,17 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             {
                 case 'D':
                     if (materialize)
-                        _row = WireResult.ReadRow(await BodyAsync(length).ConfigureAwait(false), Fields.Count);
+                    {
+                        if (_binaryResults)
+                        {
+                            (_row, _binaryRow) = WireResult.ReadRowValues(await BodyAsync(length).ConfigureAwait(false), Fields);
+                        }
+                        else
+                        {
+                            _row = WireResult.ReadRow(await BodyAsync(length).ConfigureAwait(false), Fields.Count);
+                            _binaryRow = null;
+                        }
+                    }
                     else
                         await SkipAsync(length).ConfigureAwait(false);
                     return true;
@@ -349,6 +388,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
         var error = await _producer.Task.ConfigureAwait(false);
         _finished = true;
         _row = null;
+        _binaryRow = null;
         Release();
         if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
     }
@@ -360,6 +400,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
         var error = await _producer.Task.ConfigureAwait(false);
         _finished = true;
         _row = null;
+        _binaryRow = null;
         Release();
         if (error is not null && original is OperationCanceledException or EndOfStreamException)
             ExceptionDispatchInfo.Capture(error).Throw();
@@ -389,6 +430,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
             if (_disposed) return;
             _disposed = true;
             _row = null;
+            _binaryRow = null;
             if (_finished) return;
             // Normal early disposal drains the query, preserving transactions.
             // Cancellation/disposal of the session switches the producer to discard.

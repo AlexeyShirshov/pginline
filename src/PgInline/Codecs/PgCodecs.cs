@@ -10,7 +10,8 @@ public static partial class PgCodecs
 {
     private static readonly CultureInfo s_invariant = CultureInfo.InvariantCulture;
     private static PgCodec<T> Scalar<T>(PgType type, Func<T, string> encode) =>
-        new((uint)type, encode, text => PgScalarCodec.Decode<T>((uint)type, text));
+        new((uint)type, encode, text => PgScalarCodec.Decode<T>((uint)type, text),
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<T>((uint)type, bytes));
 
     public static PgCodec<bool> Boolean { get; } = Scalar<bool>(PgType.Boolean, v => v ? "t" : "f");
     public static PgCodec<short> Int16 { get; } = Scalar<short>(PgType.Int16, v => v.ToString(s_invariant));
