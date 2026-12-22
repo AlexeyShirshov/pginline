@@ -49,10 +49,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     /// tracking record in the data directory); unstaged loads are rejected before loading, and a
     /// consumer library must be linked against <c>libpginline.so</c> like the bundled modules.
     /// On macOS the Darwin loader applies the same staged-identity rule to a consumer
-    /// <c>.dylib</c> (authored; live proof pending the provider symbol-export gate, unstaged
-    /// loads rejected, symbol lookup bound to the accepted module's handle); on Windows the
-    /// Windows loader applies the same staged-identity rule to a consumer <c>.dll</c>
-    /// (authored; live proof pending the provider symbol-export gate, unstaged loads
+    /// <c>.dylib</c> (authored bounded provider export gate at ABI 9; live proof pending
+    /// CI restaging/run, unstaged loads rejected, symbol lookup bound to the accepted
+    /// module's handle); on Windows the Windows loader applies the same staged-identity
+    /// rule to a consumer <c>.dll</c> (authored bounded provider export gate at ABI 9;
+    /// live proof pending CI restaging/run, unstaged loads
     /// rejected, symbol lookup bound to the accepted module's handle). End-to-end live
     /// proof of the Linux, macOS and Windows acceptance runs in CI and is not asserted
     /// by staging itself. An

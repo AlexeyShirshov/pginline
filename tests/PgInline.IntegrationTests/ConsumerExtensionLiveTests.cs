@@ -18,9 +18,10 @@ namespace PgInline.IntegrationTests;
 // CI remainder, not a local proof. Linux keeps the step-A fail-closed
 // behavior when the fixture directory is unset; on macOS and Windows the
 // tests skip with an explicit reason while CI live activation is pending
-// the provider symbol-export gate (step B2/C3 audits), so the existing
-// macOS/Windows integration gates stay honest instead of going red for a
-// known missing provider mechanism.
+// (step D authored the bounded provider export gate at ABI 9; live
+// activation in the macOS/Windows integration steps is the CI restaging
+// remainder), so the existing macOS/Windows integration gates stay
+// honest instead of going red for an unrun live leg.
 [CollectionDefinition("ConsumerExtensionLive", DisableParallelization = true)]
 public sealed class ConsumerExtensionLiveCollection;
 
@@ -203,9 +204,9 @@ public sealed class ConsumerExtensionLiveTests
         if (string.IsNullOrWhiteSpace(dir))
         {
             if (macos)
-                Assert.Skip("macOS consumer fixture directory is not wired for live runs yet (issue #91 step B): CI builds the test-only .dylib, but live activation is gated on the provider symbol-export mechanism (step B2 audit).");
+                Assert.Skip("macOS consumer fixture directory is not wired for live runs yet (issue #91 steps B/D): CI builds the test-only .dylib linked against the provider bounded PG export set (ABI 9), but live activation is the CI restaging remainder.");
             if (windows)
-                Assert.Skip("Windows consumer fixture directory is not wired for live runs yet (issue #91 step C): CI builds the test-only .dll, but live activation is gated on the provider symbol-export mechanism (step C3 audit).");
+                Assert.Skip("Windows consumer fixture directory is not wired for live runs yet (issue #91 steps C/D): CI builds the test-only .dll linked against the provider import library (ABI 9), but live activation is the CI restaging remainder.");
             throw new InvalidOperationException(
                 $"Consumer fixture directory is not set: assign {FixtureDirVariable} to the CI-built fixture directory " +
                 "(consumer_fixture.so/.control/--1.0.sql; see tests/native/consumer_fixture/README.md).");

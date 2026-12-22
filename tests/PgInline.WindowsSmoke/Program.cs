@@ -22,7 +22,7 @@ internal static partial class Program
         bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
         Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
-        Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 8, "Incorrect native ABI/RID.");
+        Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 9, "Incorrect native ABI/RID.");
         if (args.Length == 3 && args[0] == "--reference-parity")
         {
             RegressionSmoke.ReferenceParity(args[1], args[2]);

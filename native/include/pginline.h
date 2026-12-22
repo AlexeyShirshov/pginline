@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define PGINLINE_ABI_VERSION 8u
+#define PGINLINE_ABI_VERSION 9u
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;

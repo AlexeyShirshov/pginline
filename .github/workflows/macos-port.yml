@@ -13,6 +13,7 @@ on:
       - 'scripts/route-macos-archive.py'
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
+      - 'scripts/generate-provider-exports.py'
       - 'tests/native/abi_smoke.c'
       - 'tests/PgInline.Smoke/**'
       - 'scripts/stage-runtime-macos-package.sh'
@@ -35,6 +36,7 @@ on:
       - 'scripts/route-macos-archive.py'
       - 'scripts/build-pgvector-macos.sh'
       - 'scripts/generate-vector-registry.py'
+      - 'scripts/generate-provider-exports.py'
       - 'tests/native/abi_smoke.c'
       - 'tests/PgInline.Smoke/**'
       - 'scripts/stage-runtime-macos-package.sh'
@@ -88,10 +90,11 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           bash scripts/build-native-macos-port.sh "$RID" artifacts/macos-port 2>&1 | tee artifacts/macos-build.log
-      # Fixture build is compile evidence only (step B): live activation
-      # (PGINLINE_CONSUMER_FIXTURE_DIR for the integration step below) is
-      # gated on the provider symbol-export mechanism proven missing by
-      # the step B2 audit; macOS consumer tests skip until then.
+      # Fixture build links the provider dylib's generated bounded PG
+      # export set (step D export gate, ABI 9): compile/link evidence
+      # here. Live activation (PGINLINE_CONSUMER_FIXTURE_DIR for the
+      # integration step) remains the CI restaging remainder; macOS
+      # consumer tests skip while the variable is unset.
       - name: Build consumer extension fixture dylib (test-only)
         shell: bash
         run: |
@@ -99,6 +102,7 @@ jobs:
           bash tests/native/consumer_fixture/build-macos.sh \
             "$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/build/src/include" \
             "$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/postgres-pglite/src/include" \
+            "$GITHUB_WORKSPACE/artifacts/macos-port/bridge" \
             "$GITHUB_WORKSPACE/artifacts/macos-port/consumer-fixture" 2>&1 | tee artifacts/macos-fixture-build.log
       - name: Execute real same-process PostgreSQL and reopen
         shell: bash

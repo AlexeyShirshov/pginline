@@ -13,20 +13,20 @@
  * host global scope. A PostgreSQL MODULE_PATHNAME-only build with no
  * backend link fails closed at load time with undefined symbols.
  *
- * macOS (step B2 audit): the same fixture builds stock-style with
- * -undefined dynamic_lookup (build-macos.sh). The provider
- * libpginline.dylib exports only the 13 ABI symbols today, so backend
- * references such as cstring_to_text are nowhere resolvable and dyld
- * fails the staged load closed until a future bounded provider
- * export/ABI gate; nothing here claims live macOS load.
+ * macOS (step D export gate, ABI 9): build-macos.sh links this fixture
+ * two-level against the provider libpginline.dylib (-lpginline), whose
+ * generated bounded archive PG export set resolves backend references
+ * such as cstring_to_text at link time. The former stock
+ * -undefined dynamic_lookup build remains a fail-closed negative case;
+ * nothing here claims live macOS load (CI restaging remainder).
  *
- * Windows (step C3 audit): the same fixture builds stock-style with
- * unresolved backend symbols permitted at link (build-windows.sh). The
- * provider pginline_native.dll exports only the 13 ABI symbols
- * (--exclude-all-symbols; no .def), so __imp_cstring_to_text is nowhere
- * resolvable and LoadLibraryW fails the staged load closed at import
- * resolution until a future bounded provider export/ABI gate exports
- * the archive PG surface; nothing here claims live Windows load.
+ * Windows (step D export gate, ABI 9): build-windows.sh links this
+ * fixture against the provider import library produced from the same
+ * exported surface (13 dllexport ABI symbols plus the generated .def
+ * PG set on pginline_native.dll), so __imp_cstring_to_text resolves
+ * against the already-loaded engine instance. A stock build with
+ * unresolved symbols permitted remains a fail-closed negative case;
+ * nothing here claims live Windows load (CI restaging remainder).
  */
 #include "postgres.h"
 
