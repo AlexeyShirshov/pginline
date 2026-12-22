@@ -95,7 +95,17 @@ public sealed class BinaryResultLiveTests(EngineFixture fixture) : EngineTestBas
                     binaryReader.Get<JsonElement>(2).GetRawText(), binaryReader.Get(3, PgCodecs.Int32Array)));
         }
 
-        Assert.Equal(textValues, binaryValues);
+        // Tuple equality would compare the int[] elements by reference, so
+        // compare row-by-row with sequence equality for the array column
+        // (live CI evidence: visually identical values reported as differing).
+        Assert.Equal(textValues.Count, binaryValues.Count);
+        for (int i = 0; i < textValues.Count; i++)
+        {
+            Assert.Equal(textValues[i].Item1, binaryValues[i].Item1);
+            Assert.Equal(textValues[i].Item2, binaryValues[i].Item2);
+            Assert.Equal(textValues[i].Item3, binaryValues[i].Item3);
+            Assert.Equal(textValues[i].Item4, binaryValues[i].Item4);
+        }
         Assert.Equal(new[] { 1, 2, 3 }, binaryValues.Select(static row => row.Item1).ToArray());
         Assert.Equal(new[] { 3, 4 }, binaryValues[2].Item4);
     }

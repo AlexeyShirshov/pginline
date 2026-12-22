@@ -211,14 +211,14 @@ public sealed partial class WireBinaryResultTests
     {
         var enumInfo = new PgTypeInfo(16400, "public", "mood", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
         var rangeCodec = PgCodecs.Range(BinaryRangeTypeOf(16440, 16400u), PgCodecs.EnumLabel(enumInfo));
-        byte[] payload = RangeBinaryPayload(0x06, BinaryInt32(7), BinaryInt32(9));
+        byte[] payload = RangeBinaryPayload(0x06, Encoding.UTF8.GetBytes("happy"), Encoding.UTF8.GetBytes("ok"));
         Assert.Throws<NotSupportedException>(() => rangeCodec.DecodeBinary(payload));
         var result = BinaryResult((16440u, payload));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, rangeCodec));
         // S4-sup conversion (step-4): same payload with a complete fake
         // enum mapping decodes the range bounds through the element codec.
         var catalog = new FakeBinaryCatalog();
-        catalog.Enums[16400] = [new(7, "happy"), new(9, "ok")];
+        catalog.Enums[16400] = [new("happy"), new("ok")];
         var decoded = BinaryResultWithCatalog(catalog, (16440u, payload)).Get(0, 0, rangeCodec);
         Assert.Equal("happy", decoded.Lower.Value);
         Assert.Equal("ok", decoded.Upper.Value);

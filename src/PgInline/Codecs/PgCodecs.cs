@@ -80,11 +80,12 @@ public static partial class PgCodecs
         }
     }
 
-    /// <summary>Enum labels as text. Binary-format results carry a 4-byte
-    /// value OID instead of a label: reading one through a result/reader
-    /// bound to a catalog mapping converts the value OID to its label and
-    /// then applies this codec; without a complete mapping the read refuses
-    /// explicitly. Text results are unchanged.</summary>
+    /// <summary>Enum labels as text. Binary-format results carry the label
+    /// text itself (PostgreSQL enum_send sends the label): reading one
+    /// through a result/reader bound to a catalog mapping validates the
+    /// label against the mapping and then applies this codec; without a
+    /// complete mapping the read refuses explicitly. Text results are
+    /// unchanged.</summary>
     public static PgCodec<string> EnumLabel(PgTypeInfo type)
     {
         RequireKind(type, PgTypeKind.Enum);
@@ -93,7 +94,7 @@ public static partial class PgCodecs
 
     /// <summary>Enum values through caller label conversion. Binary-format
     /// results decode the same way as <see cref="EnumLabel(PgTypeInfo)"/>:
-    /// catalog value OID -> label -> <paramref name="decodeLabel"/>.</summary>
+    /// label payload validated against the catalog -> <paramref name="decodeLabel"/>.</summary>
     public static PgCodec<T> Enum<T>(PgTypeInfo type, Func<T, string> encodeLabel, Func<string, T> decodeLabel)
         where T : struct, System.Enum
     {
@@ -103,7 +104,8 @@ public static partial class PgCodecs
 
     /// <summary>Bind using the domain OID, letting PostgreSQL enforce its constraints.
     /// PostgreSQL can expose the base OID rather than the domain in RowDescription;
-    /// in that case read using the base codec. Binary-format domain results
+    /// this codec accepts that base OID when reading (text and binary), as does
+    /// reading through the base codec directly. Binary-format domain results
     /// carry the base payload: reading one through a result/reader bound to
     /// a catalog mapping (domain OID -> base OID) decodes it through
     /// <paramref name="baseCodec"/> (or refuses explicitly when the mapping

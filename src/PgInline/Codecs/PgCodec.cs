@@ -92,8 +92,8 @@ public sealed class PgCodec<T>
     }
 
     // Catalog decode for codecs registered without a decodeBinary
-    // counterpart (PgCodecs enum/domain factories). Enum: 4-byte value OID ->
-    // label -> this codec's text decoder. Domain: catalog base OID must
+    // counterpart (PgCodecs enum/domain factories). Enum: label-text payload
+    // validated against the catalog -> this codec's text decoder. Domain: catalog base OID must
     // match the retained base codec, whose binary/catalog decode then reads
     // the payload (a deferred enum base without a mapping refuses here, at
     // the nested level). Returns false only when the catalog has no mapping
@@ -161,17 +161,27 @@ public sealed class PgCodec<T>
     public PgParameter BindNull() => PgParameter.Null(TypeOid);
     public PgParameter BindValue(PgValue<T> value) => value.HasValue ? Bind(value.Value) : BindNull();
 
+    // PostgreSQL RowDescription can expose a domain's base OID instead of
+    // the domain OID (verified live: SELECT 7::domain reports int4/23). A
+    // Domain codec (BinaryBaseCodec retained) therefore accepts its declared
+    // base OID as well as its own: the payload is the base payload, read
+    // through the base codec (binary) or this codec's base text decoder.
+    private bool IsDomainBaseOid(uint actualOid) =>
+        BinaryBaseCodec is not null && actualOid == BinaryBaseCodec.TypeOid;
+
     internal PgValue<T> Read(uint actualOid, string? value)
     {
-        if (actualOid != TypeOid)
+        if (actualOid != TypeOid && !IsDomainBaseOid(actualOid))
             throw new InvalidCastException($"Expected PostgreSQL OID {TypeOid}, received {actualOid}.");
         return value is null ? PgValue<T>.Null : new PgValue<T>(Decode(value));
     }
 
     internal PgValue<T> ReadBinary(uint actualOid, byte[]? value)
     {
-        if (actualOid != TypeOid)
-            throw new InvalidCastException($"Expected PostgreSQL OID {TypeOid}, received {actualOid}.");
-        return value is null ? PgValue<T>.Null : new PgValue<T>(DecodeBinary(value));
+        if (actualOid == TypeOid)
+            return value is null ? PgValue<T>.Null : new PgValue<T>(DecodeBinary(value));
+        if (IsDomainBaseOid(actualOid))
+            return value is null ? PgValue<T>.Null : new PgValue<T>(BinaryBaseCodec!.DecodeBinary(value!));
+        throw new InvalidCastException($"Expected PostgreSQL OID {TypeOid}, received {actualOid}.");
     }
 }

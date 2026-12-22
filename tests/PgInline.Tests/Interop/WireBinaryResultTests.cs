@@ -500,9 +500,9 @@ public sealed partial class WireBinaryResultTests
             ((uint)PgType.Numeric, [0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94]),
             ((uint)PgType.Int32Array, arrayPayload),
             // Corrective ACT-S3-MIX-1 (additions only, F-90-S3-MIX-1): a
-            // Enum column (OID 16400, OID-value payload) in the same row;
-            // S4-sup conversion binds a fake mapping for value OID 7 below.
-            (16400u, [0, 0, 0, 7]));
+            // Enum column (OID 16400, label-text payload as enum_send sends)
+            // in the same row; S4-sup conversion binds a fake mapping below.
+            (16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Equal(5, result.Get<int>(0, 0));
         Assert.Equal(123.45m, result.Get<decimal>(0, 1));
         Assert.Equal(123.45m, result.Get(0, 1, PgCodecs.Numeric));
@@ -515,13 +515,13 @@ public sealed partial class WireBinaryResultTests
         // in the same row still decodes.
         var enumInfo = new PgTypeInfo(16400, "public", "mood", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
         var mixedCatalog = new FakeBinaryCatalog();
-        mixedCatalog.Enums[16400] = [new(7, "happy")];
+        mixedCatalog.Enums[16400] = [new("happy")];
         result.BinaryCatalog = mixedCatalog;
         Assert.Equal("happy", result.Get<string>(0, 3));
         Assert.Equal("happy", result.Get(0, 3, PgCodecs.EnumLabel(enumInfo)));
         var refusalResult = BinaryResult(
             ((uint)PgType.Int32, PayloadOf(PgParameter.Int32(5))),
-            (16400u, [0, 0, 0, 7]));
+            (16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Equal(5, refusalResult.Get<int>(0, 0));
         Assert.Throws<NotSupportedException>(() => refusalResult.Get<string>(0, 1));
         Assert.Throws<NotSupportedException>(() => refusalResult.Get(0, 1, PgCodecs.EnumLabel(enumInfo)));
@@ -656,15 +656,16 @@ public sealed partial class WireBinaryResultTests
         var result = BinaryResult((16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.EnumLabel(info)));
-        // Same preserved payload with a complete fake mapping: the label
-        // bytes are not a 4-byte value OID, so it now refuses as malformed
-        // rather than returning a value.
+        // Same preserved payload with a complete fake mapping: enum_send
+        // sends the label text, and the catalog validates it, so the payload
+        // now decodes via both routes. A non-UTF-8 payload still refuses as
+        // malformed.
         var catalog = FullFakeBinaryCatalog();
-        var malformed = BinaryResultWithCatalog(catalog, (16400u, Encoding.UTF8.GetBytes("happy")));
+        var malformed = BinaryResultWithCatalog(catalog, (16400u, new byte[] { 0xFF, 0xFE }));
         Assert.Throws<FormatException>(() => malformed.Get<string>(0, 0));
         Assert.Throws<FormatException>(() => malformed.Get(0, 0, PgCodecs.EnumLabel(info)));
-        // Mapping-positive: 4-byte value OID -> label via both routes.
-        var positive = BinaryResultWithCatalog(catalog, (16400u, BinaryInt32(16421)));
+        // Mapping-positive: label payload validated via both routes.
+        var positive = BinaryResultWithCatalog(catalog, (16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Equal("happy", positive.Get<string>(0, 0));
         Assert.Equal(PgCodecs.EnumLabel(info).Decode("happy"), positive.Get(0, 0, PgCodecs.EnumLabel(info)));
     }

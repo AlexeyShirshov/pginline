@@ -39,7 +39,7 @@ public sealed partial class WireBinaryResultTests
     private static FakeBinaryCatalog FullFakeBinaryCatalog()
     {
         var fake = new FakeBinaryCatalog();
-        fake.Enums[16400] = [new(16420, "sad"), new(16421, "happy"), new(16422, "ok")];
+        fake.Enums[16400] = [new("sad"), new("happy"), new("ok")];
         fake.Domains[16401] = (uint)PgType.Int32;
         fake.Domains[16405] = (uint)PgType.Text;
         fake.Domains[16406] = (uint)PgType.Int32;
@@ -142,7 +142,10 @@ public sealed partial class WireBinaryResultTests
     public void BinaryEnum_KnownFakeMapping_TextOracle_ENUM_90_1()
     {
         var catalog = FullFakeBinaryCatalog();
-        byte[] payload = BinaryInt32(16421); // value OID for label "happy"
+        // PostgreSQL enum_send transmits the label text itself (live CI
+        // evidence, run 51127184306: payload bytes were 'wild'), so the
+        // binary payload is the UTF-8 label, validated against the mapping.
+        byte[] payload = Encoding.UTF8.GetBytes("happy");
         var result = BinaryResultWithCatalog(catalog, (16400u, payload));
         var typed = MoodCodec();
         Assert.Equal(typed.Decode("happy"), result.Get(0, 0, typed));
@@ -150,8 +153,8 @@ public sealed partial class WireBinaryResultTests
         Assert.Equal("happy", result.Get(0, 0, PgCodecs.EnumLabel(MoodInfo())));
         Assert.Equal("happy", result.Get<string>(0, 0));
         Assert.Equal("happy", PgCodecs.EnumLabel(MoodInfo()).Decode("happy"));
-        // Known mapping, malformed payload length refuses explicitly.
-        var malformed = BinaryResultWithCatalog(catalog, (16400u, Encoding.UTF8.GetBytes("happy")));
+        // Known mapping, non-UTF-8 payload refuses explicitly.
+        var malformed = BinaryResultWithCatalog(catalog, (16400u, new byte[] { 0xFF, 0xFE }));
         Assert.Throws<FormatException>(() => malformed.Get(0, 0, typed));
         Assert.Throws<FormatException>(() => malformed.Get<string>(0, 0));
     }
@@ -163,23 +166,23 @@ public sealed partial class WireBinaryResultTests
         var typed = MoodCodec();
         // Unknown enum type OID (no mapping for 16999).
         var unknownTypeInfo = new PgTypeInfo(16999, "public", "other", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
-        var unknownType = BinaryResultWithCatalog(catalog, (16999u, BinaryInt32(16421)));
+        var unknownType = BinaryResultWithCatalog(catalog, (16999u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => unknownType.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => unknownType.Get(0, 0, PgCodecs.EnumLabel(unknownTypeInfo)));
-        // Unknown value OID for a known enum type.
-        var unknownValue = BinaryResultWithCatalog(catalog, (16400u, BinaryInt32(99999)));
+        // Unknown label for a known enum type.
+        var unknownValue = BinaryResultWithCatalog(catalog, (16400u, Encoding.UTF8.GetBytes("ecstatic")));
         Assert.Throws<NotSupportedException>(() => unknownValue.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => unknownValue.Get(0, 0, typed));
         // Incomplete catalog (no mapping bound at all, and empty fake).
-        var noCatalog = BinaryResult((16400u, BinaryInt32(16421)));
+        var noCatalog = BinaryResult((16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => noCatalog.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => noCatalog.Get(0, 0, typed));
-        var empty = BinaryResultWithCatalog(new FakeBinaryCatalog(), (16400u, BinaryInt32(16421)));
+        var empty = BinaryResultWithCatalog(new FakeBinaryCatalog(), (16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => empty.Get(0, 0, PgCodecs.EnumLabel(MoodInfo())));
         // Catalog source failure refuses explicitly without a value.
         var failing = FullFakeBinaryCatalog();
         failing.FailSource = true;
-        var failed = BinaryResultWithCatalog(failing, (16400u, BinaryInt32(16421)));
+        var failed = BinaryResultWithCatalog(failing, (16400u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => failed.Get<string>(0, 0));
         Assert.Throws<NotSupportedException>(() => failed.Get(0, 0, typed));
     }
@@ -188,7 +191,7 @@ public sealed partial class WireBinaryResultTests
     public async Task BinaryEnum_BufferedEqualsStreaming_ENUM_90_1()
     {
         var catalog = FullFakeBinaryCatalog();
-        byte[] payload = BinaryInt32(16421);
+        byte[] payload = Encoding.UTF8.GetBytes("happy");
         var buffered = BinaryResultWithCatalog(catalog, (16400u, payload));
         Assert.Equal(Mood90.Happy, buffered.Get(0, 0, MoodCodec()));
 
@@ -234,6 +237,27 @@ public sealed partial class WireBinaryResultTests
     }
 
     [Fact]
+    public void DomainCodec_AcceptsBaseOidFromRowDescription_DOM_90_3()
+    {
+        // Live evidence (run 51127184306): PostgreSQL RowDescription exposes
+        // the domain's base OID (int4/23), not the domain OID, so a Domain
+        // codec must accept its declared base OID in both formats; an
+        // unrelated OID still refuses.
+        var codec = PositiveIntDomainCodec();
+        var binary = BinaryResult(((uint)PgType.Int32, PayloadOf(PgParameter.Int32(17))));
+        Assert.Equal(17, binary.Get(0, 0, codec));
+        var textReply = Concat(
+            Frame('T', RowDescription(("x", (uint)PgType.Int32, PgFormat.Text))),
+            Frame('D', DataRowBytes(Encoding.UTF8.GetBytes("17"))),
+            Complete("SELECT 1"),
+            Ready());
+        var text = WireResult.Parse(textReply, ReplyKind.Query).Result;
+        Assert.Equal(17, text.Get(0, 0, codec));
+        var wrong = BinaryResult(((uint)PgType.Int64, PayloadOf(PgParameter.Int32(17))));
+        Assert.Throws<InvalidCastException>(() => wrong.Get(0, 0, codec));
+    }
+
+    [Fact]
     public void BinaryDomain_UnknownBaseAndNestedRefuse_DOM_90_2()
     {
         var intDomain = PositiveIntDomainCodec();
@@ -261,9 +285,9 @@ public sealed partial class WireBinaryResultTests
         var enumDomain = PgCodecs.Domain(enumOverInfo, PgCodecs.EnumLabel(MoodInfo()));
         var nestedFake = new FakeBinaryCatalog();
         nestedFake.Domains[16430] = 16400;
-        var nested = BinaryResultWithCatalog(nestedFake, (16430u, BinaryInt32(16421)));
+        var nested = BinaryResultWithCatalog(nestedFake, (16430u, Encoding.UTF8.GetBytes("happy")));
         Assert.Throws<NotSupportedException>(() => nested.Get(0, 0, enumDomain));
-        nestedFake.Enums[16400] = [new(16421, "happy")];
+        nestedFake.Enums[16400] = [new("happy")];
         Assert.Equal("happy", nested.Get(0, 0, enumDomain));
     }
 
@@ -295,21 +319,26 @@ public sealed partial class WireBinaryResultTests
     [Fact]
     public void BinaryCatalog_LifetimeBoundaryChange_CAT_90_1()
     {
-        byte[] payload = BinaryInt32(16421);
-        // Lifetime 1: cache snapshot maps the value to "happy"; repeated
-        // reads are consistent and a later set does not mutate the snapshot.
+        byte[] happy = Encoding.UTF8.GetBytes("happy");
+        byte[] changed = Encoding.UTF8.GetBytes("changed");
+        // Lifetime 1: cache snapshot validates "happy"; repeated reads are
+        // consistent and a later set does not mutate the snapshot (first
+        // positive mapping per OID wins for the lifetime).
         var lifetime1 = new PgBinaryTypeCatalogCache();
-        lifetime1.SetEnumLabels(16400, [new(16421, "happy")]);
-        var first = BinaryResultWithCatalog(lifetime1, (16400u, payload));
+        lifetime1.SetEnumLabels(16400, [new("happy")]);
+        var first = BinaryResultWithCatalog(lifetime1, (16400u, happy));
         Assert.Equal("happy", first.Get<string>(0, 0));
-        lifetime1.SetEnumLabels(16400, [new(16421, "changed")]);
+        lifetime1.SetEnumLabels(16400, [new("changed")]);
         Assert.Equal("happy", first.Get<string>(0, 0));
-        Assert.Equal("happy", BinaryResultWithCatalog(lifetime1, (16400u, payload)).Get<string>(0, 0));
+        Assert.Equal("happy", BinaryResultWithCatalog(lifetime1, (16400u, happy)).Get<string>(0, 0));
+        // The overwritten label is not in lifetime 1's snapshot: refuse.
+        Assert.Throws<NotSupportedException>(() =>
+            BinaryResultWithCatalog(lifetime1, (16400u, changed)).Get<string>(0, 0));
         // New lifetime: a fresh cache (new PgInline instance lifetime) sees
-        // the changed mapping; the old cache is not reused.
+        // its own mapping; the old cache is not reused.
         var lifetime2 = new PgBinaryTypeCatalogCache();
-        lifetime2.SetEnumLabels(16400, [new(16421, "changed")]);
-        Assert.Equal("changed", BinaryResultWithCatalog(lifetime2, (16400u, payload)).Get<string>(0, 0));
+        lifetime2.SetEnumLabels(16400, [new("changed")]);
+        Assert.Equal("changed", BinaryResultWithCatalog(lifetime2, (16400u, changed)).Get<string>(0, 0));
         Assert.Equal("happy", first.Get<string>(0, 0));
     }
 }

@@ -528,7 +528,7 @@ public sealed partial class WireBinaryResultTests
 
         // Array of enum: element codec has no binary decoder.
         var enumArray = PgCodecs.Array(BinaryArrayTypeOf(16413, 16400u), enumCodec);
-        byte[] enumArrayPayload = ArrayBinaryPayload(16400u, [(1, 1)], BinaryInt32(7));
+        byte[] enumArrayPayload = ArrayBinaryPayload(16400u, [(1, 1)], Encoding.UTF8.GetBytes("happy"));
         Assert.Throws<NotSupportedException>(() => enumArray.DecodeBinary(enumArrayPayload));
 
         // Array of domain over a decoding base: domain codec has no binary decoder.
@@ -560,7 +560,7 @@ public sealed partial class WireBinaryResultTests
         };
         var recordCodec = PgCodecs.Record(fields);
         byte[] payload = CompositeBinaryPayload(
-            (16400u, BinaryInt32(7)),
+            (16400u, Encoding.UTF8.GetBytes("happy")),
             ((uint)PgType.Int32, BinaryInt32(11)));
         var composite = recordCodec.DecodeBinary(payload);
         Assert.Equal(11, composite.Get(1, PgCodecs.Int32));
@@ -576,10 +576,10 @@ public sealed partial class WireBinaryResultTests
         // S4-sup conversion (step-4): the direct calls above are the
         // no-catalog (incomplete) refusal half. The same payloads through
         // catalog-bound results decode the enum/domain nested halves with
-        // a complete fake mapping (enum value OID 7 -> "happy"); the
+        // a complete fake mapping (label payload "happy" validated); the
         // custom encode-only element still refuses (not superseded).
         var catalog = new FakeBinaryCatalog();
-        catalog.Enums[16400] = [new(7, "happy")];
+        catalog.Enums[16400] = [new("happy")];
         catalog.Domains[16406] = (uint)PgType.Int32;
         Assert.Equal("happy", BinaryResultWithCatalog(catalog, (16413u, enumArrayPayload))
             .Get(0, 0, enumArray).GetValue(1).Value);

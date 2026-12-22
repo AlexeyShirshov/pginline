@@ -1,11 +1,13 @@
-using System.Buffers.Binary;
+using System.Text;
 
 namespace PgInline;
 
 // Managed catalog mapping for binary enum/domain results (step-4). Binary
-// enum payloads carry only a value OID and binary domain payloads carry only
-// the base-type payload, so decoding needs a pg_catalog snapshot: enum type
-// OID -> (value OID, label) pairs, domain OID -> base OID. The mapping is
+// enum payloads carry the label text itself (PostgreSQL enum_send sends the
+// label via pq_sendtext, not the pg_enum value OID) and binary domain
+// payloads carry only the base-type payload, so decoding needs a pg_catalog
+// snapshot: enum type OID -> label set (used to validate the label payload),
+// domain OID -> base OID. The mapping is
 // internal only (no public registry/catalog API): production populates a
 // per-PgInline-lifetime cache with text pg_catalog queries on the buffered
 // path (see PgInline.BinaryCatalog.cs); tests supply fakes through results
@@ -13,7 +15,7 @@ namespace PgInline;
 // explicitly (NotSupportedException), malformed known-enum payloads refuse
 // with FormatException.
 
-internal readonly record struct PgEnumLabelValue(uint ValueOid, string Label);
+internal readonly record struct PgEnumLabelValue(string Label);
 
 internal interface IPgBinaryTypeCatalog
 {
@@ -128,10 +130,15 @@ internal readonly struct PgBinaryCatalogScope : IDisposable
 
 internal static class PgBinaryCatalogDecode
 {
-    // Known enum mapping + 4-byte big-endian value OID -> label. Returns
-    // false when the catalog has no (non-empty) enum mapping for the OID
-    // (unknown/incomplete: caller refuses without guessing). A known mapping
-    // with a malformed payload or an unknown value OID refuses explicitly.
+    // Known enum mapping + label-text payload -> validated label. PostgreSQL
+    // enum_send transmits the label itself (pq_sendtext), so the payload is
+    // UTF-8 label text, exactly as in text format. Returns false when the
+    // catalog has no (non-empty) enum mapping for the OID (unknown/
+    // incomplete: caller refuses without guessing). A known mapping with a
+    // non-UTF-8 payload refuses with FormatException; a label outside the
+    // mapped set refuses explicitly with NotSupportedException.
+    private static readonly Encoding s_strictUtf8 = new UTF8Encoding(false, true);
+
     internal static bool TryGetEnumLabel(uint typeOid, ReadOnlySpan<byte> payload,
         IPgBinaryTypeCatalog catalog, out string label)
     {
@@ -148,19 +155,25 @@ internal static class PgBinaryCatalogDecode
                 $"The binary catalog source failed for PostgreSQL OID {typeOid}; the binary enum field cannot be read.", ex);
         }
         if (!found || labels.Count == 0) return false;
-        if (payload.Length != 4)
-            throw new FormatException($"Invalid PostgreSQL binary enum field length for OID {typeOid}.");
-        uint valueOid = BinaryPrimitives.ReadUInt32BigEndian(payload);
+        string text;
+        try
+        {
+            text = s_strictUtf8.GetString(payload);
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new FormatException($"Invalid PostgreSQL binary enum field for OID {typeOid}: not valid UTF-8.", ex);
+        }
         foreach (var entry in labels)
         {
-            if (entry.ValueOid == valueOid)
+            if (string.Equals(entry.Label, text, StringComparison.Ordinal))
             {
                 label = entry.Label;
                 return true;
             }
         }
         throw new NotSupportedException(
-            $"PostgreSQL OID {valueOid} is not a known value of enum OID {typeOid} in the binary catalog mapping; the binary enum field cannot be read.");
+            $"Label '{text}' is not a known label of enum OID {typeOid} in the binary catalog mapping; the binary enum field cannot be read.");
     }
 
     internal static bool TryGetDomainBaseOid(uint typeOid, IPgBinaryTypeCatalog catalog, out uint baseOid)

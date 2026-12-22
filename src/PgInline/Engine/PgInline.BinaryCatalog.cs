@@ -23,7 +23,7 @@ public sealed partial class PgInline
     internal IPgBinaryTypeCatalog? BinaryCatalog => _binaryCatalog;
 
     private const string EnumCatalogSql = """
-        SELECT e.oid, e.enumlabel::text
+        SELECT e.enumlabel::text
         FROM pg_catalog.pg_enum e
         JOIN pg_catalog.pg_type t ON t.oid = e.enumtypid
         WHERE e.enumtypid = $1 ORDER BY e.enumsortorder
@@ -87,7 +87,7 @@ public sealed partial class PgInline
                 {
                     var labels = new PgEnumLabelValue[enumResult.Rows.Count];
                     for (int i = 0; i < labels.Length; i++)
-                        labels[i] = new(enumResult.Get<uint>(i, 0), enumResult.Get<string>(i, 1));
+                        labels[i] = new(enumResult.Get<string>(i, 0));
                     _binaryCatalog.SetEnumLabels(oid, labels);
                     continue;
                 }
