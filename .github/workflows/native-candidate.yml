@@ -262,8 +262,8 @@ jobs:
           # crash in a filtered run implicates that collection's lifetimes;
           # a pass in both filtered runs but crash in the full run implicates
           # cross-lifetime state carried between collections in one process.
+          export PGINLINE_REOPEN_MARKERS="$GITHUB_WORKSPACE/artifacts/macos-port/reopen-markers.log"
           dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~ReopenSameDirTests" 2>&1 | tee artifacts/macos-port/reopen-only.log || true
-          find "${TMPDIR:-/tmp}" -name "pginline-reopen-markers.log" -exec cat {} + 2>/dev/null | tee artifacts/macos-port/reopen-markers.log || true
           dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~IntegrationCoverageTests" 2>&1 | tee artifacts/macos-port/engine-only.log || true
           dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release 2>&1 | tee artifacts/macos-port/integration-tests.log
           bash scripts/stage-runtime-macos-package.sh artifacts/macos-port

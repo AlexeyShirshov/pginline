@@ -23,7 +23,12 @@ public sealed class ReopenSameDirTests
     // crash; removed once the faulting close is identified.
     private static void Mark(string label)
     {
-        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "pginline-reopen-markers.log"), label + "\n"); }
+        try
+        {
+            string path = Environment.GetEnvironmentVariable("PGINLINE_REOPEN_MARKERS")
+                ?? Path.Combine(Path.GetTempPath(), "pginline-reopen-markers.log");
+            File.AppendAllText(path, label + "\n");
+        }
         catch { }
     }
 
