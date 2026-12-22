@@ -5,6 +5,9 @@
  */
 #include "pginline.h"
 #include "host_isolation.h"
+#ifdef _WIN32
+#include "win_engine_loader.h"
+#endif
 #include "cancel.h"
 #include <errno.h>
 #include "worker_thread.h"
@@ -486,8 +489,15 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     }
 #ifdef __linux__
     /* Record staged-extension identity roots before backend start (step A,
-     * Linux only); macOS/Windows keep their reviewed-only loaders. */
+     * Linux only); macOS records its roots in its worker isolate. */
     if (pginline_set_staged_extension_roots(data_dir, runtime_dir) != 0)
+        return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot record staged extension roots");
+#endif
+#ifdef _WIN32
+    /* Record staged-extension identity roots before backend start (step C,
+     * Windows only); the win loader gates LoadLibrary on canonical pkglib
+     * plus the tracking record. Cleared by the Windows worker release. */
+    if (pginline_win_loader_set_staged_roots(data_dir, runtime_dir) != 0)
         return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot record staged extension roots");
 #endif
     pginline_clear_diagnostics();

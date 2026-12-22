@@ -5,21 +5,22 @@ using Engine = PgInline.PgInline;
 namespace PgInline.IntegrationTests;
 
 // Issue #91 step A (Linux native acceptance) + step B (macOS staged
-// acceptance): authored live coverage for a hand-written consumer
-// extension fixture (tests/native/consumer_fixture/) staged through the
-// managed PgConsumerExtensionSet API. These tests deliberately do NOT use
+// acceptance) + step C (Windows staged acceptance): authored live
+// coverage for a hand-written consumer extension fixture
+// (tests/native/consumer_fixture/) staged through the managed
+// PgConsumerExtensionSet API. These tests deliberately do NOT use
 // EngineFixture (it holds one engine opened without a consumer set for
 // the whole testhost): they run in their own serialized collection
 // (pattern of the issue-#87 reopen tests), opening their own engine on
 // their own temporary data directory. The fixture artifact is built by
 // the CI native/test build and located via PGINLINE_CONSUMER_FIXTURE_DIR;
-// steps A/B author and compile these tests only — live execution is the
+// steps A/B/C author and compile these tests only — live execution is the
 // CI remainder, not a local proof. Linux keeps the step-A fail-closed
-// behavior when the fixture directory is unset; on macOS the tests skip
-// with an explicit reason while CI live activation is pending the
-// provider symbol-export gate (step B2 audit), so the existing macOS
-// integration gate stays honest instead of going red for a known
-// missing provider mechanism. Windows acceptance is a later boundary.
+// behavior when the fixture directory is unset; on macOS and Windows the
+// tests skip with an explicit reason while CI live activation is pending
+// the provider symbol-export gate (step B2/C3 audits), so the existing
+// macOS/Windows integration gates stay honest instead of going red for a
+// known missing provider mechanism.
 [CollectionDefinition("ConsumerExtensionLive", DisableParallelization = true)]
 public sealed class ConsumerExtensionLiveCollection;
 
@@ -95,7 +96,8 @@ public sealed class ConsumerExtensionLiveTests
                     overwrite: true);
             }
 
-            string outsideExtension = OperatingSystem.IsMacOS() ? ".dylib" : ".so";
+            string outsideExtension = OperatingSystem.IsMacOS() ? ".dylib"
+                : OperatingSystem.IsWindows() ? ".dll" : ".so";
             string outsidePath = Path.Combine(
                 Path.GetTempPath(), "pginline-consumer-fixture-outside-" + Guid.NewGuid().ToString("N") + outsideExtension);
             File.Copy(
@@ -148,6 +150,39 @@ public sealed class ConsumerExtensionLiveTests
         }
     }
 
+    [Fact]
+    public void WindowsStagedIncompatibleLibrary_FailsClosedAndSessionRecovers()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Skip("Windows staged-incompatible coverage (issue #91 step C) is Windows-gated.");
+        string dataDirectory = NewDataDirectory();
+        string fixtureDir = FixtureDir();
+        string bogusSource = Path.Combine(
+            Path.GetTempPath(), "pginline-consumer-fixture-bogus-" + Guid.NewGuid().ToString("N") + ".dll");
+        try
+        {
+            // Staged identity passes (hash-pinned bytes in tracking) but the
+            // bytes are not a PE library: the real LoadLibraryW must fail
+            // closed as a load error, never load, and the session must
+            // recover with the bundled path intact.
+            File.WriteAllText(bogusSource, "not a PE dll\n");
+            var set = new PgConsumerExtensionSet([
+                Decl(bogusSource, "consumer_fixture.dll", PgConsumerExtensionFileKind.Library),
+                Decl(Path.Combine(fixtureDir, "consumer_fixture.control"), "consumer_fixture.control", PgConsumerExtensionFileKind.Control),
+                Decl(Path.Combine(fixtureDir, "consumer_fixture--1.0.sql"), "consumer_fixture--1.0.sql", PgConsumerExtensionFileKind.Sql),
+            ]);
+            using var engine = OpenStaged(dataDirectory, set);
+            Assert.Throws<PgSqlException>(() => engine.Execute("CREATE EXTENSION consumer_fixture"));
+            Assert.Equal(42, engine.Scalar<int>("SELECT 42"));
+            engine.Execute("CREATE EXTENSION IF NOT EXISTS vector");
+        }
+        finally
+        {
+            File.Delete(bogusSource);
+            DeleteTree(dataDirectory);
+        }
+    }
+
     private static Engine OpenStaged(string dataDirectory, PgConsumerExtensionSet set)
     {
         string? runtimeDir = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
@@ -155,18 +190,22 @@ public sealed class ConsumerExtensionLiveTests
     }
 
     private static string LibraryFileName =>
-        OperatingSystem.IsMacOS() ? "consumer_fixture.dylib" : "consumer_fixture.so";
+        OperatingSystem.IsMacOS() ? "consumer_fixture.dylib"
+        : OperatingSystem.IsWindows() ? "consumer_fixture.dll" : "consumer_fixture.so";
 
     private static string FixtureDir()
     {
         bool macos = OperatingSystem.IsMacOS();
-        if (!OperatingSystem.IsLinux() && !macos)
-            Assert.Skip("Consumer extension live fixture is Linux/macOS-only (issue #91 steps A/B); Windows acceptance is a later campaign boundary.");
+        bool windows = OperatingSystem.IsWindows();
+        if (!OperatingSystem.IsLinux() && !macos && !windows)
+            Assert.Skip("Consumer extension live fixture is Linux/macOS/Windows-only (issue #91 steps A/B/C).");
         string? dir = Environment.GetEnvironmentVariable(FixtureDirVariable);
         if (string.IsNullOrWhiteSpace(dir))
         {
             if (macos)
                 Assert.Skip("macOS consumer fixture directory is not wired for live runs yet (issue #91 step B): CI builds the test-only .dylib, but live activation is gated on the provider symbol-export mechanism (step B2 audit).");
+            if (windows)
+                Assert.Skip("Windows consumer fixture directory is not wired for live runs yet (issue #91 step C): CI builds the test-only .dll, but live activation is gated on the provider symbol-export mechanism (step C3 audit).");
             throw new InvalidOperationException(
                 $"Consumer fixture directory is not set: assign {FixtureDirVariable} to the CI-built fixture directory " +
                 "(consumer_fixture.so/.control/--1.0.sql; see tests/native/consumer_fixture/README.md).");

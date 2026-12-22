@@ -70,10 +70,42 @@ tests skip with this explicit reason while the variable is unset.
 The Linux CI wiring remainder (step A, F-A4-CIWIRE-04) is separate and
 is not closed by this macOS build step.
 
+## Windows build (step C, test-only .dll)
+
+The same `consumer_fixture.c` builds for Windows with the authored script
+in this directory (stock PostgreSQL module style, unresolved backend
+symbols permitted at link), under the MSYS2 UCRT64 shell the Windows port
+workflow already uses:
+
+```sh
+bash build-windows.sh <pg-build-include> <pg-source-include> <pg-port-win32-include> <out-dir>
+# produces consumer_fixture.dll (+ control/SQL copies) in <out-dir>
+```
+
+The script is wired into the Windows port workflow
+(`.github/workflows/windows-port.yml`, step "Build consumer extension
+fixture dll (test-only)") right after the pinned native build, using that
+build's configured/source/port-win32 include trees; the result is a CI
+compile artifact only. Live activation — setting
+`PGINLINE_CONSUMER_FIXTURE_DIR` for the integration-test step — is **not**
+wired yet, deliberately: the step C3 symbol audit
+(`.pdca/issue-91/rv3/stepC-symbol-audit.md`) proves the provider
+`pginline_native.dll` exports only the 13 ABI symbols, so this fixture's
+backend reference (`__imp_cstring_to_text`) is nowhere resolvable and
+`LoadLibraryW` fails the staged load closed until a future bounded
+provider export/ABI gate. Enabling the env now would turn the existing
+Windows integration gate red for that known missing provider mechanism;
+the insertion point is the integration step's environment in the same
+workflow, owned by the export-gate step. The authored Windows integration
+tests skip with this explicit reason while the variable is unset.
+
+The Linux CI wiring remainder (step A, F-A4-CIWIRE-04) is separate and
+is not closed by this Windows build step either.
+
 ## Status
 
-Authored in step A (Linux) and step B (macOS) with local compile
-evidence recorded under `.pdca/issue-91/rv3/`; live execution is the CI
-remainder (per-RID Linux pipeline; macOS additionally gated on the
-provider symbol-export mechanism above) and is not claimed by this
-directory.
+Authored in step A (Linux), step B (macOS) and step C (Windows) with
+local compile evidence recorded under `.pdca/issue-91/rv3/`; live
+execution is the CI remainder (per-RID Linux pipeline; macOS and Windows
+additionally gated on the provider symbol-export mechanism above) and is
+not claimed by this directory.

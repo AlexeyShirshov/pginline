@@ -51,8 +51,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     /// On macOS the Darwin loader applies the same staged-identity rule to a consumer
     /// <c>.dylib</c> (authored; live proof pending the provider symbol-export gate, unstaged
     /// loads rejected, symbol lookup bound to the accepted module's handle); on Windows the
-    /// loader still accepts only the reviewed static registry. End-to-end live proof of the
-    /// Linux and macOS acceptance runs in CI and is not asserted by staging itself. An
+    /// Windows loader applies the same staged-identity rule to a consumer <c>.dll</c>
+    /// (authored; live proof pending the provider symbol-export gate, unstaged loads
+    /// rejected, symbol lookup bound to the accepted module's handle). End-to-end live
+    /// proof of the Linux, macOS and Windows acceptance runs in CI and is not asserted
+    /// by staging itself. An
     /// empty set removes previously staged consumer files and the managed configuration
     /// line; the legacy Open without a set leaves managed staging untouched.</para></remarks>
     /// <param name="dataDirectory">Cluster data directory.</param>

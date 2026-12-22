@@ -2,6 +2,7 @@
  * pathname/resource/env/signal scope. This is an experimental DLL build,
  * not a published Windows RID. All startup and cleanup occur on its worker. */
 #include "../../src/host_isolation.h"
+#include "win_engine_loader.h"
 #include "win_engine_paths.h"
 #include <errno.h>
 #include <stdio.h>
@@ -24,6 +25,9 @@ int pginline_env_set(const char *name, const char *value)
 int pginline_worker_release(void)
 {
     if (!scope_started) return 0;
+    /* Forget staged-extension provenance/roots recorded by the bridge at
+     * open (step C); runs before the other scopes unwind, as on macOS. */
+    pginline_win_loader_clear_staged();
     if (!pginline_win_signals_shutdown()) return EIO;
     pginline_win_path_counts counts;
     bool ok = pginline_win_engine_paths_end(&counts);

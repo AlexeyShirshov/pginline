@@ -9,8 +9,9 @@ namespace PgInline;
 /// separately in the data directory so a later Open can replace exactly the files this code wrote.</summary>
 internal static class ConsumerExtensionStaging
 {
-    // The Linux native dlopen wrap and the macOS Darwin loader read this record by the same name
-    // (native/src/host_isolation.c; native/platform/macos/darwin_loader.c).
+    // The Linux native dlopen wrap, the macOS Darwin loader and the Windows loader read this
+    // record by the same name (native/src/host_isolation.c;
+    // native/platform/macos/darwin_loader.c; native/platform/windows/win_engine_loader.c).
     internal const string TrackingFileName = ".pginline-consumer-extensions.json";
     private const string ManagedMarker = "pginline-managed-consumer-extensions";
     private const string LibraryDirectory = "lib/postgresql";

@@ -19,6 +19,14 @@
  * references such as cstring_to_text are nowhere resolvable and dyld
  * fails the staged load closed until a future bounded provider
  * export/ABI gate; nothing here claims live macOS load.
+ *
+ * Windows (step C3 audit): the same fixture builds stock-style with
+ * unresolved backend symbols permitted at link (build-windows.sh). The
+ * provider pginline_native.dll exports only the 13 ABI symbols
+ * (--exclude-all-symbols; no .def), so __imp_cstring_to_text is nowhere
+ * resolvable and LoadLibraryW fails the staged load closed at import
+ * resolution until a future bounded provider export/ABI gate exports
+ * the archive PG surface; nothing here claims live Windows load.
  */
 #include "postgres.h"
 

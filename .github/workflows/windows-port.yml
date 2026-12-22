@@ -5,6 +5,7 @@ on:
     paths:
       - 'native/**'
       - 'tests/native/windows/**'
+      - 'tests/native/consumer_fixture/**'
       - 'tests/PgInline.WindowsSmoke/**'
       - 'tests/PgInline.Smoke/**'
       - 'src/PgInline/**'
@@ -21,6 +22,7 @@ on:
     paths:
       - 'native/**'
       - 'tests/native/windows/**'
+      - 'tests/native/consumer_fixture/**'
       - 'tests/PgInline.WindowsSmoke/**'
       - 'tests/PgInline.Smoke/**'
       - 'src/PgInline/**'
@@ -62,6 +64,19 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           bash scripts/build-native-windows-port.sh artifacts/windows-port 2>&1 | tee artifacts/windows-build.log
+      # Fixture build is compile evidence only (step C): live activation
+      # (PGINLINE_CONSUMER_FIXTURE_DIR for the integration step below) is
+      # gated on the provider symbol-export mechanism proven missing by
+      # the step C3 audit; Windows consumer tests skip until then.
+      - name: Build consumer extension fixture dll (test-only)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          bash tests/native/consumer_fixture/build-windows.sh \
+            "artifacts/windows-port/pglite-rs/native/out/build/src/include" \
+            "artifacts/windows-port/pglite-rs/postgres-pglite/src/include" \
+            "artifacts/windows-port/pglite-rs/postgres-pglite/src/include/port/win32" \
+            "artifacts/windows-port/consumer-fixture" 2>&1 | tee artifacts/windows-fixture-build.log
       - name: Test private Windows paths, handle ownership and native seed format
         shell: msys2 {0}
         run: |
@@ -88,6 +103,7 @@ jobs:
           name: windows-port-evidence
           path: |
             artifacts/windows-build.log
+            artifacts/windows-fixture-build.log
             artifacts/windows-smoke.log
             artifacts/windows-port/*.log
             artifacts/windows-port/build-info.txt
