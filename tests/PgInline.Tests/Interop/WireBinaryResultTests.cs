@@ -417,19 +417,63 @@ public sealed partial class WireBinaryResultTests
         Assert.ThrowsAny<JsonException>(() => truncated.Get<JsonElement>(0, 0));
     }
 
+    // Step-3 S3-sup conversions (see .pdca/issue-90/rv3/s3-sup-step3.md):
+    // the included complex families now decode; the original step-1 text
+    // payloads are preserved as malformed-binary cases (never silent values).
+
     [Fact]
-    public void BinaryRefusal_Array_D90_4()
+    public void BinaryDecode_Array_F90_1()
     {
-        var result = BinaryResult(((uint)PgType.Int32Array, Encoding.UTF8.GetBytes("{1,2}")));
-        Assert.Throws<NotSupportedException>(() => result.Get<int[]>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, PgCodecs.Int32Array));
+        // Values {1,2} as a valid binary int4[] payload: ndim=1, flags=0,
+        // element OID 23, dim=2 lower bound=1, elements 1 and 2.
+        byte[] payload = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 2, 0, 0, 0, 1,
+            0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2];
+        var result = BinaryResult(((uint)PgType.Int32Array, payload));
+        Assert.Equal([1, 2], result.Get<int[]>(0, 0));
+        Assert.Equal([1, 2], result.Get(0, 0, PgCodecs.Int32Array));
+        var richType = new PgTypeInfo((uint)PgType.Int32Array, "pg_catalog", "_int4", PgTypeKind.Array,
+            (uint)PgType.Int32, (uint)PgType.Int32Array, 0, ',', 0, 0, 0, 0);
+        var richCodec = PgCodecs.Array(richType, PgCodecs.Int32);
+        var oracle = richCodec.Decode("{1,2}");
+        var rich = result.Get(0, 0, richCodec);
+        Assert.Equal(oracle.Dimensions, rich.Dimensions);
+        Assert.Equal(1, rich.GetValue(1).Value);
+        Assert.Equal(2, rich.GetValue(2).Value);
+        Assert.Equal(oracle.GetValue(2).Value, result.Get<PgArray<int>>(0, 0).GetValue(2).Value);
+
+        var malformed = BinaryResult(((uint)PgType.Int32Array, Encoding.UTF8.GetBytes("{1,2}")));
+        Assert.Throws<FormatException>(() => malformed.Get<int[]>(0, 0));
+        Assert.Throws<FormatException>(() => malformed.Get(0, 0, PgCodecs.Int32Array));
     }
 
     [Fact]
-    public void BinaryRefusal_Composite_D90_4()
+    public void BinaryDecode_Composite_F90_3()
     {
-        var result = BinaryResult(((uint)PgType.Record, Encoding.UTF8.GetBytes("(1,x)")));
+        var fields = new PgCompositeField[]
+        {
+            new(1, "id", (uint)PgType.Int32, -1, false),
+            new(2, "label", (uint)PgType.Text, -1, false),
+        };
+        var codec = PgCodecs.Record(fields);
+        // Values (1,"x") as a valid binary record: ncols=2; field OID 23
+        // len 4 int 1; field OID 25 len 1 "x".
+        byte[] payload = [0, 0, 0, 2, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0, 1,
+            0, 0, 0, 25, 0, 0, 0, 1, (byte)'x'];
+        var result = BinaryResult(((uint)PgType.Record, payload));
+        var composite = result.Get(0, 0, codec);
+        var oracle = codec.Decode("(1,x)");
+        Assert.Equal(oracle.Get(0, PgCodecs.Int32), composite.Get(0, PgCodecs.Int32));
+        Assert.Equal(oracle.Get(1, PgCodecs.Text), composite.Get(1, PgCodecs.Text));
+        Assert.Equal("1", composite.GetText(0));
+        Assert.Equal("x", composite.GetText(1));
+        Assert.False(composite.IsNull(0));
+        Assert.False(composite.IsNull(1));
+        // Generic scalar dispatch has no composite shape (field names are not
+        // in the payload): still an explicit refusal, by design.
         Assert.Throws<NotSupportedException>(() => result.Get<PgComposite>(0, 0));
+
+        var malformed = BinaryResult(((uint)PgType.Record, Encoding.UTF8.GetBytes("(1,x)")));
+        Assert.Throws<FormatException>(() => malformed.Get(0, 0, codec));
     }
 
     [Fact]
@@ -443,20 +487,33 @@ public sealed partial class WireBinaryResultTests
     }
 
     [Fact]
-    public void BinaryMixed_R2DecodesAndDeferredRefusesSameRow_E90_1_E90_4()
+    public void BinaryMixed_R2AndArrayDecodeSameRow_F90_1()
     {
-        // Both halves mandatory (revised brief r2): the R2 numeric column decodes
-        // post-column, and the deferred array column still refuses explicitly
-        // in the same row with D-90-4 force.
+        // Step-3 S3-sup conversion #3: both step-2 halves preserved (Int32 +
+        // Numeric decode) and the int4[] column now decodes in the same row
+        // with the same values {1,2} (valid binary payload, as in
+        // BinaryDecode_Array_F90_1).
+        byte[] arrayPayload = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 2, 0, 0, 0, 1,
+            0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2];
         var result = BinaryResult(
             ((uint)PgType.Int32, PayloadOf(PgParameter.Int32(5))),
             ((uint)PgType.Numeric, [0, 2, 0, 0, 0, 0, 0, 2, 0, 123, 0x11, 0x94]),
-            ((uint)PgType.Int32Array, Encoding.UTF8.GetBytes("{1,2}")));
+            ((uint)PgType.Int32Array, arrayPayload),
+            // Corrective ACT-S3-MIX-1 (additions only, F-90-S3-MIX-1): a
+            // still-deferred Enum column (OID 16400, OID-value payload) in the
+            // same row, restored as the deferred-refusal half.
+            (16400u, [0, 0, 0, 7]));
         Assert.Equal(5, result.Get<int>(0, 0));
         Assert.Equal(123.45m, result.Get<decimal>(0, 1));
         Assert.Equal(123.45m, result.Get(0, 1, PgCodecs.Numeric));
-        Assert.Throws<NotSupportedException>(() => result.Get<int[]>(0, 2));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 2, PgCodecs.Int32Array));
+        Assert.Equal([1, 2], result.Get<int[]>(0, 2));
+        Assert.Equal([1, 2], result.Get(0, 2, PgCodecs.Int32Array));
+        // Deferred half: the Enum column refuses explicitly without a value
+        // (generic scalar route and EnumLabel codec route) while the array
+        // column above decodes in the same row.
+        Assert.Throws<NotSupportedException>(() => result.Get<string>(0, 3));
+        var enumInfo = new PgTypeInfo(16400, "public", "mood", PgTypeKind.Enum, 0, 0, 0, ',', 0, 0, 0, 0);
+        Assert.Throws<NotSupportedException>(() => result.Get(0, 3, PgCodecs.EnumLabel(enumInfo)));
 
         // Original step-1 payloads preserved: [9,9] numeric is truncated ->
         // explicit malformed refusal; the S_min column still reads.
@@ -599,23 +656,49 @@ public sealed partial class WireBinaryResultTests
     }
 
     [Fact]
-    public void BinaryRefusal_Range_D90_4()
+    public void BinaryDecode_Range_F90_2()
     {
         var info = new PgTypeInfo(16402, "public", "int4range", PgTypeKind.Range, 0, 0, 0, ',', 0, (uint)PgType.Int32, 0, 0);
         var codec = PgCodecs.Range(info, PgCodecs.Int32);
-        var result = BinaryResult((16402u, Encoding.UTF8.GetBytes("[1,5)")));
+        // Value [1,5) as a valid binary range: flags=0x02 (lower inclusive),
+        // lower len 4 int 1, upper len 4 int 5 (not inclusive).
+        byte[] payload = [2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 5];
+        var result = BinaryResult((16402u, payload));
+        var oracle = codec.Decode("[1,5)");
+        var range = result.Get(0, 0, codec);
+        Assert.Equal(oracle.Lower.Value, range.Lower.Value);
+        Assert.Equal(oracle.Upper.Value, range.Upper.Value);
+        Assert.True(range.LowerInclusive);
+        Assert.False(range.UpperInclusive);
+        Assert.False(range.IsEmpty);
+        // Generic scalar dispatch has no range subtype registry (the subtype
+        // OID is not in the payload): still an explicit refusal, by design.
         Assert.Throws<NotSupportedException>(() => result.Get<PgRange<int>>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, codec));
+
+        var malformed = BinaryResult((16402u, Encoding.UTF8.GetBytes("[1,5)")));
+        Assert.Throws<FormatException>(() => malformed.Get(0, 0, codec));
     }
 
     [Fact]
-    public void BinaryRefusal_Multirange_D90_4()
+    public void BinaryDecode_Multirange_F90_2()
     {
         var info = new PgTypeInfo(16403, "public", "int4multirange", PgTypeKind.Multirange, 0, 0, 0, ',', 0, (uint)PgType.Int32, 0, 0);
         var codec = PgCodecs.Multirange(info, PgCodecs.Int32);
-        var result = BinaryResult((16403u, Encoding.UTF8.GetBytes("{[1,5)}")));
+        // Value {[1,5)} as a valid binary multirange: count=1, range length
+        // 17, then the range_send bytes of [1,5).
+        byte[] payload = [0, 0, 0, 1, 0, 0, 0, 17, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 5];
+        var result = BinaryResult((16403u, payload));
+        var oracle = codec.Decode("{[1,5)}");
+        var multirange = result.Get(0, 0, codec);
+        Assert.Single(multirange.Ranges);
+        Assert.Equal(oracle.Ranges[0].Lower.Value, multirange.Ranges[0].Lower.Value);
+        Assert.Equal(oracle.Ranges[0].Upper.Value, multirange.Ranges[0].Upper.Value);
+        Assert.True(multirange.Ranges[0].LowerInclusive);
+        Assert.False(multirange.Ranges[0].UpperInclusive);
         Assert.Throws<NotSupportedException>(() => result.Get<PgMultirange<int>>(0, 0));
-        Assert.Throws<NotSupportedException>(() => result.Get(0, 0, codec));
+
+        var malformed = BinaryResult((16403u, Encoding.UTF8.GetBytes("{[1,5)}")));
+        Assert.Throws<FormatException>(() => malformed.Get(0, 0, codec));
     }
 
     [Fact]

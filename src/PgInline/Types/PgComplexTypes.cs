@@ -102,9 +102,16 @@ public sealed class PgMultirange<T>
 }
 
 /// <summary>Named composite or explicitly described anonymous record.
-/// Values are owned field text; use the corresponding typed codecs to read them.</summary>
+/// Values are owned field text; use the corresponding typed codecs to read them.
+/// A composite decoded from a binary-format field additionally retains the raw
+/// field bytes: typed reads then decode through the field codec's binary
+/// decoder, <see cref="IsNull(int)"/> reflects byte nullness, and
+/// <see cref="GetText(int)"/> returns the converted text or refuses when the
+/// field has no text representation.</summary>
 public sealed class PgComposite
 {
+    private readonly byte[]?[]? _binaryValues;
+
     public IReadOnlyList<PgCompositeField> Fields { get; }
     public IReadOnlyList<string?> Values { get; }
 
@@ -119,6 +126,26 @@ public sealed class PgComposite
         Values = Array.AsReadOnly((string?[])values.Clone());
     }
 
+    // Binary-backed composite: field bytes aligned with Fields; Values carries
+    // best-effort converted text (null both for SQL NULL fields and for fields
+    // without a generic text conversion — IsNull/GetText disambiguate via the
+    // bytes). Internal: only the complex binary decoder constructs these.
+    internal PgComposite(IReadOnlyList<PgCompositeField> fields, string?[] values, byte[]?[] binaryValues)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        ArgumentNullException.ThrowIfNull(values);
+        ArgumentNullException.ThrowIfNull(binaryValues);
+        var shape = fields.ToArray();
+        foreach (var field in shape) ArgumentNullException.ThrowIfNull(field);
+        if (shape.Length != values.Length || shape.Length != binaryValues.Length)
+            throw new ArgumentException("Record field count mismatch.", nameof(values));
+        Fields = Array.AsReadOnly(shape);
+        Values = Array.AsReadOnly((string?[])values.Clone());
+        _binaryValues = (byte[]?[])binaryValues.Clone();
+    }
+
+    internal bool HasBinaryValues => _binaryValues is not null;
+
     public int GetOrdinal(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
@@ -127,9 +154,26 @@ public sealed class PgComposite
         throw new IndexOutOfRangeException(name);
     }
 
-    public string? GetText(int ordinal) => Values[ordinal];
-    public bool IsNull(int ordinal) => Values[ordinal] is null;
-    public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec) =>
-        (codec ?? throw new ArgumentNullException(nameof(codec))).Read(Fields[ordinal].TypeOid, Values[ordinal]);
+    public string? GetText(int ordinal)
+    {
+        if (_binaryValues is not null && _binaryValues[ordinal] is not null)
+            return Values[ordinal] ?? throw new InvalidOperationException(
+                "The binary composite field has no text representation; read it with GetValue/Get and the field codec.");
+        return Values[ordinal];
+    }
+
+    public bool IsNull(int ordinal) => _binaryValues is not null
+        ? _binaryValues[ordinal] is null
+        : Values[ordinal] is null;
+
+    public PgValue<T> GetValue<T>(int ordinal, PgCodec<T> codec)
+    {
+        ArgumentNullException.ThrowIfNull(codec);
+        uint fieldOid = Fields[ordinal].TypeOid;
+        return _binaryValues is not null
+            ? codec.ReadBinary(fieldOid, _binaryValues[ordinal])
+            : codec.Read(fieldOid, Values[ordinal]);
+    }
+
     public T Get<T>(int ordinal, PgCodec<T> codec) => GetValue(ordinal, codec).Value;
 }

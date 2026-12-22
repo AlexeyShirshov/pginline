@@ -46,7 +46,8 @@ internal static partial class PgScalarCodec
     // big-endian integers, microseconds since the PostgreSQL epoch, and the
     // timetz/interval field layouts) and of the COPY-IN binary definitions in
     // BinaryCopyInput (numeric base-10000 digits, raw UTF-8 text/JSON, and the
-    // versioned jsonb form). Types without a binary definition here refuse
+    // versioned jsonb form) and, for int4[] (OID 1007), the array_send layout
+    // parsed by ParseBinaryArray. Types without a binary definition here refuse
     // with NotSupportedException; malformed lengths and ranges refuse with
     // FormatException, mirroring the text decoder above.
     internal static T DecodeBinary<T>(uint oid, ReadOnlySpan<byte> value)
@@ -164,6 +165,9 @@ internal static partial class PgScalarCodec
             case PgType.Jsonb:
                 decoded = PgCodecs.ParseJson(DecodeBinaryJsonText(oid, value));
                 break;
+            case PgType.Int32Array:
+                decoded = DecodeBinaryInt32Array<T>(value, oid);
+                break;
             default:
                 throw new NotSupportedException($"No binary codec for PostgreSQL OID {oid}; read this field in text result format.");
         }
@@ -214,6 +218,162 @@ internal static partial class PgScalarCodec
         {
             throw new FormatException($"Invalid PostgreSQL binary UTF-8 field for OID {oid}.", ex);
         }
+    }
+
+    // Structural parse of the PostgreSQL array_send layout (arrayfuncs.c):
+    // int32 ndim, int32 has-null flag, uint32 element OID, per dimension
+    // int32 length + int32 lower bound, then per element int32 length
+    // (-1 = NULL) + bytes. Element bytes are returned undecoded; callers
+    // decode them through the element codec for the payload element OID.
+    // Inconsistent ndim/dims/flags/lengths and truncated or trailing data
+    // refuse with FormatException.
+    internal static (uint ElementOid, PgArrayDimension[] Dimensions, byte[]?[] Elements) ParseBinaryArray(
+        ReadOnlySpan<byte> value, uint oid)
+    {
+        FormatException Bad(string what) =>
+            new($"Invalid PostgreSQL binary array field for OID {oid}: {what}.");
+        if (value.Length < 12) throw Bad("truncated header");
+        int ndim = BinaryPrimitives.ReadInt32BigEndian(value);
+        int flags = BinaryPrimitives.ReadInt32BigEndian(value.Slice(4));
+        uint elementOid = BinaryPrimitives.ReadUInt32BigEndian(value.Slice(8));
+        if (ndim < 0 || ndim > 6) throw Bad("dimension count out of range");
+        if (flags is not (0 or 1)) throw Bad("invalid flags");
+        if (ndim == 0 && flags != 0) throw Bad("empty array with has-null flag");
+        if (value.Length < 12 + 8 * ndim) throw Bad("truncated header");
+        var dimensions = new PgArrayDimension[ndim];
+        long count = ndim == 0 ? 0 : 1;
+        for (int i = 0; i < ndim; i++)
+        {
+            int length = BinaryPrimitives.ReadInt32BigEndian(value.Slice(12 + 8 * i));
+            int lowerBound = BinaryPrimitives.ReadInt32BigEndian(value.Slice(16 + 8 * i));
+            if (length <= 0) throw Bad("dimension length is not positive");
+            try { _ = checked(lowerBound + (length - 1)); }
+            catch (OverflowException) { throw Bad("dimension bounds overflow"); }
+            count *= length;
+            if (count > int.MaxValue) throw Bad("too many elements");
+            dimensions[i] = new PgArrayDimension(length, lowerBound);
+        }
+        var elements = new List<byte[]?>();
+        int pos = 12 + 8 * ndim;
+        for (long i = 0; i < count; i++)
+        {
+            if (value.Length - pos < 4) throw Bad("truncated element");
+            int length = BinaryPrimitives.ReadInt32BigEndian(value.Slice(pos));
+            pos += 4;
+            if (length < -1) throw Bad("invalid element length");
+            if (length == -1)
+            {
+                if (flags == 0) throw Bad("NULL element without has-null flag");
+                elements.Add(null);
+            }
+            else
+            {
+                if (value.Length - pos < length) throw Bad("truncated element");
+                elements.Add(value.Slice(pos, length).ToArray());
+                pos += length;
+            }
+        }
+        if (pos != value.Length) throw Bad("trailing bytes");
+        return (elementOid, dimensions, [.. elements]);
+    }
+
+    // Generic binary dispatch for the one built-in array OID in PgType
+    // (int4[], 1007 — the payload element OID must be int4/23). Mirrors the
+    // PgCodecs.Int32Array text semantics exactly: int[] refuses NULL elements
+    // and multidimensional values with InvalidOperationException instead of
+    // dropping or flattening them; PgArray<int> carries the full shape.
+    private static object DecodeBinaryInt32Array<T>(ReadOnlySpan<byte> value, uint oid)
+    {
+        var (elementOid, dimensions, elements) = ParseBinaryArray(value, oid);
+        if (elementOid != (uint)PgType.Int32)
+            throw new NotSupportedException(
+                $"No binary codec for PostgreSQL element OID {elementOid} in OID {oid}; use an explicit array codec.");
+        var values = new PgValue<int>[elements.Length];
+        for (int i = 0; i < elements.Length; i++)
+            values[i] = elements[i] is null
+                ? PgValue<int>.Null
+                : new PgValue<int>(DecodeBinary<int>(elementOid, elements[i]!));
+        var array = new PgArray<int>(dimensions, values);
+        if (typeof(T) != typeof(int[])) return array;
+        if (array.Rank == 0) return Array.Empty<int>();
+        if (array.Rank != 1)
+            throw new InvalidOperationException(
+                "A multidimensional PostgreSQL int4[] result cannot be read as int[]; use the PgArray<int> codec.");
+        var result = new int[array.Count];
+        for (int i = 0; i < result.Length; i++)
+        {
+            if (!array.Values[i].HasValue)
+                throw new InvalidOperationException(
+                    "A PostgreSQL int4[] result containing NULL elements cannot be read as int[]; use the PgArray<int> codec.");
+            result[i] = array.Values[i].Value;
+        }
+        return result;
+    }
+
+    // Best-effort binary -> text conversion for known scalar OIDs, used only
+    // to populate PgComposite text values after a binary composite decode
+    // (typed field reads decode from the retained bytes, never from this
+    // text). Returns false for OIDs without a generic conversion and for
+    // payloads the scalar decoder refuses; the structural composite/range/
+    // array parsers own malformed refusal there.
+    internal static bool TryDecodeBinaryToText(uint oid, ReadOnlySpan<byte> value, out string? text)
+    {
+        text = null;
+        try
+        {
+            text = (PgType)oid switch
+            {
+                PgType.Boolean => PgCodecs.Boolean.Encode(DecodeBinary<bool>(oid, value)),
+                PgType.Int16 => PgCodecs.Int16.Encode(DecodeBinary<short>(oid, value)),
+                PgType.Int32 => PgCodecs.Int32.Encode(DecodeBinary<int>(oid, value)),
+                PgType.Int64 => PgCodecs.Int64.Encode(DecodeBinary<long>(oid, value)),
+                PgType.Oid or PgType.Xid => PgCodecs.Oid.Encode(DecodeBinary<uint>(oid, value)),
+                PgType.Xid8 => PgCodecs.Xid8.Encode(DecodeBinary<ulong>(oid, value)),
+                PgType.Float32 => PgCodecs.Float32.Encode(DecodeBinary<float>(oid, value)),
+                PgType.Float64 => PgCodecs.Float64.Encode(DecodeBinary<double>(oid, value)),
+                PgType.Numeric => PgCodecs.Numeric.Encode(DecodeBinary<decimal>(oid, value)),
+                PgType.Text or PgType.Char or PgType.Varchar => DecodeBinary<string>(oid, value),
+                PgType.Json or PgType.Jsonb => PgCodecs.Json.Encode(DecodeBinary<System.Text.Json.JsonElement>(oid, value)),
+                PgType.Bytea => PgCodecs.Bytea.Encode(DecodeBinary<byte[]>(oid, value)),
+                PgType.Uuid => PgCodecs.Uuid.Encode(DecodeBinary<Guid>(oid, value)),
+                PgType.Date => PgCodecs.Date.Encode(DecodeBinary<DateOnly>(oid, value)),
+                PgType.Time => PgCodecs.Time.Encode(DecodeBinary<TimeOnly>(oid, value)),
+                PgType.Timestamp => PgCodecs.Timestamp.Encode(DecodeBinary<DateTime>(oid, value)),
+                PgType.TimestampTz => PgCodecs.TimestampTz.Encode(DecodeBinary<DateTimeOffset>(oid, value)),
+                PgType.TimeTz => PgCodecs.TimeTz.Encode(DecodeBinary<PgTimeTz>(oid, value)),
+                PgType.Interval => BinaryIntervalText(DecodeBinary<PgInterval>(oid, value)),
+                PgType.Tid => PgCodecs.Tid.Encode(DecodeBinary<PgTid>(oid, value)),
+                _ => null
+            };
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException or InvalidOperationException
+            or ArgumentException or System.Text.Json.JsonException)
+        {
+            text = null;
+            return false;
+        }
+        return text is not null;
+    }
+
+    // ISO-8601 text the interval text decoder accepts (its pattern is ISO,
+    // unlike the human-readable PgCodecs.Interval text encoder).
+    private static string BinaryIntervalText(PgInterval value)
+    {
+        var builder = new StringBuilder("P");
+        if (value.Months != 0) builder.Append(value.Months).Append('M');
+        if (value.Days != 0) builder.Append(value.Days).Append('D');
+        if (value.Microseconds != 0)
+        {
+            builder.Append('T');
+            long seconds = value.Microseconds / 1_000_000;
+            long fraction = Math.Abs(value.Microseconds % 1_000_000);
+            if (value.Microseconds < 0 && seconds == 0) builder.Append("-0");
+            else builder.Append(seconds);
+            if (fraction != 0) builder.Append('.').Append(fraction.ToString("D6", s_invariant).TrimEnd('0'));
+            builder.Append('S');
+        }
+        if (builder.Length == 1) builder.Append("0D");
+        return builder.ToString();
     }
 
     // Binary text forms shared by the Json/Jsonb scalar cases and the
