@@ -254,17 +254,6 @@ jobs:
             artifacts/macos-port 2>&1 | tee artifacts/macos-port/managed-crash.log
           grep -Fx 'PASS: macos-managed-crash-recovery' artifacts/macos-port/managed-crash.log
           export PGINLINE_RUNTIME_PATH="$GITHUB_WORKSPACE/artifacts/macos-port/pglite-rs/native/out/install"
-          # Issue #87 diagnostic (remove once root-caused): isolate the
-          # osx-x64 testhost segfault (exit 139 on close_call checkpoint,
-          # .ips stack captured by Collect Darwin crash reports) by running
-          # the reopen collection alone and an Engine-collection class
-          # alone before the full gate. Separate processes per run, so a
-          # crash in a filtered run implicates that collection's lifetimes;
-          # a pass in both filtered runs but crash in the full run implicates
-          # cross-lifetime state carried between collections in one process.
-          export PGINLINE_REOPEN_MARKERS="$GITHUB_WORKSPACE/artifacts/macos-port/reopen-markers.log"
-          dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~ReopenSameDirTests" 2>&1 | tee artifacts/macos-port/reopen-only.log || true
-          dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~IntegrationCoverageTests" 2>&1 | tee artifacts/macos-port/engine-only.log || true
           dotnet test tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj -c Release 2>&1 | tee artifacts/macos-port/integration-tests.log
           bash scripts/stage-runtime-macos-package.sh artifacts/macos-port
           tar -C artifacts/macos-port/package -czf artifacts/stage.tar.gz .
@@ -288,10 +277,11 @@ jobs:
           name: ${{ inputs.artifact_prefix }}-stage-${{ matrix.rid }}
           path: artifacts/stage.tar.gz
           if-no-files-found: error
-      # Issue #87 diagnosis: the osx-x64 integration testhost segfaults
-      # (exit 139, 0 tests) leaving only a 13-line log. Collect the macOS
-      # crash reports (.ips) so the evidence artifact carries the faulting
-      # thread stack; diagnostic only, never gates the job.
+      # Collect macOS crash reports (.ips) into the evidence artifact: a
+      # native testhost fault otherwise leaves only a truncated test log
+      # with no stack. Permanent evidence step (always(), cannot gate or
+      # mask the job); introduced for the osx-x64 sequential-lifetime
+      # segfault root-caused via its stack (issue #87).
       - name: Collect Darwin crash reports
         if: always()
         continue-on-error: true

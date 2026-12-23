@@ -1,0 +1,36 @@
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index c1dd8b5..345659b 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -4925,6 +4925,31 @@ XLOGShmemInit(void)
+ 		/* both should be present or neither */
+ 		Assert(foundCFile && foundXLog);
+ 
++#ifdef __PGLITE__
++		/*
++		 * An embedded restart may reattach the segment at a different
++		 * virtual address than the mapping the stored pointers were
++		 * written under. The absolute pointers inside XLogCtlData
++		 * (xlblocks, Insert.WALInsertLocks, pages) then name the previous
++		 * mapping, and the first WAL insert of the new lifetime writes
++		 * into unmapped memory. Recompute them from the current XLogCtl
++		 * base using the same layout as the initialization below.
++		 */
++		{
++			char	   *allocptr;
++
++			allocptr = (char *) XLogCtl + sizeof(XLogCtlData);
++			XLogCtl->xlblocks = (pg_atomic_uint64 *) allocptr;
++			allocptr += sizeof(pg_atomic_uint64) * XLOGbuffers;
++			allocptr += sizeof(WALInsertLockPadded) -
++				((uintptr_t) allocptr) % sizeof(WALInsertLockPadded);
++			XLogCtl->Insert.WALInsertLocks = (WALInsertLockPadded *) allocptr;
++			allocptr += sizeof(WALInsertLockPadded) * NUM_XLOGINSERT_LOCKS;
++			allocptr = (char *) TYPEALIGN(XLOG_BLCKSZ, allocptr);
++			XLogCtl->pages = allocptr;
++		}
++#endif
++
+ 		/* Initialize local copy of WALInsertLocks */
+ 		WALInsertLocks = XLogCtl->Insert.WALInsertLocks;
+ 
