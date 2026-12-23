@@ -10,7 +10,8 @@ public static partial class PgCodecs
 {
     private static readonly CultureInfo s_invariant = CultureInfo.InvariantCulture;
     private static PgCodec<T> Scalar<T>(PgType type, Func<T, string> encode) =>
-        new((uint)type, encode, text => PgScalarCodec.Decode<T>((uint)type, text));
+        new((uint)type, encode, text => PgScalarCodec.Decode<T>((uint)type, text),
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<T>((uint)type, bytes));
 
     public static PgCodec<bool> Boolean { get; } = Scalar<bool>(PgType.Boolean, v => v ? "t" : "f");
     public static PgCodec<short> Int16 { get; } = Scalar<short>(PgType.Int16, v => v.ToString(s_invariant));
@@ -47,9 +48,11 @@ public static partial class PgCodecs
         FormattableString.Invariant($"{v.Months} mons {v.Days} days {v.Microseconds} microseconds"));
 
     public static PgCodec<JsonElement> Json { get; } =
-        new((uint)PgType.Json, v => v.GetRawText(), ParseJson);
+        new((uint)PgType.Json, v => v.GetRawText(), ParseJson,
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<JsonElement>((uint)PgType.Json, bytes));
     public static PgCodec<JsonElement> Jsonb { get; } =
-        new((uint)PgType.Jsonb, v => v.GetRawText(), ParseJson);
+        new((uint)PgType.Jsonb, v => v.GetRawText(), ParseJson,
+            decodeBinary: bytes => PgScalarCodec.DecodeBinary<JsonElement>((uint)PgType.Jsonb, bytes));
 
     internal static JsonElement ParseJson(string text)
     {
@@ -62,23 +65,36 @@ public static partial class PgCodecs
     public static PgCodec<T> JsonObject<T>(JsonTypeInfo<T> typeInfo, bool jsonb = true)
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
-        return new((uint)(jsonb ? PgType.Jsonb : PgType.Json),
+        uint oid = (uint)(jsonb ? PgType.Jsonb : PgType.Json);
+        return new(oid,
             value => JsonSerializer.Serialize(value, typeInfo),
-            text =>
-            {
-                T? value = JsonSerializer.Deserialize(text, typeInfo);
-                return value is null
-                    ? throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec.")
-                    : value;
-            });
+            DecodeJson,
+            decodeBinary: bytes => DecodeJson(PgScalarCodec.DecodeBinaryJsonText(oid, bytes)));
+
+        T DecodeJson(string text)
+        {
+            T? value = JsonSerializer.Deserialize(text, typeInfo);
+            return value is null
+                ? throw new FormatException("The JSON value deserialized to null. Use the JsonElement codec.")
+                : value;
+        }
     }
 
+    /// <summary>Enum labels as text. Binary-format results carry the label
+    /// text itself (PostgreSQL enum_send sends the label): reading one
+    /// through a result/reader bound to a catalog mapping validates the
+    /// label against the mapping and then applies this codec; without a
+    /// complete mapping the read refuses explicitly. Text results are
+    /// unchanged.</summary>
     public static PgCodec<string> EnumLabel(PgTypeInfo type)
     {
         RequireKind(type, PgTypeKind.Enum);
         return new(type.Oid, value => value, text => text);
     }
 
+    /// <summary>Enum values through caller label conversion. Binary-format
+    /// results decode the same way as <see cref="EnumLabel(PgTypeInfo)"/>:
+    /// label payload validated against the catalog -> <paramref name="decodeLabel"/>.</summary>
     public static PgCodec<T> Enum<T>(PgTypeInfo type, Func<T, string> encodeLabel, Func<string, T> decodeLabel)
         where T : struct, System.Enum
     {
@@ -88,13 +104,19 @@ public static partial class PgCodecs
 
     /// <summary>Bind using the domain OID, letting PostgreSQL enforce its constraints.
     /// PostgreSQL can expose the base OID rather than the domain in RowDescription;
-    /// in that case read using the base codec.</summary>
+    /// this codec accepts that base OID when reading (text and binary), as does
+    /// reading through the base codec directly. Binary-format domain results
+    /// carry the base payload: reading one through a result/reader bound to
+    /// a catalog mapping (domain OID -> base OID) decodes it through
+    /// <paramref name="baseCodec"/> (or refuses explicitly when the mapping
+    /// is absent/incomplete, the catalog base differs, or the base itself
+    /// cannot be decoded).</summary>
     public static PgCodec<T> Domain<T>(PgTypeInfo type, PgCodec<T> baseCodec)
     {
         RequireKind(type, PgTypeKind.Domain);
         ArgumentNullException.ThrowIfNull(baseCodec);
         if (type.BaseTypeOid != baseCodec.TypeOid) throw new ArgumentException("Domain base OID mismatch.", nameof(baseCodec));
-        return new(type.Oid, baseCodec.Encode, baseCodec.Decode);
+        return new(type.Oid, baseCodec.Encode, baseCodec.Decode) { BinaryBaseCodec = baseCodec };
     }
 
     private static void RequireKind(PgTypeInfo type, PgTypeKind kind)

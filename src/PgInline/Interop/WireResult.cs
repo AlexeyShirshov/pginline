@@ -8,10 +8,21 @@ internal sealed record WireReply(PgResult Result, uint[]? ParameterOids, PgTrans
 
 internal static class WireResult
 {
-    internal static WireReply Parse(ReadOnlySpan<byte> response, ReplyKind expected)
+    internal static WireReply Parse(ReadOnlySpan<byte> response, ReplyKind expected) =>
+        Parse(response, expected, PgFormat.Text);
+
+    // The two-argument Parse above keeps the historical text-only contract: a
+    // binary-format field is rejected there exactly as before. Callers that
+    // requested binary results pass PgFormat.Binary and binary payloads are
+    // carried through to the binary decoders instead of hitting the text gate.
+    internal static WireReply Parse(ReadOnlySpan<byte> response, ReplyKind expected, PgFormat resultFormat)
     {
+        if (resultFormat is not (PgFormat.Text or PgFormat.Binary))
+            throw new ArgumentOutOfRangeException(nameof(resultFormat));
+        bool binaryResults = resultFormat == PgFormat.Binary;
         List<PgField>? fields = null;
         var rows = new List<string?[]>();
+        List<byte[]?[]>? binaryRows = null;
         PgSqlException? error = null;
         uint[]? parameterOids = null;
         string commandTag = "";
@@ -34,12 +45,20 @@ internal static class WireResult
                 case 'T':
                     if (fields is not null)
                         throw new NotSupportedException("Multiple row sets are not supported.");
-                    fields = new List<PgField>(ReadFields(body));
+                    fields = new List<PgField>(ReadFields(body, binaryResults));
+                    if (binaryResults && fields.Exists(static f => f.Format == PgFormat.Binary))
+                        binaryRows = [];
                     break;
                 case 'D':
                     if (fields is null)
                         throw new InvalidDataException("DataRow without RowDescription.");
-                    rows.Add(ReadRow(body, fields.Count));
+                    if (binaryRows is not null)
+                    {
+                        var (values, binaries) = ReadRowValues(body, fields);
+                        rows.Add(values);
+                        binaryRows.Add(binaries);
+                    }
+                    else rows.Add(ReadRow(body, fields.Count));
                     break;
                 case 't':
                     if (parameterOids is not null)
@@ -91,11 +110,14 @@ internal static class WireResult
         return new WireReply(new PgResult(Array.ConvertAll(metadata, static f => f.Name), rows)
         {
             Fields = metadata,
-            CommandTag = commandTag
+            CommandTag = commandTag,
+            BinaryRows = binaryRows?.ToArray()
         }, parameterOids, state, error);
     }
 
-    internal static PgField[] ReadFields(ReadOnlySpan<byte> body)
+    internal static PgField[] ReadFields(ReadOnlySpan<byte> body) => ReadFields(body, allowBinary: false);
+
+    internal static PgField[] ReadFields(ReadOnlySpan<byte> body, bool allowBinary)
     {
         int pos = 0;
         var fields = new PgField[ReadUInt16(body, ref pos)];
@@ -108,8 +130,10 @@ internal static class WireResult
             short size = unchecked((short)ReadUInt16(body, ref pos));
             int modifier = ReadInt32(body, ref pos);
             var format = (PgFormat)ReadUInt16(body, ref pos);
-            if (format != PgFormat.Text)
+            if (!allowBinary && format != PgFormat.Text)
                 throw new InvalidDataException("Unexpected binary result format.");
+            if (allowBinary && format is not (PgFormat.Text or PgFormat.Binary))
+                throw new InvalidDataException("Invalid result format code.");
             fields[i] = new PgField(name, oid, table, attribute, size, modifier, format);
         }
         End(body, pos);
@@ -134,6 +158,35 @@ internal static class WireResult
         }
         End(body, pos);
         return values;
+    }
+
+    // Value-carrying row read for the binary-results path: text fields decode to
+    // strings exactly as ReadRow, binary fields keep their raw payload bytes.
+    // A null entry in either array is SQL NULL for that field (distinguish a
+    // binary NULL from a text-field slot through PgField.Format).
+    internal static (string?[] Values, byte[]?[] BinaryValues) ReadRowValues(ReadOnlySpan<byte> body, IReadOnlyList<PgField> fields)
+    {
+        int pos = 0;
+        int n = ReadUInt16(body, ref pos);
+        if (fields.Count != n)
+            throw new InvalidDataException("DataRow does not match RowDescription.");
+        var values = new string?[n];
+        var binaries = new byte[]?[n];
+        for (int i = 0; i < n; ++i)
+        {
+            int size = ReadInt32(body, ref pos);
+            if (size == -1) continue;
+            if (size < 0 || size > body.Length - pos)
+                throw new InvalidDataException("Invalid field length.");
+            var payload = body.Slice(pos, size);
+            if (fields[i].Format == PgFormat.Binary)
+                binaries[i] = payload.ToArray();
+            else
+                values[i] = Encoding.UTF8.GetString(payload);
+            pos += size;
+        }
+        End(body, pos);
+        return (values, binaries);
     }
 
     internal static string ReadCommandTag(ReadOnlySpan<byte> body)

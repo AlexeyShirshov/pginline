@@ -118,7 +118,7 @@ public sealed partial class PgInline
         {
             options.Validate();
             options.CancellationToken.ThrowIfCancellationRequested();
-            var reader = new PgRowReader(owner, options.CancellationToken);
+            var reader = new PgRowReader(owner, options.CancellationToken, options.ResultFormat, _owner.BinaryCatalog);
             _ = _owner._dispatch.Enqueue(() =>
             {
                 _owner.RunStream(reader, packet, options, transaction: null, handle, stateSink);

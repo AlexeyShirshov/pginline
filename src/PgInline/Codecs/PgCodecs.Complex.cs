@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 
@@ -14,7 +15,8 @@ public static partial class PgCodecs
         if (delimiter is '\0' or '{' or '}' or '"' or '\\' || char.IsWhiteSpace(delimiter))
             throw new NotSupportedException("Unsupported array element delimiter.");
         return new(type.Oid, value => EncodeArray(value, element, delimiter),
-            text => DecodeArray(text, element, delimiter));
+            text => DecodeArray(text, element, delimiter),
+            decodeBinary: bytes => DecodeArrayBinary(bytes, element));
     }
 
     /// <summary>PostgreSQL <c>int4[]</c> values as a CLR <c>int[]</c>, using the same
@@ -35,7 +37,8 @@ public static partial class PgCodecs
         PgCodec<int> element = Scalar<int>(PgType.Int32, v => v.ToString(s_invariant));
         return new((uint)PgType.Int32Array,
             value => EncodeArray(PgArray<int>.FromValues(value), element, ','),
-            text => DecodeInt32Array(DecodeArray(text, element, ',')));
+            text => DecodeInt32Array(DecodeArray(text, element, ',')),
+            decodeBinary: bytes => DecodeInt32Array(DecodeArrayBinary(bytes, element)));
     }
 
     private static int[] DecodeInt32Array(PgArray<int> value)
@@ -67,7 +70,7 @@ public static partial class PgCodecs
             var range = ReadRange(reader, element);
             reader.Finish();
             return range;
-        });
+        }, decodeBinary: bytes => DecodeRangeBinary(bytes, element));
     }
 
     public static PgCodec<PgMultirange<T>> Multirange<T>(PgTypeInfo type, PgCodec<T> element)
@@ -88,7 +91,7 @@ public static partial class PgCodecs
                 }
                 reader.Finish();
                 return new PgMultirange<T>(ranges.ToArray());
-            });
+            }, decodeBinary: bytes => DecodeMultirangeBinary(bytes, element));
     }
 
     public static PgCodec<PgComposite> Composite(PgTypeInfo type, IReadOnlyList<PgCompositeField> fields)
@@ -109,6 +112,8 @@ public static partial class PgCodecs
         foreach (var field in shape) ArgumentNullException.ThrowIfNull(field);
         return new(oid, value =>
         {
+            if (value.HasBinaryValues) throw new InvalidOperationException(
+                "A binary-decoded composite cannot be encoded as PostgreSQL text without field codecs.");
             if (!shape.SequenceEqual(value.Fields)) throw new ArgumentException("Composite shape differs from its codec.", nameof(value));
             return "(" + string.Join(",", value.Values.Select(v => v is null ? "" : Quote(v))) + ")";
         }, text =>
@@ -125,7 +130,229 @@ public static partial class PgCodecs
             reader.Expect(')');
             reader.Finish();
             return new PgComposite(shape, values);
-        });
+        }, decodeBinary: bytes => DecodeCompositeBinary(bytes, shape));
+    }
+
+    // --- Binary decoders (step-3): inverses of the PostgreSQL *_send layouts
+    // documented in .pdca/issue-90/rv3/format-oracle-step3.md. Structural
+    // malformed payloads refuse with FormatException; element/field decode
+    // goes through the supplied codec, so codecs without a binary decoder
+    // (Enum/Domain/custom encode-only) refuse with NotSupportedException
+    // exactly as at the top level — including when nested.
+
+    private static int ReadBinaryInt32(ReadOnlySpan<byte> bytes, ref int pos, string what)
+    {
+        if (bytes.Length - pos < 4) throw new FormatException($"Truncated PostgreSQL binary {what}.");
+        int value = BinaryPrimitives.ReadInt32BigEndian(bytes.Slice(pos));
+        pos += 4;
+        return value;
+    }
+
+    private static uint ReadBinaryUInt32(ReadOnlySpan<byte> bytes, ref int pos, string what)
+    {
+        if (bytes.Length - pos < 4) throw new FormatException($"Truncated PostgreSQL binary {what}.");
+        uint value = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(pos));
+        pos += 4;
+        return value;
+    }
+
+    private static byte[] ReadBinaryBytes(ReadOnlySpan<byte> bytes, ref int pos, int length, string what)
+    {
+        if (length < 0) throw new FormatException($"Invalid PostgreSQL binary {what} length.");
+        if (bytes.Length - pos < length) throw new FormatException($"Truncated PostgreSQL binary {what}.");
+        byte[] value = bytes.Slice(pos, length).ToArray();
+        pos += length;
+        return value;
+    }
+
+    private static PgArray<T> DecodeArrayBinary<T>(byte[] bytes, PgCodec<T> element)
+    {
+        var (elementOid, dimensions, elements) = PgScalarCodec.ParseBinaryArray(bytes, element.TypeOid);
+        if (elementOid != element.TypeOid)
+            throw new FormatException(
+                $"Binary array element OID {elementOid} does not match the element codec OID {element.TypeOid}.");
+        var values = new PgValue<T>[elements.Length];
+        for (int i = 0; i < elements.Length; i++)
+            values[i] = elements[i] is null
+                ? PgValue<T>.Null
+                : new PgValue<T>(element.DecodeBinary(elements[i]!));
+        return new PgArray<T>(dimensions, values);
+    }
+
+    private static PgRange<T> DecodeRangeBinary<T>(byte[] bytes, PgCodec<T> element)
+    {
+        int pos = 0;
+        var range = DecodeRangeBinaryAt(bytes, ref pos, element);
+        if (pos != bytes.Length) throw new FormatException("Trailing bytes in PostgreSQL binary range field.");
+        return range;
+    }
+
+    private static PgRange<T> DecodeRangeBinaryAt<T>(ReadOnlySpan<byte> bytes, ref int pos, PgCodec<T> element)
+    {
+        if (pos >= bytes.Length) throw new FormatException("Truncated PostgreSQL binary range flags.");
+        byte flags = bytes[pos++];
+        if ((flags & 0xE0) != 0) throw new FormatException("Reserved bits set in PostgreSQL binary range flags.");
+        bool empty = (flags & 0x01) != 0;
+        if (empty)
+        {
+            if (flags != 0x01) throw new FormatException("Inconsistent flags in PostgreSQL binary empty range.");
+            return PgRange<T>.Empty;
+        }
+        bool lowerInclusive = (flags & 0x02) != 0;
+        bool upperInclusive = (flags & 0x04) != 0;
+        bool lowerInfinite = (flags & 0x08) != 0;
+        bool upperInfinite = (flags & 0x10) != 0;
+        if (lowerInfinite && lowerInclusive)
+            throw new FormatException("Inclusive infinite lower bound in PostgreSQL binary range flags.");
+        if (upperInfinite && upperInclusive)
+            throw new FormatException("Inclusive infinite upper bound in PostgreSQL binary range flags.");
+        return new PgRange<T>(ReadRangeBound(bytes, ref pos, element, lowerInfinite), lowerInclusive,
+            ReadRangeBound(bytes, ref pos, element, upperInfinite), upperInclusive);
+    }
+
+    private static PgValue<T> ReadRangeBound<T>(ReadOnlySpan<byte> bytes, ref int pos, PgCodec<T> element, bool infinite)
+    {
+        if (infinite) return PgValue<T>.Null;
+        int length = ReadBinaryInt32(bytes, ref pos, "range bound");
+        byte[] bound = ReadBinaryBytes(bytes, ref pos, length, "range bound");
+        return new PgValue<T>(element.DecodeBinary(bound));
+    }
+
+    private static PgMultirange<T> DecodeMultirangeBinary<T>(byte[] bytes, PgCodec<T> element)
+    {
+        int pos = 0;
+        int count = ReadBinaryInt32(bytes, ref pos, "multirange count");
+        if (count < 0) throw new FormatException("Negative range count in PostgreSQL binary multirange field.");
+        var ranges = new List<PgRange<T>>();
+        for (int i = 0; i < count; i++)
+        {
+            int length = ReadBinaryInt32(bytes, ref pos, "multirange range length");
+            byte[] rangeBytes = ReadBinaryBytes(bytes, ref pos, length, "multirange range");
+            int inner = 0;
+            var range = DecodeRangeBinaryAt(rangeBytes, ref inner, element);
+            if (inner != rangeBytes.Length)
+                throw new FormatException("Range length mismatch in PostgreSQL binary multirange field.");
+            ranges.Add(range);
+        }
+        if (pos != bytes.Length) throw new FormatException("Trailing bytes in PostgreSQL binary multirange field.");
+        return new PgMultirange<T>([.. ranges]);
+    }
+
+    private static PgComposite DecodeCompositeBinary(byte[] bytes, IReadOnlyList<PgCompositeField> shape)
+    {
+        int pos = 0;
+        int count = ReadBinaryInt32(bytes, ref pos, "composite field count");
+        if (count < 0) throw new FormatException("Negative field count in PostgreSQL binary composite field.");
+        if (count != shape.Count)
+            throw new FormatException("Field count does not match the composite shape in PostgreSQL binary composite field.");
+        var texts = new string?[count];
+        var binaries = new byte[]?[count];
+        for (int i = 0; i < count; i++)
+        {
+            uint fieldOid = ReadBinaryUInt32(bytes, ref pos, "composite field OID");
+            if (fieldOid != shape[i].TypeOid)
+                throw new FormatException(
+                    $"Composite field {i} OID {fieldOid} does not match the shape field OID {shape[i].TypeOid}.");
+            int length = ReadBinaryInt32(bytes, ref pos, "composite field length");
+            if (length < -1) throw new FormatException("Invalid field length in PostgreSQL binary composite field.");
+            if (length >= 0)
+            {
+                byte[] fieldBytes = ReadBinaryBytes(bytes, ref pos, length, "composite field");
+                binaries[i] = fieldBytes;
+                texts[i] = BinaryFieldText(fieldOid, fieldBytes);
+            }
+        }
+        if (pos != bytes.Length) throw new FormatException("Trailing bytes in PostgreSQL binary composite field.");
+        return new PgComposite(shape, texts, binaries);
+    }
+
+    // Best-effort generic text for a composite field value (populates
+    // PgComposite.Values only): known scalar OIDs, int4[] arrays, and nested
+    // records convert recursively; anything else (user range/array/composite
+    // OIDs, deferred types) yields null and typed reads use the retained
+    // bytes through the caller's field codec instead.
+    private static string? BinaryFieldText(uint oid, byte[] bytes)
+    {
+        if (PgScalarCodec.TryDecodeBinaryToText(oid, bytes, out string? text)) return text;
+        if (oid == (uint)PgType.Int32Array) return BinaryInt32ArrayText(bytes);
+        if (oid == (uint)PgType.Record) return BinaryRecordText(bytes);
+        return null;
+    }
+
+    private static string? BinaryInt32ArrayText(byte[] bytes)
+    {
+        try
+        {
+            var (elementOid, dimensions, elements) = PgScalarCodec.ParseBinaryArray(bytes, (uint)PgType.Int32Array);
+            if (elementOid != (uint)PgType.Int32) return null;
+            if (dimensions.Length == 0) return "{}";
+            var builder = new StringBuilder();
+            if (dimensions.Any(static d => d.LowerBound != 1))
+            {
+                foreach (var dimension in dimensions)
+                    builder.Append('[').Append(dimension.LowerBound.ToString(CultureInfo.InvariantCulture))
+                        .Append(':').Append(dimension.UpperBound.ToString(CultureInfo.InvariantCulture)).Append(']');
+                builder.Append('=');
+            }
+            int cursor = 0;
+            bool failed = false;
+            WriteLevel(0);
+            return failed ? null : builder.ToString();
+
+            void WriteLevel(int depth)
+            {
+                if (failed) return;
+                builder.Append('{');
+                for (int i = 0; i < dimensions[depth].Length; i++)
+                {
+                    if (i > 0) builder.Append(',');
+                    if (depth + 1 < dimensions.Length) WriteLevel(depth + 1);
+                    else
+                    {
+                        byte[]? element = elements[cursor++];
+                        if (element is null) builder.Append("NULL");
+                        else if (PgScalarCodec.TryDecodeBinaryToText(elementOid, element, out string? elementText))
+                            AppendQuoted(builder, elementText!);
+                        else failed = true;
+                    }
+                    if (failed) return;
+                }
+                builder.Append('}');
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException)
+        {
+            return null;
+        }
+    }
+
+    private static string? BinaryRecordText(byte[] bytes)
+    {
+        try
+        {
+            int pos = 0;
+            int count = ReadBinaryInt32(bytes.AsSpan(), ref pos, "composite field count");
+            if (count < 0) return null;
+            var texts = new string?[count];
+            for (int i = 0; i < count; i++)
+            {
+                uint fieldOid = ReadBinaryUInt32(bytes.AsSpan(), ref pos, "composite field OID");
+                int length = ReadBinaryInt32(bytes.AsSpan(), ref pos, "composite field length");
+                if (length < -1) return null;
+                if (length >= 0)
+                {
+                    byte[] fieldBytes = ReadBinaryBytes(bytes.AsSpan(), ref pos, length, "composite field");
+                    texts[i] = BinaryFieldText(fieldOid, fieldBytes);
+                    if (texts[i] is null) return null;
+                }
+            }
+            if (pos != bytes.Length) return null;
+            return "(" + string.Join(",", texts.Select(v => v is null ? "" : Quote(v))) + ")";
+        }
+        catch (Exception ex) when (ex is FormatException or OverflowException)
+        {
+            return null;
+        }
     }
 
     private static string EncodeArray<T>(PgArray<T> value, PgCodec<T> element, char delimiter)
