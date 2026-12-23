@@ -532,25 +532,35 @@ static void spawn_set_error(char *err, size_t err_size, const char *message)
 }
 
 #if defined(__linux__) && !defined(_WIN32)
-/* S4-C5 link-risk mitigation (F-S3-1): the engine link wraps getenv/kill
+/* S4-C5 link-risk mitigation (F-S3-1): the engine link wraps getenv/setenv/kill
  * for the embedded archive objects (host_isolation.c) via --wrap, which
- * makes __real_getenv/__real_kill resolvable only in that link. A hard
+ * makes __real_getenv/__real_setenv/__real_kill resolvable only in that link. A hard
  * __real_* reference here would fail to link (with -z,defs) in any other
  * context. The declarations are therefore WEAK: in the wrapped engine
  * link __real_* resolves to the real libc calls and is used; in an
  * unwrapped link the weak symbols are null and the helpers fall back to
- * the plain libc getenv/kill, which are the real calls there. The plain
+ * the plain libc getenv/setenv/kill, which are the real calls there. The plain
  * references in the fallback branches are dead in the wrapped link (the
  * weak symbol is non-null) and are rewired by --wrap to __wrap_* only in
  * that same link, so no path reads the private worker environment via
  * the wrapped symbol. Inventory is pinned in step4-route-decision-update.md;
- * final link proof remains the CI native build. */
+ * final link proof remains the CI native build. spawn_host_setenv exists
+ * because spawn_child_start must publish LD_LIBRARY_PATH/PGINLINE_DATA_DIR
+ * in the REAL environment for the fork+exec gated child: a plain setenv
+ * here would be rewired to the private worker list and the child would
+ * inherit neither (pr-102 corrective, CI run 51394239552). */
 extern char *__real_getenv(const char *name) __attribute__((weak));
+extern int __real_setenv(const char *name, const char *value, int overwrite) __attribute__((weak));
 extern int __real_kill(pid_t pid, int signo) __attribute__((weak));
 
 static const char *spawn_host_getenv(const char *name)
 {
     return __real_getenv ? __real_getenv(name) : getenv(name);
+}
+
+static int spawn_host_setenv(const char *name, const char *value)
+{
+    return __real_setenv ? __real_setenv(name, value, 1) : setenv(name, value, 1);
 }
 
 static int spawn_host_kill(pid_t pid, int signo)
@@ -1223,8 +1233,10 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
      * library's loaded path (dladdr) -- never a search path guess --
      * and prepended to any inherited LD_LIBRARY_PATH. The data
      * directory is exported for the staged-identity dfmgr guard in
-     * the child (native/patches/0008). Both apply worker-side before
-     * fork, so the exec'd child inherits them. */
+     * the child (native/patches/0008). Both are published in the REAL
+     * environment via spawn_host_setenv (__real_setenv) worker-side before
+     * fork, so the exec'd child inherits them; a plain setenv would land
+     * in the wrapped private worker list and never reach the child. */
     {
         Dl_info info;
         if (dladdr((void *)spawn_child_start, &info) && info.dli_fname &&
@@ -1240,10 +1252,10 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
                 else
                     snprintf(libpath, sizeof(libpath), "%.*s",
                              (int)dir_len, info.dli_fname);
-                (void)setenv("LD_LIBRARY_PATH", libpath, 1);
+                (void)spawn_host_setenv("LD_LIBRARY_PATH", libpath);
             }
         }
-        (void)setenv("PGINLINE_DATA_DIR", data_dir, 1);
+        (void)spawn_host_setenv("PGINLINE_DATA_DIR", data_dir);
     }
     pid_t parent_pid = getpid();
     pid_t pid = fork();
