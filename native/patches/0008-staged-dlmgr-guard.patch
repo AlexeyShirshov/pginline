@@ -5,10 +5,16 @@ only from the canonical pkglib directory when it is a reviewed bundled module
 (plpgsql.so/vector.so) or listed in the data directory tracking record
 (.pginline-consumer-extensions.json). Linux-only body; other platforms unchanged
 (their embedded loaders already enforce identity and have no gated child).
+Scoped to product runtime only (pr-102 regression task): the gate is active
+only when PGINLINE_DATA_DIR is present -- the product marker the bridge sets
+in the embedded worker's private environment and in the gated spawn-child
+environment before any backend load. Stock processes (build-time initdb,
+which sets PGDATA itself for its backends and must load shipped pkglib
+modules such as dict_snowball) never carry the marker and keep stock loading.
 diff --git a/src/backend/utils/fmgr/dfmgr.c b/src/backend/utils/fmgr/dfmgr.c
 --- a/src/backend/utils/fmgr/dfmgr.c
 +++ b/src/backend/utils/fmgr/dfmgr.c
-@@ -169,6 +169,119 @@
+@@ -169,6 +169,135 @@
  }
  
  
@@ -25,13 +31,29 @@ diff --git a/src/backend/utils/fmgr/dfmgr.c b/src/backend/utils/fmgr/dfmgr.c
 + * (spawn-child environment). Anything else fails closed. The check
 + * runs before the already-loaded scan, so a previously loaded
 + * library is rechecked on every load attempt.
++ *
++ * Product-runtime scoping (pr-102 regression task): PGDATA cannot
++ * discriminate product from stock runs, because build-time initdb
++ * sets PGDATA itself for its bootstrap/standalone backends. The
++ * product marker is PGINLINE_DATA_DIR instead: the bridge sets it
++ * (embedded worker private environment, and the gated spawn-child
++ * real environment) before any backend load, and no stock
++ * PostgreSQL process sets it. Marker absent: the gate is inactive
++ * and stock loading (e.g. initdb loading shipped pkglib modules
++ * while building the template catalog) is unchanged. Marker
++ * present: the staged-only rule below applies exactly as before.
 + */
 +static bool
 +pginline_staged_load_allowed(const char *libname)
 +{
-+	char	   *canonical = realpath(libname, NULL);
++	char	   *canonical;
 +	char	   *canonical_pkglib;
 +	bool		allowed = false;
++	const char *product_marker = getenv("PGINLINE_DATA_DIR");
++
++	if (product_marker == NULL || *product_marker == '\0')
++		return true;
++	canonical = realpath(libname, NULL);
 +
 +	if (canonical == NULL)
 +		return false;
@@ -128,7 +150,7 @@ diff --git a/src/backend/utils/fmgr/dfmgr.c b/src/backend/utils/fmgr/dfmgr.c
  /*
   * Load the specified dynamic-link library file, unless it already is
   * loaded.  Return the pg_dl* handle for the file.
-@@ -188,6 +301,13 @@
+@@ -188,6 +317,13 @@
  	char	   *load_error;
  	struct stat stat_buf;
  	PG_init_t	PG_init;

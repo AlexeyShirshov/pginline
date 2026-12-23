@@ -1473,7 +1473,15 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         }
     }
     free(program); backend_argv[argc] = NULL;
-    if (pginline_env_set("PGDATA", data_dir) || pginline_env_set("PGUSER", "postgres") ||
+    /* PGINLINE_DATA_DIR is the dfmgr product marker (native/patches/0008):
+     * the gated spawn child receives it through the real environment in
+     * spawn_child_start; the embedded backend receives it here through
+     * the worker-private environment (its getenv is wrapped). Stock
+     * initdb sets PGDATA itself but never this variable, so its absence
+     * reliably marks a non-product process where the guard is inactive. */
+    if (pginline_env_set("PGDATA", data_dir) ||
+        pginline_env_set("PGINLINE_DATA_DIR", data_dir) ||
+        pginline_env_set("PGUSER", "postgres") ||
         pginline_env_set("PGDATABASE", "postgres") || pginline_env_set("TZ", "UTC") ||
         pginline_env_set("PGTZ", "UTC") || pginline_env_set("PGCLIENTENCODING", "UTF8") ||
         pginline_env_set("LANG", "C"))
@@ -2268,13 +2276,15 @@ static int32_t submit_stream(struct request req)
     return result;
 }
 
+#if defined(__linux__) && !defined(_WIN32)
 /* Gated streaming/COPY submission (#98 S2 attempt 3): identical drain
  * protocol to submit_stream, but the producer is the slot's
  * worker-context IO thread instead of the in-process worker. The
  * writer/reader callbacks run here on the calling thread, under
  * stream_op_lock (one streaming operation at a time globally; the
  * ring/copy_frame globals are single-operation state). Buffered
- * gated exchanges do not take stream_op_lock and stay concurrent. */
+ * gated exchanges do not take stream_op_lock and stay concurrent.
+ * Linux only: the slot pool and its IO threads exist only there. */
 static int32_t submit_gated_stream(struct request req)
 {
     int32_t result;
@@ -2408,6 +2418,16 @@ static int32_t submit_gated_stream(struct request req)
         return fail(req.out, PGINLINE_ENGINE_FAILED, "Streaming consumer rejected response bytes");
     return result;
 }
+#else /* !__linux__ */
+/* Non-Linux stub (pr-102 regression task): gated streaming/COPY stays
+ * unsupported exactly as before attempt 3 -- the pre-gated rejection,
+ * never a fallback to the default backend. */
+static int32_t submit_gated_stream(struct request req)
+{
+    return fail(req.out, PGINLINE_INVALID_STATE,
+        "Spawn-child gated lifetime: streaming/COPY transport is not available in the S4 foundation step; refusing to fall back to the default backend");
+}
+#endif /* __linux__ */
 
 static void join_worker(void) { pginline_thread_join(worker); worker_created = false; }
 
