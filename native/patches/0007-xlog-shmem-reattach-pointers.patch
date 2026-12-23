@@ -1,0 +1,77 @@
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index c1dd8b5..3c18eb5 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -1629,13 +1629,27 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
+  * that point anymore, and must not call GetXLogBuffer() with an older 'ptr'
+  * later, because older buffers might be recycled already)
+  */
++#ifdef __PGLITE__
++/*
++ * GetXLogBuffer page cache, file-scope so XLOGShmemInit can invalidate it
++ * across embedded lifetimes: a cached pointer into the previous
++ * lifetime's WAL buffers names unmapped memory after the segment is
++ * released, and a same-page insert in the new lifetime would take the
++ * fast path and write through the stale pointer.
++ */
++static uint64 cachedPage = 0;
++static char *cachedPos = NULL;
++#endif
++
+ static char *
+ GetXLogBuffer(XLogRecPtr ptr, TimeLineID tli)
+ {
+ 	int			idx;
+ 	XLogRecPtr	endptr;
++#ifndef __PGLITE__
+ 	static uint64 cachedPage = 0;
+ 	static char *cachedPos = NULL;
++#endif
+ 	XLogRecPtr	expectedEndPtr;
+ 
+ 	/*
+@@ -4916,6 +4930,12 @@ XLOGShmemInit(void)
+ 	XLogCtl = (XLogCtlData *)
+ 		ShmemInitStruct("XLOG Ctl", XLOGShmemSize(), &foundXLog);
+ 
++#ifdef __PGLITE__
++	/* Any cached WAL buffer position names the previous lifetime's segment. */
++	cachedPage = 0;
++	cachedPos = NULL;
++#endif
++
+ 	localControlFile = ControlFile;
+ 	ControlFile = (ControlFileData *)
+ 		ShmemInitStruct("Control File", sizeof(ControlFileData), &foundCFile);
+@@ -4925,6 +4945,31 @@ XLOGShmemInit(void)
+ 		/* both should be present or neither */
+ 		Assert(foundCFile && foundXLog);
+ 
++#ifdef __PGLITE__
++		/*
++		 * An embedded restart may reattach the segment at a different
++		 * virtual address than the mapping the stored pointers were
++		 * written under. The absolute pointers inside XLogCtlData
++		 * (xlblocks, Insert.WALInsertLocks, pages) then name the previous
++		 * mapping, and the first WAL insert of the new lifetime writes
++		 * into unmapped memory. Recompute them from the current XLogCtl
++		 * base using the same layout as the initialization below.
++		 */
++		{
++			char	   *allocptr;
++
++			allocptr = (char *) XLogCtl + sizeof(XLogCtlData);
++			XLogCtl->xlblocks = (pg_atomic_uint64 *) allocptr;
++			allocptr += sizeof(pg_atomic_uint64) * XLOGbuffers;
++			allocptr += sizeof(WALInsertLockPadded) -
++				((uintptr_t) allocptr) % sizeof(WALInsertLockPadded);
++			XLogCtl->Insert.WALInsertLocks = (WALInsertLockPadded *) allocptr;
++			allocptr += sizeof(WALInsertLockPadded) * NUM_XLOGINSERT_LOCKS;
++			allocptr = (char *) TYPEALIGN(XLOG_BLCKSZ, allocptr);
++			XLogCtl->pages = allocptr;
++		}
++#endif
++
+ 		/* Initialize local copy of WALInsertLocks */
+ 		WALInsertLocks = XLogCtl->Insert.WALInsertLocks;
+ 
