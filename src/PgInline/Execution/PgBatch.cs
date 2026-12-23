@@ -18,7 +18,7 @@ public sealed class PgBatchCommand
         Parameters = Array.AsReadOnly(_parameters);
     }
 
-    internal byte[] Encode() => Interop.WireRequest.Query(Sql, _parameters);
+    internal byte[] Encode(PgFormat resultFormat) => Interop.WireRequest.Query(Sql, _parameters, resultFormat);
 }
 
 public enum PgBatchMode

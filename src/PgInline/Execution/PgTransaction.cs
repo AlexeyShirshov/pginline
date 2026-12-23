@@ -1,8 +1,9 @@
 namespace PgInline;
 
-/// <summary>Handle for a transaction on the single shared session. All commands
-/// on that session participate; callers do not get independent transactions.
-/// Do not mix raw BEGIN/COMMIT/ROLLBACK with a managed transaction handle.</summary>
+/// <summary>Handle for a transaction on the default shared session. All
+/// commands on that session participate. For an independent transaction
+/// use <see cref="PgSessionTransaction"/>. Do not mix raw
+/// BEGIN/COMMIT/ROLLBACK with a managed transaction handle.</summary>
 public sealed partial class PgTransaction : IDisposable, IAsyncDisposable
 {
     private readonly PgInline _owner;
@@ -31,7 +32,10 @@ public sealed partial class PgTransaction : IDisposable, IAsyncDisposable
     public PgRowReader OpenReader(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
         OpenReaderAsync(sql, options, parameters).GetAwaiter().GetResult();
     public Task<PgRowReader> OpenReaderAsync(string sql, PgCommandOptions options = default, params PgParameter[] parameters) =>
-        _owner.StartReaderAsync(parameters.Length == 0 ? Interop.WireRequest.Simple(sql) : Interop.WireRequest.Query(sql, parameters), options, this);
+        // Binary result requests cannot use the simple-query protocol.
+        _owner.StartReaderAsync(parameters.Length == 0 && options.ResultFormat == PgFormat.Text
+            ? Interop.WireRequest.Simple(sql)
+            : Interop.WireRequest.Query(sql, parameters, options.ResultFormat), options, this);
 
     public void Commit() => CommitAsync().GetAwaiter().GetResult();
     public Task CommitAsync(CancellationToken cancellationToken = default) =>

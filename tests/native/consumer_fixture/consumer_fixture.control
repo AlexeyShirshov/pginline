@@ -1,0 +1,4 @@
+comment = 'PgInline test-only consumer extension fixture (not shipped)'
+default_version = '1.0'
+module_pathname = '$libdir/consumer_fixture'
+relocatable = true

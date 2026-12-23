@@ -41,7 +41,7 @@ internal static class Program
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
         string markerPrefix = aot ? "macos-managed-aot-" : "macos-managed-jit-";
         string rid = PgInlineRuntime.RuntimeIdentifier;
-        Require(rid is "osx-arm64" or "osx-x64" && PgInlineRuntime.AbiVersion == 8,
+        Require(rid is "osx-arm64" or "osx-x64" && PgInlineRuntime.AbiVersion == 9,
             "Incorrect native macOS ABI/RID.");
         if (packaged)
         {
@@ -133,11 +133,20 @@ internal static class Program
                     global::PgInline.Smoke.RegressionSmoke.VersionGates(db);
                     if (writing)
                         global::PgInline.Smoke.RegressionSmoke.Measure(db, aot ? "native-aot" : "jit");
+                    // The bounded provider export set (issue #91, ABI 9)
+                    // intentionally exports the PostgreSQL backend surface
+                    // (error_context_stack, plpgsql_call_handler, vector_in
+                    // included) so consumer extensions can link against it;
+                    // those names are no longer an escape. What must still
+                    // never reach the host global scope are the provider's
+                    // internal host-side symbols: the darwin loader redirects
+                    // and the worker isolate entry, excluded from the export
+                    // fragment by the pginline_ prefix rule.
                     var host = NativeLibrary.GetMainProgramHandle();
-                    Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _) &&
-                            !NativeLibrary.TryGetExport(host, "plpgsql_call_handler", out _) &&
-                            !NativeLibrary.TryGetExport(host, "vector_in", out _),
-                        "Private PostgreSQL/extension symbols escaped into the host.");
+                    Require(!NativeLibrary.TryGetExport(host, "pginline_darwin_redirect_dlopen", out _) &&
+                            !NativeLibrary.TryGetExport(host, "pginline_darwin_redirect_dlsym", out _) &&
+                            !NativeLibrary.TryGetExport(host, "pginline_worker_isolate", out _),
+                        "Private provider-internal symbols escaped into the host.");
                     Console.WriteLine("PASS: macos-installed-managed-regressions");
                 }
 

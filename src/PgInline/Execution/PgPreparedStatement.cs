@@ -1,15 +1,20 @@
 namespace PgInline;
 
 /// <summary>A named native PostgreSQL statement owned by the opening session.</summary>
+/// <remarks>The statement is bound to the session that prepared it
+/// (the default engine session, or one <see cref="PgSession"/>).
+/// Executing it through a different session object is an explicit
+/// reject, never a silent execution on a foreign or default backend
+/// (#88 S5-C4 affinity choice: reject, not execute-in-other).</remarks>
 public sealed class PgPreparedStatement : IDisposable, IAsyncDisposable
 {
-    private readonly PgInline _owner;
+    private readonly IPreparedStatementOwner _owner;
     private readonly string _name;
     private readonly uint[] _types;
     private readonly object _gate = new();
     private Task? _closeTask;
 
-    internal PgPreparedStatement(PgInline owner, string name, uint[] types)
+    internal PgPreparedStatement(IPreparedStatementOwner owner, string name, uint[] types)
     {
         _owner = owner;
         _name = name;
@@ -18,6 +23,14 @@ public sealed class PgPreparedStatement : IDisposable, IAsyncDisposable
     }
 
     public IReadOnlyList<uint> ParameterTypeOids { get; }
+
+    /// <summary>Creating owner object (engine or session) for affinity
+    /// checks; internal identity, never a routing fallback.</summary>
+    internal object OwnerObject => _owner;
+
+    internal string StatementName => _name;
+
+    internal uint[] StatementTypes => _types;
 
     public PgResult Query(params PgParameter[] parameters) => QueryAsync(default, parameters).GetAwaiter().GetResult();
     public Task<PgResult> QueryAsync(PgCommandOptions options = default, params PgParameter[] parameters)
@@ -41,7 +54,7 @@ public sealed class PgPreparedStatement : IDisposable, IAsyncDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_closeTask is not null, this);
-            return _owner.StartReaderAsync(PgInline.PreparedPacket(_name, _types, parameters), options);
+            return _owner.StartReaderAsync(PgInline.PreparedPacket(_name, _types, parameters, options.ResultFormat), options);
         }
     }
 

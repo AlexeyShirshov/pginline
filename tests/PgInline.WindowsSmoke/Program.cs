@@ -22,7 +22,7 @@ internal static partial class Program
         bool aot = !RuntimeFeature.IsDynamicCodeSupported && !RuntimeFeature.IsDynamicCodeCompiled;
         Require(aot == (Environment.GetEnvironmentVariable("PGINLINE_EXPECT_AOT") == "1"), "Wrong execution mode.");
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
-        Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 8, "Incorrect native ABI/RID.");
+        Require(PgInlineRuntime.RuntimeIdentifier == "win-x64" && PgInlineRuntime.AbiVersion == 9, "Incorrect native ABI/RID.");
         if (args.Length == 3 && args[0] == "--reference-parity")
         {
             RegressionSmoke.ReferenceParity(args[1], args[2]);
@@ -74,8 +74,12 @@ internal static partial class Program
             {
                 Require(Directory.GetCurrentDirectory() == host && File.ReadAllText(sentinel) == "H",
                     "Native engine changed managed host cwd or relative I/O.");
-                Require(Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user" && GetErrorMode() == errorMode,
-                    "Native engine modified host environment/error mode.");
+                string? pguser = Environment.GetEnvironmentVariable("PGUSER");
+                Require(pguser == "managed-host-user",
+                    $"Native engine modified host environment (PGUSER='{pguser}').");
+                uint modeNow = GetErrorMode();
+                Require(modeNow == errorMode,
+                    $"Native engine modified host error mode (mode=0x{modeNow:x}, expected=0x{errorMode:x}).");
                 Interlocked.Increment(ref observations);
                 Thread.Sleep(1);
             }
@@ -148,8 +152,11 @@ internal static partial class Program
             await monitor;
         }
         Require(observations > 1 && held.ReadByte() == 'H', "Host file resource not usable after engine shutdown.");
-        Require(Directory.GetCurrentDirectory() == host && GetErrorMode() == errorMode &&
-            Environment.GetEnvironmentVariable("PGUSER") == "managed-host-user", "Host state changed after disposal.");
+        string? pguserAfter = Environment.GetEnvironmentVariable("PGUSER");
+        uint modeAfter = GetErrorMode();
+        Require(Directory.GetCurrentDirectory() == host && modeAfter == errorMode &&
+            pguserAfter == "managed-host-user",
+            $"Host state changed after disposal (PGUSER='{pguserAfter}', mode=0x{modeAfter:x}, expected mode=0x{errorMode:x}).");
         string sequential = data + "-sequential-" + mode;
         try
         {

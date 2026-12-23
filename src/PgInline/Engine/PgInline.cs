@@ -6,9 +6,11 @@ namespace PgInline;
 
 /// <summary>One embedded PostgreSQL session. Sync and async callers share a
 /// FIFO dispatcher, which submits work to the single private native worker.</summary>
-/// <remarks>Transactions belong to the shared session. A streaming reader
-/// exclusively owns the session until consumed or disposed.</remarks>
-public sealed partial class PgInline : IDisposable, IAsyncDisposable
+/// <remarks>Transactions begun here belong to the default session; use
+/// <see cref="PgSession"/> (gated child transport) for independent
+/// sessions. A streaming reader exclusively owns its session until
+/// consumed or disposed.</remarks>
+public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwner, IPreparedStatementOwner
 {
     private static readonly object s_openGate = new();
     // Process-wide engine lifetime state, guarded by s_openGate. A new
@@ -24,21 +26,66 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private bool _closeClean; // dispatcher-owned; read after the close task completes
     private long _nextStatement;
     private ulong _nextRequest;
+    private readonly SessionHandle _session = SessionHandle.Default;
+    private readonly string _dataDirectory;
+    private readonly string _runtimeDirectory;
+    private readonly SessionPool _sessionPool = new(); // #88 S5: nonzero session allocation (bound 5 incl. default)
     private int _transactionState = (int)PgTransactionState.Idle;
     private PgTransaction? _transaction;
     private PgRowReader? _reader; // reserved under _gate, including queued starts
+    private readonly PgBinaryTypeCatalogCache _binaryCatalog = new(); // per-lifetime, never static
 
-    private PgInline() { }
+    private PgInline(string dataDirectory, string runtimeDirectory)
+    {
+        _dataDirectory = dataDirectory;
+        _runtimeDirectory = runtimeDirectory;
+    }
 
     public PgTransactionState TransactionState => (PgTransactionState)Volatile.Read(ref _transactionState);
 
     public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory = null)
+        => OpenCore(dataDirectory, runtimeDirectory, null);
+
+    /// <summary>Opens the engine after managed staging of an explicit consumer extension set:
+    /// every declared file is SHA-256-verified, copied into the resolved runtime layout
+    /// (<c>lib/postgresql</c> for libraries, <c>share/postgresql/extension</c> for control/SQL),
+    /// stale files staged by a previous consumer Open for the same directories are removed, and
+    /// the managed <c>dynamic_library_path</c> line is written to <c>postgresql.conf</c> — all
+    /// fail-closed before the native engine starts.</summary>
+    /// <remarks><para>Trust warning: a consumer library (<c>.so</c>/<c>.dylib</c>/<c>.dll</c>) is
+    /// native code running in this process if the engine accepts and loads it. Supply only trusted
+    /// files with out-of-band verified hashes; PgInline does not sandbox them.</para>
+    /// <para>On Linux the native engine accepts a shared library only when it is a reviewed
+    /// bundled module or was staged by the active consumer set for this data directory (the
+    /// tracking record in the data directory); unstaged loads are rejected before loading, and a
+    /// consumer library must be linked against <c>libpginline.so</c> like the bundled modules.
+    /// On macOS the Darwin loader applies the same staged-identity rule to a consumer
+    /// <c>.dylib</c> (authored bounded provider export gate at ABI 9; live proof pending
+    /// CI restaging/run, unstaged loads rejected, symbol lookup bound to the accepted
+    /// module's handle); on Windows the Windows loader applies the same staged-identity
+    /// rule to a consumer <c>.dll</c> (authored bounded provider export gate at ABI 9;
+    /// live proof pending CI restaging/run, unstaged loads
+    /// rejected, symbol lookup bound to the accepted module's handle). End-to-end live
+    /// proof of the Linux, macOS and Windows acceptance runs in CI and is not asserted
+    /// by staging itself. An
+    /// empty set removes previously staged consumer files and the managed configuration
+    /// line; the legacy Open without a set leaves managed staging untouched.</para></remarks>
+    /// <param name="dataDirectory">Cluster data directory.</param>
+    /// <param name="runtimeDirectory">Runtime directory override, or null for the packaged runtime.</param>
+    /// <param name="extensions">Explicit consumer extension set for this Open.</param>
+    public static unsafe PgInline Open(string dataDirectory, string? runtimeDirectory, PgConsumerExtensionSet extensions)
+        => OpenCore(dataDirectory, runtimeDirectory,
+            extensions ?? throw new ArgumentNullException(nameof(extensions)));
+
+    private static unsafe PgInline OpenCore(string dataDirectory, string? runtimeDirectory, PgConsumerExtensionSet? extensions)
     {
         _ = RuntimePackage.CurrentRid; // reject unsupported OS/architecture before native startup
 
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         if (dataDirectory.Contains('\0'))
             throw new ArgumentException("Data directory contains a NUL character.", nameof(dataDirectory));
+        if (extensions is not null)
+            PgConsumerExtensionValidation.ValidateSources(extensions);
         var dataPath = Path.GetFullPath(dataDirectory);
 
         lock (s_openGate)
@@ -60,13 +107,19 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
                 ClusterBootstrapMacOS.EnsureInitialized(dataPath, runtimePath);
             else
                 throw new PlatformNotSupportedException("This PgInline build does not support the current operating system.");
+            // Consumer staging runs on every Open with a set, including an existing cluster that
+            // bootstrap returned from early. A staging failure here still precedes native startup.
+            if (extensions is not null)
+                ConsumerExtensionStaging.Stage(extensions, runtimePath, dataPath);
             // Argument/preparation failures above do not consume the native
             // lifetime. Once native startup is attempted, a failure leaves
             // stale backend globals that cannot be reused: fail closed.
             s_lifetimeState = LifetimeState.Active;
             // PostgreSQL's native Windows path routines expect forward-slash
             // local-drive paths; the Win32 adapter converts to UTF-16.
-            int rc = NativeMethods.Open(
+            var session = SessionHandle.Default;
+            session.ValidateSupported();
+            int rc = NativeMethods.Open(session.Value,
                 OperatingSystem.IsWindows() ? dataPath.Replace('\\', '/') : dataPath,
                 OperatingSystem.IsWindows() ? runtimePath.Replace('\\', '/') : runtimePath,
                 out var output);
@@ -83,13 +136,13 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             {
                 NativeMethods.Free(output.Data);
             }
-            try { return new PgInline(); }
+            try { return new PgInline(dataPath, runtimePath); }
             catch
             {
                 // The native engine started but this instance could not be
                 // constructed. Close it deterministically; only a healthy
                 // native close makes the process reusable.
-                int closeRc = NativeMethods.Close(out var close);
+                int closeRc = NativeMethods.Close(session.Value, out var close);
                 NativeMethods.Free(close.Data);
                 s_lifetimeState = closeRc == 0 ? LifetimeState.CleanlyClosed : LifetimeState.Poisoned;
                 throw;
@@ -109,7 +162,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     public Task<PgResult> QueryAsync(string sql, params PgParameter[] parameters) =>
         QueryAsync(sql, default(PgCommandOptions), parameters);
     public Task<PgResult> QueryAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
-        SubmitQuery(WireRequest.Query(sql, parameters), options);
+        SubmitQuery(WireRequest.Query(sql, parameters, options.ResultFormat), options);
 
     public async Task ExecuteAsync(string sql, CancellationToken cancellationToken = default) =>
         _ = await QueryAsync(sql, cancellationToken).ConfigureAwait(false);
@@ -126,12 +179,20 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private Task<PgResult> SubmitQuery(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
     {
         options.Validate();
-        return Enqueue(() =>
+        var enqueued = Enqueue(() =>
         {
             EnsureUsable();
             if (transaction is not null) EnsureTransaction(transaction);
             return Exchange(packet, ReplyKind.Query, options).Result;
         }, options.CancellationToken);
+        return AttachBinaryCatalogAfterAsync(enqueued, options.CancellationToken);
+    }
+
+    private async Task<PgResult> AttachBinaryCatalogAfterAsync(Task<PgResult> enqueued, CancellationToken cancellationToken)
+    {
+        var result = await enqueued.ConfigureAwait(false);
+        await AttachBinaryCatalogAsync(result, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     public PgPreparedStatement Prepare(string sql, params PgType[] parameterTypes) =>
@@ -169,9 +230,9 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     internal Task<PgResult> ExecutePreparedAsync(string name, uint[] types, PgParameter[] parameters, PgCommandOptions options) =>
-        SubmitQuery(PreparedPacket(name, types, parameters), options);
+        SubmitQuery(PreparedPacket(name, types, parameters, options.ResultFormat), options);
 
-    internal static byte[] PreparedPacket(string name, uint[] types, PgParameter[] parameters)
+    internal static byte[] PreparedPacket(string name, uint[] types, PgParameter[] parameters, PgFormat resultFormat = PgFormat.Text)
     {
         ArgumentNullException.ThrowIfNull(parameters);
         if (types.Length != parameters.Length)
@@ -182,7 +243,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             if (parameters[i].TypeOid != 0 && parameters[i].TypeOid != types[i])
                 throw new ArgumentException($"Parameter {i + 1} expects PostgreSQL OID {types[i]}.", nameof(parameters));
         }
-        return WireRequest.Bind(name, parameters);
+        return WireRequest.Bind(name, parameters, resultFormat);
     }
 
     internal Task ClosePreparedAsync(string name)
@@ -217,7 +278,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         {
             EnsureUsable();
             if (TransactionState != PgTransactionState.Idle)
-                throw new InvalidOperationException("The shared session already has a transaction.");
+                throw new InvalidOperationException("The default session already has a transaction.");
             // Transaction boundary commands accept queued cancellation only.
             _ = Exchange(WireRequest.Simple("BEGIN ISOLATION LEVEL " + level + (readOnly ? " READ ONLY" : " READ WRITE")), ReplyKind.Query);
             if (TransactionState != PgTransactionState.Active)
@@ -230,7 +291,11 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
 
     internal bool OwnsTransaction(PgTransaction transaction) => ReferenceEquals(Volatile.Read(ref _transaction), transaction);
     internal Task<PgResult> TransactionQueryAsync(PgTransaction transaction, string sql, PgCommandOptions options, PgParameter[] parameters) =>
-        SubmitQuery(parameters.Length == 0 ? WireRequest.Simple(sql) : WireRequest.Query(sql, parameters), options, transaction);
+        // The simple-query protocol cannot request a result format, so a binary
+        // request always takes the extended path even without parameters.
+        SubmitQuery(parameters.Length == 0 && options.ResultFormat == PgFormat.Text
+            ? WireRequest.Simple(sql)
+            : WireRequest.Query(sql, parameters, options.ResultFormat), options, transaction);
 
     internal Task TransactionCommandAsync(PgTransaction transaction, string sql, bool commit, bool cleanup,
         CancellationToken cancellationToken = default)
@@ -274,6 +339,21 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         SetState(PgTransactionState.Unavailable);
     }
 
+    // #88 S6-C1: a nonzero (gated PgSession) connection fault is scoped
+    // to that session's slot. Slot-scoped native statuses (3 OOM, 5
+    // engine/connection failed on this slot, 7 response limit) already
+    // poison only the native slot (gated_poison_slot in the bridge), so
+    // they must not trip the engine latch here; the session layer marks
+    // the owning PgSession faulted instead. Engine-scoped statuses
+    // (2 not-usable, 4 startup, ...) keep the engine Fail() so every
+    // session fail-closes. The default handle keeps the pre-S6 Fail()
+    // semantics byte-identically (it is the engine object itself).
+    private void FailForFault(SessionHandle handle, int rc)
+    {
+        if (handle.IsDefault || rc is not (3 or 5 or 7))
+            Fail();
+    }
+
     private Task<T> Enqueue<T>(Func<T> action, CancellationToken token = default)
     {
         lock (_gate)
@@ -299,41 +379,64 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default, bool batchMember = false)
+        => Exchange(packet, kind, options, batchMember, _session, stateSink: null);
+
+    // #88 S5: handle-parameterized exchange. The default path passes
+    // _session with a null sink and keeps byte-identical semantics
+    // (SetState on this engine). A nonzero handle is reachable only
+    // from the session transport after pool+gate validation in the
+    // session layer; its ReadyForQuery state goes to the sink (the
+    // owning session), never into this engine's default state.
+    private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options, bool batchMember,
+        SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         options.CancellationToken.ThrowIfCancellationRequested();
         ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
             ? checked(++_nextRequest) : 0;
-        using var control = new CommandControl(requestId, options);
+        if (handle.IsDefault)
+            handle.ValidateSupported();
+        else
+            SessionHandle.ValidateChildTransportGate();
+        using var control = new CommandControl(requestId, options, null, handle,
+            sessionPrevalidated: !handle.IsDefault);
         fixed (byte* input = packet)
         {
             NativeBuffer output;
             int rc = batchMember
-                ? NativeMethods.ExchangeBatch(input, (nuint)packet.Length, requestId, out output)
-                : NativeMethods.ExchangeControlled(input, (nuint)packet.Length, requestId, out output);
+                ? NativeMethods.ExchangeBatch(handle.Value, input, (nuint)packet.Length, requestId, out output)
+                : NativeMethods.ExchangeControlled(handle.Value, input, (nuint)packet.Length, requestId, out output);
             try
             {
-                if (rc != 0 && rc != 1) Fail();
+                if (rc != 0 && rc != 1) FailForFault(handle, rc);
                 CheckStatus(rc, output, "Native PostgreSQL request failed");
                 WireReply reply;
                 try
                 {
-                    reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind);
+                    reply = WireResult.Parse(new ReadOnlySpan<byte>(output.Data, checked((int)output.Length)), kind, options.ResultFormat);
                 }
-                catch (InvalidDataException) { Fail(); throw; }
+                catch (InvalidDataException) { if (handle.IsDefault) Fail(); throw; }
                 catch (NotSupportedException)
                 {
                     // The native boundary is valid even if the buffered API
                     // cannot materialize the result shape (e.g. multiple sets).
                     var bytes = new ReadOnlySpan<byte>(output.Data, checked((int)output.Length));
-                    if (bytes.Length >= 6) SetState((PgTransactionState)bytes[^1]);
+                    if (bytes.Length >= 6) ApplyState((PgTransactionState)bytes[^1], stateSink);
                     throw;
                 }
-                SetState(reply.State);
+                ApplyState(reply.State, stateSink);
                 if (reply.Error is { } error) throw control.Translate(error);
                 return reply;
             }
             finally { NativeMethods.Free(output.Data); }
         }
+    }
+
+    private void ApplyState(PgTransactionState state, Action<PgTransactionState>? stateSink)
+    {
+        if (stateSink is null)
+            SetState(state);
+        else
+            stateSink(state);
     }
 
     public PgRowReader OpenReader(string sql) => OpenReaderAsync(sql).GetAwaiter().GetResult();
@@ -342,7 +445,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     public Task<PgRowReader> OpenReaderAsync(string sql, CancellationToken cancellationToken = default) =>
         StartReaderAsync(WireRequest.Simple(sql), new PgCommandOptions(cancellationToken));
     public Task<PgRowReader> OpenReaderAsync(string sql, PgCommandOptions options, params PgParameter[] parameters) =>
-        StartReaderAsync(WireRequest.Query(sql, parameters), options);
+        StartReaderAsync(WireRequest.Query(sql, parameters, options.ResultFormat), options);
 
     internal Task<PgRowReader> StartReaderAsync(byte[] packet, PgCommandOptions options, PgTransaction? transaction = null)
     {
@@ -353,7 +456,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_closeTask is not null, this);
             EnsureNoReader();
-            reader = new PgRowReader(this, options.CancellationToken);
+            reader = new PgRowReader(this, options.CancellationToken, options.ResultFormat, BinaryCatalog);
             _reader = reader;
             // Do not skip the producer job on queued cancellation: it must
             // always complete the reader and release its reservation on failure.
@@ -367,6 +470,15 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     }
 
     private unsafe void RunStream(PgRowReader reader, byte[] packet, PgCommandOptions options, PgTransaction? transaction)
+        => RunStream(reader, packet, options, transaction, _session, stateSink: null);
+
+    // #88 S5: session-reader variant. Default behavior unchanged when
+    // handle is the default session; a nonzero handle (already
+    // pool+gate validated by the session layer) routes the stream and
+    // its cancel strictly by that handle and reports ReadyForQuery
+    // state to the session sink, never to the default state.
+    private unsafe void RunStream(PgRowReader reader, byte[] packet, PgCommandOptions options, PgTransaction? transaction,
+        SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         Exception? failure = null;
         try
@@ -375,26 +487,31 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
             if (transaction is not null) EnsureTransaction(transaction);
             reader.Token.ThrowIfCancellationRequested();
             var control = new CommandControl(checked(++_nextRequest),
-                options with { CancellationToken = reader.Token }, reader.StopOutput);
+                options with { CancellationToken = reader.Token }, reader.StopOutput, handle,
+                sessionPrevalidated: !handle.IsDefault);
             try
             {
-                var handle = GCHandle.Alloc(reader);
+                var gh = GCHandle.Alloc(reader);
                 try
                 {
                     fixed (byte* input = packet)
                     {
-                        int rc = NativeMethods.ExchangeStream(input, (nuint)packet.Length, _nextRequest,
-                            &PgRowReader.Receive, GCHandle.ToIntPtr(handle), out byte ready, out var output);
+                        if (handle.IsDefault)
+                            handle.ValidateSupported();
+                        else
+                            SessionHandle.ValidateChildTransportGate();
+                        int rc = NativeMethods.ExchangeStream(handle.Value, input, (nuint)packet.Length, _nextRequest,
+                            &PgRowReader.Receive, GCHandle.ToIntPtr(gh), out byte ready, out var output);
                         try
                         {
-                            if (rc != 0 && rc != 1) Fail();
+                            if (rc != 0 && rc != 1) FailForFault(handle, rc);
                             CheckStatus(rc, output, "Native PostgreSQL streaming request failed");
-                            SetState((PgTransactionState)ready);
+                            ApplyState((PgTransactionState)ready, stateSink);
                         }
                         finally { NativeMethods.Free(output.Data); }
                     }
                 }
-                finally { handle.Free(); }
+                finally { gh.Free(); }
             }
             finally { control.Dispose(); }
             failure = control.CancellationError();
@@ -461,7 +578,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable
     private unsafe void CloseCore()
     {
         SetState(PgTransactionState.Unavailable);
-        int rc = NativeMethods.Close(out var output);
+        _session.ValidateSupported();
+        int rc = NativeMethods.Close(_session.Value, out var output);
         _closeClean = rc == 0 && !_failed;
         try { CheckStatus(rc, output, "Native PostgreSQL shutdown failed"); }
         finally { NativeMethods.Free(output.Data); _copyShutdown.Dispose(); }

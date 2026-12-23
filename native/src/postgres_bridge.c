@@ -3,8 +3,14 @@
  * https://github.com/Midwess/pglite-rs/blob/f1bf157a857fdbf623439da804139d9c6ea37361/native/smoke.c
  * and its engine.rs. No Rust runtime is linked.
  */
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1
+#endif
 #include "pginline.h"
 #include "host_isolation.h"
+#ifdef _WIN32
+#include "win_engine_loader.h"
+#endif
 #include "cancel.h"
 #include <errno.h>
 #include "worker_thread.h"
@@ -15,6 +21,19 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(_WIN32)
+/* S3 spawn-child prototype (Linux only; see spawn_child_start below). */
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#endif
 
 /* Native engine ABI, pinned by the experimental build script. */
 struct Port;
@@ -68,7 +87,9 @@ extern void pgl_plancache_reset(void);
 extern int postmaster_alive_fds[2];
 #endif
 
-/* A single experimental engine for the entire process. */
+/* A single experimental engine for the entire process on the default
+ * (--single) path. In a gated lifetime (#88 S3+) the worker instead
+ * supervises one child postmaster process; see the spawn section. */
 static int state;
 static const uint8_t *input_bytes;
 static size_t input_size, input_offset;
@@ -476,6 +497,736 @@ static int close_call(int argc, char **argv)
     return CALL_OK;
 }
 
+/* ---- S3 internal spawn-child prototype + S4 socket transport
+ * foundation (issue #88, Linux only) ----
+ * Reachable only through the internal gate PGINLINE_SPAWN_CHILD_PROTOTYPE=1
+ * in the host process environment. There is deliberately still no
+ * public ABI in S4: a gated lifetime spawns the bundled bin/postgres
+ * from the resolved runtime directory as a supervised child
+ * postmaster on a private unix socket, completes a full startup
+ * handshake per pooled connection, and exchanges forward the managed
+ * wire bytes over the handle's own connection (simple + extended
+ * unnamed only; streaming/COPY reject explicitly until S5). A gated
+ * lifetime can never fall back to the default --single backend.
+ *
+ * Orphan safety (Linux): the child sets PR_SET_PDEATHSIG=SIGINT before
+ * exec, so a dying host/worker thread makes the kernel ask the
+ * postmaster for a fast shutdown (SIGINT; a smart SIGTERM shutdown
+ * would wait for connected backends and could leave the orphan alive).
+ * The classic fork/prctl race is closed by comparing getppid() with the
+ * pid captured before fork. Platforms without PR_SET_PDEATHSIG have no
+ * parent-death mechanism usable inside an exec'd postmaster, so the
+ * prototype is explicitly gated off there (spawn_child_start fails and
+ * stays fail-closed) instead of spawning unsupervised. */
+static volatile int spawn_lifetime;
+
+static void spawn_set_error(char *err, size_t err_size, const char *message)
+{
+    if (err && err_size)
+        snprintf(err, err_size, "%s", message);
+}
+
+#if defined(__linux__) && !defined(_WIN32)
+/* S4-C5 link-risk mitigation (F-S3-1): the engine link wraps getenv/kill
+ * for the embedded archive objects (host_isolation.c) via --wrap, which
+ * makes __real_getenv/__real_kill resolvable only in that link. A hard
+ * __real_* reference here would fail to link (with -z,defs) in any other
+ * context. The declarations are therefore WEAK: in the wrapped engine
+ * link __real_* resolves to the real libc calls and is used; in an
+ * unwrapped link the weak symbols are null and the helpers fall back to
+ * the plain libc getenv/kill, which are the real calls there. The plain
+ * references in the fallback branches are dead in the wrapped link (the
+ * weak symbol is non-null) and are rewired by --wrap to __wrap_* only in
+ * that same link, so no path reads the private worker environment via
+ * the wrapped symbol. Inventory is pinned in step4-route-decision-update.md;
+ * final link proof remains the CI native build. */
+extern char *__real_getenv(const char *name) __attribute__((weak));
+extern int __real_kill(pid_t pid, int signo) __attribute__((weak));
+
+static const char *spawn_host_getenv(const char *name)
+{
+    return __real_getenv ? __real_getenv(name) : getenv(name);
+}
+
+static int spawn_host_kill(pid_t pid, int signo)
+{
+    return __real_kill ? __real_kill(pid, signo) : kill(pid, signo);
+}
+
+static pid_t spawn_pid = -1;
+static char spawn_sock_dir[1024];
+static char spawn_sock_path[108];
+static char spawn_log_path[1100];
+
+static long long spawn_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void spawn_sleep_ms(long ms)
+{
+    struct timespec req = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+}
+
+static void spawn_cleanup_sockdir(void)
+{
+    if (spawn_sock_path[0]) unlink(spawn_sock_path);
+    if (spawn_log_path[0]) unlink(spawn_log_path);
+    if (spawn_sock_dir[0]) rmdir(spawn_sock_dir);
+    spawn_sock_path[0] = spawn_log_path[0] = spawn_sock_dir[0] = '\0';
+}
+
+/* Reap-check the supervised child (#88 S6-C2/C3; worker context only --
+ * serialized with the stop ladder by api_lock/the single worker).
+ * Returns 1 when the child has exited: it is reaped here and spawn_pid
+ * cleared, so a later stop only removes the socket directory. Returns
+ * 0 while it runs (a waitpid error leaves the I/O path to decide). */
+static int spawn_child_exited(void)
+{
+    if (spawn_pid <= 0) return 0;
+    int status = 0;
+    pid_t rc = waitpid(spawn_pid, &status, WNOHANG);
+    if (rc == spawn_pid) { spawn_pid = -1; return 1; }
+    return 0;
+}
+
+/* Returns 1 when reaped (status stored), 0 on timeout, -1 on error. */
+static int spawn_wait_ms(pid_t pid, int timeout_ms, int *status)
+{
+    long long deadline = spawn_now_ms() + timeout_ms;
+    for (;;) {
+        int st;
+        pid_t rc = waitpid(pid, &st, WNOHANG);
+        if (rc == pid) { *status = st; return 1; }
+        if (rc < 0 && errno != EINTR) return -1;
+        if (spawn_now_ms() >= deadline) return 0;
+        spawn_sleep_ms(25);
+    }
+}
+
+/* ---- S4 socket transport foundation ----
+ * Protocol choice (step4-route-decision-update.md, S4-C1): direct PG
+ * frontend/backend wire protocol over the private unix socket. The
+ * bridge forwards the managed wire bytes verbatim to the session's
+ * connection and reads the response through ReadyForQuery -- the same
+ * transparency the pinned upstream multiple_process pool implements
+ * (pool.rs Conn::Roundtrip write wire / read_response until 'Z').
+ * libpq-in-bridge is rejected on facts (no libpq headers/library in the
+ * pinned staged payload or bridge link), a Rust pool port is rejected
+ * (no Rust runtime is linked; its self-heal reconnect would silently
+ * switch backend and lose transaction state mid-session).
+ *
+ * Pool bound (S4-C3): the child is spawned with max_connections=8 (S3).
+ * PostgreSQL's default superuser_reserved_connections=3 (pinned
+ * guc_tables.c) stays reserved, so at most 5 simultaneous session
+ * connections may exist, the default session's connection included.
+ * Cancel connections are short-lived postmaster-handled sockets (no
+ * backend slot) and the readiness connection is reused as the default
+ * session's connection, so neither consumes a pool slot. */
+#define SPAWN_POOL_USABLE 5
+/* PG_PROTOCOL(1234,5678) from pinned pqcomm.h: the CancelRequest code. */
+#define SPAWN_CANCEL_REQUEST_CODE 80877102u
+#define SPAWN_RESPONSE_LIMIT (16u * 1024u * 1024u)
+
+struct spawn_connection {
+    int used;
+    pginline_session_handle handle;
+    int fd;
+    int32_t backend_pid;
+    int32_t backend_secret;
+    int poisoned;
+};
+static struct spawn_connection spawn_pool[SPAWN_POOL_USABLE];
+static pginline_mutex spawn_pool_lock = PGINLINE_MUTEX_INIT;
+
+static uint32_t spawn_read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int spawn_send_exact(int fd, const uint8_t *bytes, size_t length)
+{
+    while (length) {
+        ssize_t sent = send(fd, bytes, length, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return -1;
+        bytes += sent;
+        length -= (size_t)sent;
+    }
+    return 0;
+}
+
+static int spawn_recv_exact(int fd, uint8_t *bytes, size_t length)
+{
+    while (length) {
+        ssize_t got = recv(fd, bytes, length, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        bytes += got;
+        length -= (size_t)got;
+    }
+    return 0;
+}
+
+static void spawn_pool_store(int slot, pginline_session_handle handle, int fd,
+                             int32_t backend_pid, int32_t backend_secret)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    spawn_pool[slot].used = 1;
+    spawn_pool[slot].handle = handle;
+    spawn_pool[slot].fd = fd;
+    spawn_pool[slot].backend_pid = backend_pid;
+    spawn_pool[slot].backend_secret = backend_secret;
+    spawn_pool[slot].poisoned = 0;
+    pginline_mutex_unlock(&spawn_pool_lock);
+}
+
+/* Close every pooled connection and clear the map. Worker-context writes
+ * are serialized by api_lock (submit); the cancel hook only copies fields
+ * under spawn_pool_lock, so clearing first makes a racing cancel find no
+ * slot and publish nothing. Idempotent. */
+static void spawn_pool_close_all(void)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used && spawn_pool[i].fd >= 0)
+            close(spawn_pool[i].fd);
+        memset(&spawn_pool[i], 0, sizeof(spawn_pool[i]));
+        spawn_pool[i].fd = -1;
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+}
+
+static size_t spawn_append_bytes(uint8_t *out, size_t off, const char *text)
+{
+    size_t n = strlen(text);
+    memcpy(out + off, text, n);
+    return off + n;
+}
+
+/* One startup-handshake attempt on a fresh connection: protocol 3.0
+ * startup packet (user/database/client_encoding, as pinned upstream
+ * Engine::build_startup_packet), then AuthenticationOk +
+ * ParameterStatus + BackendKeyData + ReadyForQuery are all required
+ * before success. The template seed is initdb --auth=trust (pinned
+ * stage script + template pg_hba.conf), so AuthenticationOk is the
+ * only method this foundation accepts; any other auth request (and
+ * any protocol violation or ErrorResponse) is a permanent failure --
+ * explicit, never a fallback. Connect/readiness=EAGAIN/EOF style
+ * failures are transient (-1); the caller retries to its deadline.
+ * Returns 0 with fd/pid/secret stored, -1 transient, -2 permanent. */
+static int spawn_handshake_once(const char *path, int *fd_out,
+                                int32_t *backend_pid, int32_t *backend_secret,
+                                char *err, size_t err_size)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t path_len = strlen(path);
+    if (path_len >= sizeof(addr.sun_path)) {
+        close(fd);
+        spawn_set_error(err, err_size,
+            "Spawn-child socket path does not fit sun_path");
+        return -2;
+    }
+    memcpy(addr.sun_path, path, path_len + 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct timeval timeout = { 2, 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    uint8_t packet[512];
+    size_t off = 8;
+    off = spawn_append_bytes(packet, off, "user"); packet[off++] = 0;
+    off = spawn_append_bytes(packet, off, "postgres"); packet[off++] = 0;
+    off = spawn_append_bytes(packet, off, "database"); packet[off++] = 0;
+    off = spawn_append_bytes(packet, off, "postgres"); packet[off++] = 0;
+    off = spawn_append_bytes(packet, off, "client_encoding"); packet[off++] = 0;
+    off = spawn_append_bytes(packet, off, "UTF8"); packet[off++] = 0;
+    packet[off++] = 0;
+    put_u32(packet, (uint32_t)off);
+    put_u32(packet + 4, 196608u); /* protocol 3.0 */
+    if (spawn_send_exact(fd, packet, off) != 0) {
+        close(fd);
+        return -1;
+    }
+    int auth_ok = 0, have_key = 0, parameters = 0;
+    int32_t pid = 0, secret = 0;
+    for (;;) {
+        uint8_t header[5];
+        if (spawn_recv_exact(fd, header, sizeof(header)) != 0) {
+            close(fd);
+            return -1;
+        }
+        uint32_t length = spawn_read_be32(header + 1);
+        if (length < 4 || length > 1024u * 1024u) {
+            char message[256];
+            snprintf(message, sizeof(message),
+                "Spawn-child startup handshake: invalid message length %u from postmaster",
+                length);
+            spawn_set_error(err, err_size, message);
+            close(fd);
+            return -2;
+        }
+        size_t body_size = length - 4;
+        uint8_t *body = NULL;
+        if (body_size) {
+            body = malloc(body_size);
+            if (!body) {
+                spawn_set_error(err, err_size,
+                    "Spawn-child startup handshake: out of memory");
+                close(fd);
+                return -2;
+            }
+            if (spawn_recv_exact(fd, body, body_size) != 0) {
+                free(body);
+                close(fd);
+                return -1;
+            }
+        }
+        switch (header[0]) {
+            case 'R': {
+                uint32_t method = body_size >= 4 ? spawn_read_be32(body) : UINT32_MAX;
+                if (method != 0) {
+                    char message[384];
+                    snprintf(message, sizeof(message),
+                        "Spawn-child startup handshake: unsupported authentication method %u; the template seed is trust (AuthenticationOk expected), refusing explicit auth fallback",
+                        method);
+                    spawn_set_error(err, err_size, message);
+                    free(body);
+                    close(fd);
+                    return -2;
+                }
+                auth_ok = 1;
+                break;
+            }
+            case 'S':
+                parameters++;
+                break;
+            case 'K':
+                if (body_size != 8) {
+                    spawn_set_error(err, err_size,
+                        "Spawn-child startup handshake: malformed BackendKeyData length");
+                    free(body);
+                    close(fd);
+                    return -2;
+                }
+                pid = (int32_t)spawn_read_be32(body);
+                secret = (int32_t)spawn_read_be32(body + 4);
+                have_key = 1;
+                break;
+            case 'Z':
+                free(body);
+                if (!auth_ok || !have_key || parameters < 1) {
+                    char message[384];
+                    snprintf(message, sizeof(message),
+                        "Spawn-child startup handshake: ReadyForQuery before handshake completion (auth_ok=%d backend_key=%d parameter_status=%d)",
+                        auth_ok, have_key, parameters);
+                    spawn_set_error(err, err_size, message);
+                    close(fd);
+                    return -2;
+                }
+                /* Session blocking semantics from here on: the
+                 * handshake timeouts must not cut a long exchange. */
+                struct timeval no_timeout = { 0, 0 };
+                (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                                 &no_timeout, sizeof(no_timeout));
+                (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                                 &no_timeout, sizeof(no_timeout));
+                *fd_out = fd;
+                *backend_pid = pid;
+                *backend_secret = secret;
+                return 0;
+            case 'E': {
+                char message[512];
+                char detail[256];
+                snprintf(detail, sizeof(detail), "%s",
+                         "postmaster rejected startup");
+                for (size_t i = 0; i + 1 < body_size; ++i) {
+                    if (body[i] == 'M') {
+                        size_t n = 0;
+                        while (i + 1 + n < body_size && body[i + 1 + n] &&
+                               n + 1 < sizeof(detail)) {
+                            detail[n] = (char)body[i + 1 + n];
+                            n++;
+                        }
+                        detail[n] = '\0';
+                        break;
+                    }
+                }
+                snprintf(message, sizeof(message),
+                    "Spawn-child startup handshake: %s", detail);
+                spawn_set_error(err, err_size, message);
+                free(body);
+                close(fd);
+                return -2;
+            }
+            case 'N':
+                break;
+            default: {
+                char message[256];
+                snprintf(message, sizeof(message),
+                    "Spawn-child startup handshake: unexpected message type 0x%02x before ReadyForQuery",
+                    header[0]);
+                spawn_set_error(err, err_size, message);
+                free(body);
+                close(fd);
+                return -2;
+            }
+        }
+        free(body);
+    }
+}
+
+/* Allocate and handshake one pooled connection for `handle`.
+ * Worker context; allocation is serialized by api_lock. The slot is
+ * marked used only after a completed handshake, so a failed allocation
+ * never strands a half-open entry. Unknown/duplicate/exhaustion are
+ * explicit rejects before any connection is stored. */
+static int32_t spawn_pool_add(pginline_session_handle handle,
+                              char *err, size_t err_size)
+{
+    int slot = -1;
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used && spawn_pool[i].handle == handle) {
+            pginline_mutex_unlock(&spawn_pool_lock);
+            spawn_set_error(err, err_size,
+                "Spawn-child session handle is already allocated");
+            return PGINLINE_INVALID_ARGUMENT;
+        }
+        if (!spawn_pool[i].used && slot < 0) slot = i;
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+    if (slot < 0) {
+        spawn_set_error(err, err_size,
+            "Spawn-child session pool exhausted: usable bound is 5 connections (max_connections=8 minus 3 reserved superuser connections), default session included");
+        return PGINLINE_INVALID_STATE;
+    }
+    long long deadline = spawn_now_ms() + 15000;
+    for (;;) {
+        if (spawn_child_exited()) {
+            spawn_set_error(err, err_size,
+                "Spawn-child postmaster exited before session allocation completed; refusing to fall back to the default backend");
+            return PGINLINE_ENGINE_FAILED;
+        }
+        int fd = -1;
+        int32_t pid = 0, secret = 0;
+        char message[512];
+        message[0] = '\0';
+        int rc = spawn_handshake_once(spawn_sock_path, &fd, &pid, &secret,
+                                      message, sizeof(message));
+        if (rc == 0) {
+            spawn_pool_store(slot, handle, fd, pid, secret);
+            return PGINLINE_OK;
+        }
+        if (rc == -2) {
+            spawn_set_error(err, err_size,
+                message[0] ? message :
+                "Spawn-child startup handshake failed permanently");
+            return PGINLINE_STARTUP_FAILED;
+        }
+        if (spawn_now_ms() >= deadline) {
+            spawn_set_error(err, err_size,
+                "Spawn-child startup handshake never completed within 15s; refusing to fall back to the default backend");
+            return PGINLINE_STARTUP_FAILED;
+        }
+        spawn_sleep_ms(50);
+    }
+}
+
+/* Per-connection cancel (S4-C4): copy the target backend pid+secret
+ * captured at handshake under spawn_pool_lock, then send a
+ * CancelRequestPacket (pinned pqcomm.h: total length 16, code
+ * PG_PROTOCOL(1234,5678)=80877102, backendPID, cancelAuthCode) on a
+ * fresh short-lived socket connection to the postmaster. The session
+ * connection itself is never touched, so other sessions and this
+ * session's own stream stay intact. Called from pginline_cancel
+ * (cancel.c) on the interop thread; publication of the pool is
+ * guarded by spawn_pool_lock. Returns 0 when the packet was sent. */
+int pginline_spawn_cancel(pginline_session_handle handle)
+{
+    int32_t backend_pid = 0, backend_secret = 0;
+    char path[108];
+    int found = 0;
+    path[0] = '\0';
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used && !spawn_pool[i].poisoned &&
+            spawn_pool[i].handle == handle) {
+            backend_pid = spawn_pool[i].backend_pid;
+            backend_secret = spawn_pool[i].backend_secret;
+            found = 1;
+            break;
+        }
+    }
+    if (found)
+        snprintf(path, sizeof(path), "%s", spawn_sock_path);
+    pginline_mutex_unlock(&spawn_pool_lock);
+    if (!found || !path[0]) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    struct timeval timeout = { 2, 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    uint8_t packet[16];
+    put_u32(packet, (uint32_t)sizeof(packet));
+    put_u32(packet + 4, SPAWN_CANCEL_REQUEST_CODE);
+    put_u32(packet + 8, (uint32_t)backend_pid);
+    put_u32(packet + 12, (uint32_t)backend_secret);
+    int sent = spawn_send_exact(fd, packet, sizeof(packet));
+    close(fd);
+    return sent == 0 ? 0 : -1;
+}
+#endif /* __linux__ */
+
+static int spawn_prototype_enabled(void)
+{
+#if defined(__linux__) && !defined(_WIN32)
+    const char *value = spawn_host_getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+#else
+    const char *value = getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+#endif
+    return value && !strcmp(value, "1");
+}
+
+static int spawn_child_stop(char *err, size_t err_size);
+
+#if defined(__linux__) && !defined(_WIN32)
+static int spawn_child_start(const char *data_dir, const char *runtime_dir,
+                             char *err, size_t err_size)
+{
+    char message[512];
+    if (spawn_pid > 0) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype already has a supervised child");
+        return -1;
+    }
+    /* sun_path is 108 bytes; reserve room for the mkdtemp suffix and
+     * "/.s.PGSQL.5432" before creating anything. */
+    if (strlen(data_dir) + 30 >= 108) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype: data directory path leaves no room for a private unix socket path (<108 bytes)");
+        return -1;
+    }
+    size_t program_len = strlen(runtime_dir) + strlen("/bin/postgres") + 1;
+    char *program = malloc(program_len);
+    if (!program) {
+        spawn_set_error(err, err_size, "Cannot allocate spawn-child program path");
+        return -1;
+    }
+    snprintf(program, program_len, "%s/bin/postgres", runtime_dir);
+    if (access(program, X_OK) != 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: staged runtime has no executable bin/postgres at '%s' (%s); refusing to fall back to the default backend",
+            program, strerror(saved));
+        spawn_set_error(err, err_size, message);
+        free(program);
+        return -1;
+    }
+    spawn_sock_dir[0] = spawn_sock_path[0] = spawn_log_path[0] = '\0';
+    int dir_len = snprintf(spawn_sock_dir, sizeof(spawn_sock_dir),
+                           "%s/.pgsockXXXXXX", data_dir);
+    if (dir_len < 0 || (size_t)dir_len >= sizeof(spawn_sock_dir)) {
+        spawn_set_error(err, err_size, "Spawn-child prototype: socket directory path too long");
+        free(program);
+        return -1;
+    }
+    if (!mkdtemp(spawn_sock_dir)) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: cannot create private socket directory under data directory: %s",
+            strerror(saved));
+        spawn_set_error(err, err_size, message);
+        free(program);
+        return -1;
+    }
+    snprintf(spawn_sock_path, sizeof(spawn_sock_path), "%s/.s.PGSQL.5432", spawn_sock_dir);
+    snprintf(spawn_log_path, sizeof(spawn_log_path), "%s/postmaster.log", spawn_sock_dir);
+    int log_fd = open(spawn_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (log_fd < 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: cannot create postmaster log file: %s", strerror(saved));
+        spawn_set_error(err, err_size, message);
+        spawn_cleanup_sockdir();
+        free(program);
+        return -1;
+    }
+    char *args[] = {
+        program, "-D", (char *)data_dir, "-k", spawn_sock_dir,
+        "-c", "listen_addresses=",
+        "-c", "max_connections=8",
+        "-c", "shared_memory_type=mmap",
+        "-c", "dynamic_shared_memory_type=mmap",
+        NULL
+    };
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Child between fork and exec: async-signal-safe calls only. */
+        (void)setsid();
+        if (prctl(PR_SET_PDEATHSIG, SIGINT) != 0) _exit(126);
+        if (getppid() != parent_pid) _exit(127);
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0)
+            _exit(126);
+        close_range(3u, UINT_MAX, 0);
+        execv(program, args);
+        _exit(127);
+    }
+    close(log_fd);
+    if (pid < 0) {
+        int saved = errno;
+        snprintf(message, sizeof(message),
+            "Spawn-child prototype: fork failed: %s", strerror(saved));
+        spawn_set_error(err, err_size, message);
+        spawn_cleanup_sockdir();
+        free(program);
+        return -1;
+    }
+    free(program);
+    spawn_pid = pid;
+    long long deadline = spawn_now_ms() + 15000;
+    for (;;) {
+        int status;
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+        if (rc == pid) {
+            snprintf(message, sizeof(message),
+                "Spawn-child prototype: bin/postgres exited during startup (status %d); refusing to fall back to the default backend",
+                status);
+            spawn_set_error(err, err_size, message);
+            spawn_pid = -1;
+            spawn_cleanup_sockdir();
+            return -1;
+        }
+        /* S4-C2: readiness is a completed protocol handshake, not one
+         * connect. The successful connection is kept as the default
+         * session's pooled connection (no throwaway probe backend). */
+        int fd = -1;
+        int32_t backend_pid = 0, backend_secret = 0;
+        char handshake_message[512];
+        handshake_message[0] = '\0';
+        int handshake = spawn_handshake_once(spawn_sock_path, &fd,
+                                             &backend_pid, &backend_secret,
+                                             handshake_message,
+                                             sizeof(handshake_message));
+        if (handshake == 0) {
+            spawn_pool_store(0, PGINLINE_DEFAULT_SESSION, fd,
+                             backend_pid, backend_secret);
+            return 0;
+        }
+        if (handshake == -2) {
+            spawn_set_error(err, err_size,
+                handshake_message[0] ? handshake_message :
+                "Spawn-child prototype: startup handshake failed permanently");
+            (void)spawn_child_stop(NULL, 0);
+            return -1;
+        }
+        if (spawn_now_ms() >= deadline) {
+            spawn_set_error(err, err_size,
+                "Spawn-child prototype: postmaster never completed the startup handshake on its private unix socket; supervised stop applied, refusing to fall back to the default backend");
+            (void)spawn_child_stop(NULL, 0);
+            return -1;
+        }
+        spawn_sleep_ms(50);
+    }
+}
+
+static int spawn_child_stop(char *err, size_t err_size)
+{
+    /* Pooled connections close first: a racing cancel then finds no
+     * slot (publishes nothing) instead of a stale pid/secret. */
+    spawn_pool_close_all();
+    if (spawn_pid <= 0) {
+        spawn_cleanup_sockdir();
+        spawn_lifetime = 0;
+        return 0;
+    }
+    pid_t pid = spawn_pid;
+    int status = 0;
+    /* SIGINT to the postmaster requests fast shutdown (terminates
+     * backends, checkpoints, exits); escalate to the process group. */
+    (void)spawn_host_kill(pid, SIGINT);
+    int done = spawn_wait_ms(pid, 10000, &status);
+    if (done == 0) {
+        (void)spawn_host_kill(-pid, SIGTERM);
+        done = spawn_wait_ms(pid, 2000, &status);
+    }
+    if (done == 0) {
+        (void)spawn_host_kill(-pid, SIGKILL);
+        pid_t rc;
+        do {
+            rc = waitpid(pid, &status, 0);
+        } while (rc < 0 && errno == EINTR);
+        done = rc == pid ? 1 : -1;
+    }
+    spawn_pid = -1;
+    spawn_lifetime = 0;
+    spawn_cleanup_sockdir();
+    if (done != 1) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype: supervised child was not reaped");
+        return -1;
+    }
+    return 0;
+}
+#else /* !__linux__ */
+static int spawn_child_start(const char *data_dir, const char *runtime_dir,
+                             char *err, size_t err_size)
+{
+    (void)data_dir; (void)runtime_dir;
+    spawn_set_error(err, err_size,
+        "Spawn-child prototype is gated off on this platform: no parent-death orphan mechanism in the prototype (Linux PR_SET_PDEATHSIG only); refusing to fall back to the default backend");
+    return -1;
+}
+
+static int spawn_child_stop(char *err, size_t err_size)
+{
+    (void)err; (void)err_size;
+    spawn_lifetime = 0;
+    return 0;
+}
+
+static void spawn_pool_close_all(void)
+{
+}
+
+int pginline_spawn_cancel(pginline_session_handle handle)
+{
+    (void)handle;
+    return -1;
+}
+#endif /* __linux__ */
+
+/* Read by pginline_cancel (cancel.c) to route gated cancels to
+ * pginline_spawn_cancel instead of the in-process watermark. Always
+ * false outside a gated Linux lifetime. */
+int pginline_spawn_lifetime_active(void)
+{
+    return spawn_lifetime;
+}
+
 static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginline_buffer *out)
 {
     int isolate = pginline_worker_isolate(data_dir);
@@ -484,8 +1235,33 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
         snprintf(message, sizeof(message), "Cannot isolate PostgreSQL engine worker: %s", strerror(isolate));
         return fail(out, PGINLINE_ISOLATION_FAILED, message);
     }
+#ifdef __linux__
+    /* Record staged-extension identity roots before backend start (step A,
+     * Linux only); macOS records its roots in its worker isolate. */
+    if (pginline_set_staged_extension_roots(data_dir, runtime_dir) != 0)
+        return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot record staged extension roots");
+#endif
+#ifdef _WIN32
+    /* Record staged-extension identity roots before backend start (step C,
+     * Windows only); the win loader gates LoadLibrary on canonical pkglib
+     * plus the tracking record. Cleared by the Windows worker release. */
+    if (pginline_win_loader_set_staged_roots(data_dir, runtime_dir) != 0)
+        return fail(out, PGINLINE_OUT_OF_MEMORY, "Cannot record staged extension roots");
+#endif
     pginline_clear_diagnostics();
     pginline_install_diagnostics();
+    if (spawn_prototype_enabled()) {
+        /* Gated prototype lifetime: supervised child only. Any failure
+         * is an explicit startup failure; there is no fallback to the
+         * --single path below in this branch. */
+        char message[512];
+        message[0] = '\0';
+        if (spawn_child_start(data_dir, runtime_dir, message, sizeof(message)) != 0)
+            return fail(out, PGINLINE_STARTUP_FAILED,
+                message[0] ? message : "Spawn-child prototype start failed");
+        spawn_lifetime = 1;
+        return PGINLINE_OK;
+    }
 #ifdef _WIN32
     const char *program_suffix = "/bin/postgres.exe";
 #else
@@ -545,6 +1321,199 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     return PGINLINE_OK;
 }
 
+#if defined(__linux__) && !defined(_WIN32)
+/* Mark one pooled slot poisoned and drop its fd (worker context). The
+ * slot stays used+poisoned so later lookups reject explicitly instead
+ * of silently reconnecting onto a different backend. */
+static void gated_poison_slot(int slot, pginline_session_handle handle)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    if (spawn_pool[slot].used && spawn_pool[slot].handle == handle) {
+        spawn_pool[slot].poisoned = 1;
+        if (spawn_pool[slot].fd >= 0)
+            close(spawn_pool[slot].fd);
+        spawn_pool[slot].fd = -1;
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+}
+
+/* Poison every pooled slot (#88 S6-C2): the supervised postmaster
+ * itself exited, so no session connection can be trusted any more.
+ * Every later gated exchange/alloc then rejects explicitly on its own
+ * slot; nothing reconnects and nothing falls back to a default. */
+static void gated_poison_all_slots(void)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used) {
+            spawn_pool[i].poisoned = 1;
+            if (spawn_pool[i].fd >= 0)
+                close(spawn_pool[i].fd);
+            spawn_pool[i].fd = -1;
+        }
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+}
+
+/* Gated exchange (worker context): forward the managed wire bytes
+ * verbatim over the handle's own connection and read the framed
+ * response through its single ReadyForQuery into the same bounded
+ * response buffer the in-process exchange returns to managed.
+ * Binary result bytes and ErrorResponse pass through transparently;
+ * the ReadyForQuery status byte stays the transaction-state source.
+ * Unknown/released/poisoned handles reject before any byte is sent. */
+static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
+                                     pginline_session_handle handle,
+                                     pginline_buffer *out)
+{
+    int slot = -1;
+    int fd = -1;
+    int poisoned = 0;
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used && spawn_pool[i].handle == handle) {
+            slot = i;
+            fd = spawn_pool[i].fd;
+            poisoned = spawn_pool[i].poisoned;
+            break;
+        }
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+    /* Engine-level loss (#88 S6-C2): a dead postmaster was reaped by
+     * the check; poison every slot so all sessions fail closed on
+     * their next operation instead of discovering EOF one by one --
+     * and never silently reuse a default backend. The exchange ends
+     * here with an explicit error, it cannot hang on the socket. */
+    if (spawn_child_exited()) {
+        gated_poison_all_slots();
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child postmaster exited; all session connections are poisoned, refusing to fall back to the default backend");
+    }
+    if (slot < 0)
+        return fail(out, PGINLINE_INVALID_ARGUMENT,
+            "Unknown or released spawn-child session handle; rejecting before sending");
+    if (poisoned || fd < 0)
+        /* Slot-scoped status (#88 S6-C1/C2): this slot is already
+         * poisoned; the managed layer faults only this session for
+         * PGINLINE_ENGINE_FAILED, so the reuse reject must not use
+         * the engine-scoped PGINLINE_INVALID_STATE. */
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child session connection is poisoned; refusing to reuse or reconnect it");
+    if (spawn_send_exact(fd, input, length) != 0) {
+        gated_poison_slot(slot, handle);
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child session connection failed while sending the request");
+    }
+    response_size = 0;
+    response_failed = 0;
+    for (;;) {
+        uint8_t header[5];
+        if (spawn_recv_exact(fd, header, sizeof(header)) != 0) {
+            gated_poison_slot(slot, handle);
+            return fail(out, PGINLINE_ENGINE_FAILED,
+                "Spawn-child session connection closed before ReadyForQuery");
+        }
+        uint32_t size = spawn_read_be32(header + 1);
+        size_t message_size = (size_t)size + 1;
+        if (size < 4 || message_size > SPAWN_RESPONSE_LIMIT ||
+            response_size + message_size > SPAWN_RESPONSE_LIMIT) {
+            gated_poison_slot(slot, handle);
+            return fail(out, PGINLINE_RESPONSE_LIMIT,
+                "Spawn-child session response exceeded framing or 16 MiB buffer limit");
+        }
+        size_t required = response_size + message_size;
+        if (required > response_capacity) {
+            size_t capacity = response_capacity ? response_capacity : 4096;
+            while (capacity < required)
+                capacity *= 2;
+            uint8_t *grown = realloc(response, capacity);
+            if (!grown) {
+                gated_poison_slot(slot, handle);
+                return fail(out, PGINLINE_OUT_OF_MEMORY,
+                    "Cannot allocate spawn-child session response buffer");
+            }
+            response = grown;
+            response_capacity = capacity;
+        }
+        memcpy(response + response_size, header, sizeof(header));
+        if (size > 4 &&
+            spawn_recv_exact(fd, response + response_size + 5, size - 4) != 0) {
+            gated_poison_slot(slot, handle);
+            return fail(out, PGINLINE_ENGINE_FAILED,
+                "Spawn-child session connection closed inside a response message");
+        }
+        int terminal = header[0] == 'Z';
+        response_size += message_size;
+        if (terminal) break;
+    }
+    if (!response_ready_at_end()) {
+        gated_poison_slot(slot, handle);
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child session response lacks a single terminal ReadyForQuery");
+    }
+    return buffer_copy(out, response, response_size);
+}
+
+static int32_t gated_alloc_engine(pginline_session_handle handle,
+                                  pginline_buffer *out)
+{
+    if (!spawn_lifetime)
+        return fail(out, PGINLINE_INVALID_STATE,
+            "Spawn-child lifetime is not active");
+    char message[512];
+    message[0] = '\0';
+    int32_t rc = spawn_pool_add(handle, message, sizeof(message));
+    if (rc != PGINLINE_OK)
+        return fail(out, rc,
+            message[0] ? message : "Spawn-child session allocation failed");
+    return PGINLINE_OK;
+}
+
+static int32_t gated_free_engine(pginline_session_handle handle,
+                                 pginline_buffer *out)
+{
+    pginline_mutex_lock(&spawn_pool_lock);
+    for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        if (spawn_pool[i].used && spawn_pool[i].handle == handle) {
+            if (spawn_pool[i].fd >= 0)
+                close(spawn_pool[i].fd);
+            memset(&spawn_pool[i], 0, sizeof(spawn_pool[i]));
+            spawn_pool[i].fd = -1;
+            pginline_mutex_unlock(&spawn_pool_lock);
+            return PGINLINE_OK;
+        }
+    }
+    pginline_mutex_unlock(&spawn_pool_lock);
+    return fail(out, PGINLINE_INVALID_ARGUMENT,
+        "Unknown or already released spawn-child session handle");
+}
+#else
+static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
+                                     pginline_session_handle handle,
+                                     pginline_buffer *out)
+{
+    (void)input; (void)length; (void)handle;
+    return fail(out, PGINLINE_INVALID_STATE,
+        "Spawn-child socket transport is not available on this platform");
+}
+
+static int32_t gated_alloc_engine(pginline_session_handle handle,
+                                  pginline_buffer *out)
+{
+    (void)handle;
+    return fail(out, PGINLINE_INVALID_STATE,
+        "Spawn-child socket transport is not available on this platform");
+}
+
+static int32_t gated_free_engine(pginline_session_handle handle,
+                                 pginline_buffer *out)
+{
+    (void)handle;
+    return fail(out, PGINLINE_INVALID_STATE,
+        "Spawn-child socket transport is not available on this platform");
+}
+#endif /* __linux__ */
+
 static int32_t exchange_engine(const uint8_t *input, size_t length,
                                uint64_t request_id, bool batch_guard, pginline_write_callback writer,
                                pginline_read_callback reader, int copy_mode,
@@ -588,6 +1557,17 @@ static int32_t exchange_engine(const uint8_t *input, size_t length,
 
 static int32_t close_engine(pginline_buffer *out)
 {
+    if (spawn_lifetime) {
+        /* No in-process backend was ever started in a gated lifetime;
+         * supervised stop + reap is the whole shutdown. */
+        char message[512];
+        message[0] = '\0';
+        int stopped = spawn_child_stop(message, sizeof(message));
+        free(response); response = NULL; response_capacity = response_size = 0;
+        return stopped == 0 ? PGINLINE_OK :
+            fail(out, PGINLINE_ENGINE_FAILED,
+                 message[0] ? message : "Spawn-child prototype supervised stop failed");
+    }
     pginline_clear_diagnostics();
     int rc = pgl_native_call(close_call, 0, NULL);
     end_exchange();
@@ -597,10 +1577,15 @@ static int32_t close_engine(pginline_buffer *out)
 }
 
 /* One synchronous slot, serialized API callers. PG globals and jump buffers
- * never leave this native thread. Scheduling/cancellation remains future work. */
-enum operation { OP_OPEN, OP_EXCHANGE, OP_CLOSE, OP_STOP };
+ * never leave this native thread. Gated-lifetime connections (#88 S3+) are
+ * likewise serviced serially by this one worker; sessions isolate
+ * transaction state, they do not execute in parallel. Scheduling remains
+ * future work. */
+enum operation { OP_OPEN, OP_EXCHANGE, OP_CLOSE, OP_STOP,
+                 OP_ALLOC_SESSION, OP_FREE_SESSION };
 struct request {
     enum operation op;
+    pginline_session_handle session_handle;
     const char *data_dir, *runtime_dir;
     const uint8_t *input;
     size_t length;
@@ -627,6 +1612,16 @@ static bool pending, finished, worker_created;
 
 static int release_bridge_resources(void)
 {
+    /* #88 S6-C2/C3: every worker-stop path (healthy OP_CLOSE, poisoned
+     * OP_STOP after a transport error, failed OP_OPEN) must reach the
+     * supervised stop ladder -- pool connections closed first by the
+     * stop itself, then SIGINT/SIGTERM/SIGKILL to the group, reap, and
+     * socket-directory removal. Previously OP_STOP only closed the
+     * pool, leaving the child to the PDEATHSIG backstop with no reap
+     * and no socketdir cleanup. Idempotent after a healthy close: the
+     * pid is already -1 and the socket directory already removed. */
+    (void)spawn_child_stop(NULL, 0);
+    spawn_pool_close_all();
     end_exchange();
     free(response);
     response = NULL;
@@ -654,10 +1649,20 @@ static void *worker_main(void *unused)
         switch (req.op) {
             case OP_OPEN: rc = open_engine(req.data_dir, req.runtime_dir, req.out); break;
             case OP_EXCHANGE:
-                rc = exchange_engine(req.input, req.length, req.request_id, req.batch_guard,
-                                     req.writer, req.reader, req.copy_mode, req.types, req.type_count,
-                                     req.ready, req.out);
+                if (spawn_lifetime)
+                    rc = gated_exchange_engine(req.input, req.length,
+                                               req.session_handle, req.out);
+                else
+                    rc = exchange_engine(req.input, req.length, req.request_id, req.batch_guard,
+                                         req.writer, req.reader, req.copy_mode, req.types, req.type_count,
+                                         req.ready, req.out);
                 if (req.writer) finish_ring();
+                break;
+            case OP_ALLOC_SESSION:
+                rc = gated_alloc_engine(req.session_handle, req.out);
+                break;
+            case OP_FREE_SESSION:
+                rc = gated_free_engine(req.session_handle, req.out);
                 break;
             case OP_CLOSE: rc = close_engine(req.out); break;
             case OP_STOP: break;
@@ -776,16 +1781,33 @@ static bool absolute_path(const char *path)
 #endif
 }
 
-PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const char *runtime_dir,
+PGINLINE_API int32_t PGINLINE_CALL pginline_open(pginline_session_handle session_handle,
+                                               const char *data_dir, const char *runtime_dir,
                                                pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    /* A nonzero handle allocates one pooled connection only inside an
+     * active gated lifetime (S4 foundation, no public surface yet).
+     * Without the gate this S2 rejection stays byte-identical; managed
+     * still rejects nonzero handles before native until S5. */
+    if (session_handle != PGINLINE_DEFAULT_SESSION && !spawn_prototype_enabled())
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     if (!absolute_path(data_dir) || !absolute_path(runtime_dir))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Data and runtime paths must be absolute");
     pginline_mutex_lock(&api_lock);
     int32_t rc;
-    if (state) rc = fail(out, PGINLINE_INVALID_STATE, "A PostgreSQL engine lifetime is active or was not cleanly closed");
+    if (session_handle != PGINLINE_DEFAULT_SESSION) {
+        if (state != 1)
+            rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
+        else if (!spawn_lifetime)
+            rc = fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
+        else
+            rc = submit((struct request){.op = OP_ALLOC_SESSION,
+                                         .session_handle = session_handle,
+                                         .out = out});
+    }
+    else if (state) rc = fail(out, PGINLINE_INVALID_STATE, "A PostgreSQL engine lifetime is active or was not cleanly closed");
     else {
         state = 2;
         if (pginline_thread_create(&worker, worker_main, NULL))
@@ -801,7 +1823,9 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir, const cha
 }
 /* Validate the complete bounded request BEFORE touching the engine. A
  * frontend exchange must end at one Sync (or be one simple Query).
- * Restrict portals to unnamed, Execute to all rows, and result format to text.
+ * Restrict portals to unnamed, Execute to all rows, and result format codes to
+ * text (0) or binary (1): count 0 = all-text (legacy), 1 = one code for all
+ * columns, N = one code per column; any other code or a truncated list rejects.
  * PostgreSQL validates SQL, parameter types/counts and actual Bind contents. */
 static uint32_t read_u32(const uint8_t *p)
 {
@@ -848,7 +1872,10 @@ static int valid_body(uint8_t kind, const uint8_t *p, const uint8_t *end)
                 if (size > (size_t)(end - p)) return 0;
                 p += size;
             }
-            return take_u16(&p, end, &n) && n == 0 && p == end;
+            if (!take_u16(&p, end, &n)) return 0;
+            for (uint32_t i = 0; i < n; ++i)
+                if (!take_u16(&p, end, &code) || code > 1) return 0;
+            return p == end;
         case 'D':
             if (p == end) return 0;
             code = *p++;
@@ -895,7 +1922,8 @@ static int valid_request(const uint8_t *input, size_t length)
            !strcmp(kinds, "BDES") || !strcmp(kinds, "CS");
 }
 
-static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t request_id,
+static int32_t exchange_request(pginline_session_handle session_handle,
+                                const uint8_t *input, size_t length, uint64_t request_id,
                                 bool batch_guard, pginline_write_callback writer, void *context,
                                 pginline_read_callback reader, int copy_mode,
                                 const uint32_t *types, int type_count,
@@ -903,6 +1931,8 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (session_handle != PGINLINE_DEFAULT_SESSION && !spawn_prototype_enabled())
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     if (ready) *ready = 0;
     if ((writer && !ready) || (!writer && ready))
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid streaming arguments");
@@ -932,6 +1962,32 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
     pginline_mutex_lock(&api_lock);
     int32_t rc;
     if (state != 1) rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
+    else if (spawn_lifetime) {
+        /* S4 foundation: simple + extended-unnamed wire forwarding over
+         * the handle's own connection. Streaming/COPY stay gated off
+         * explicitly (S5); unknown handles reject in the worker before
+         * any byte is sent. No in-process fallback exists here. */
+        if (writer || copy_mode)
+            rc = fail(out, PGINLINE_INVALID_STATE,
+                "Spawn-child gated lifetime: streaming/COPY transport is not available in the S4 foundation step; refusing to fall back to the default backend");
+        else {
+            struct request req = {.op = OP_EXCHANGE, .session_handle = session_handle,
+                .input = input, .length = length,
+                .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context,
+                .reader = reader, .copy_mode = copy_mode, .types = types, .type_count = type_count,
+                .ready = ready, .out = out};
+            rc = submit(req);
+            /* #88 S6-C1/C2: a gated failure is slot-scoped --
+             * gated_exchange_engine already poisoned exactly that
+             * slot (or, on postmaster exit, every slot). The engine
+             * lifetime latch (state) therefore stays 1 so sibling
+             * sessions remain usable; the managed layer faults only
+             * the owning PgSession. Engine-scoped rejection still
+             * happens above via state != 1. */
+        }
+    }
+    else if (session_handle != PGINLINE_DEFAULT_SESSION)
+        rc = fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     else {
         struct request req = {.op = OP_EXCHANGE, .input = input, .length = length,
             .request_id = request_id, .batch_guard = batch_guard, .writer = writer, .context = context,
@@ -942,24 +1998,28 @@ static int32_t exchange_request(const uint8_t *input, size_t length, uint64_t re
     }
     pginline_mutex_unlock(&api_lock); return rc;
 }
-PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input, size_t length, pginline_buffer *out)
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(pginline_session_handle session_handle,
+                                                     const uint8_t *input, size_t length, pginline_buffer *out)
 {
-    return exchange_request(input, length, 0, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, 0, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, request_id, false, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, pginline_buffer *out)
 {
-    return exchange_request(input, length, request_id, true, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
+    return exchange_request(session_handle, input, length, request_id, true, NULL, NULL, NULL, 0, NULL, -1, NULL, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
 {
@@ -967,10 +2027,11 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
         if (!out) return PGINLINE_INVALID_ARGUMENT;
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Streaming requires a callback and status output");
     }
-    return exchange_request(input, length, request_id, false, writer, context, NULL, 0, NULL, -1, ready, out);
+    return exchange_request(session_handle, input, length, request_id, false, writer, context, NULL, 0, NULL, -1, ready, out);
 }
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t length, uint64_t request_id, int32_t direction,
     const uint32_t *types, int32_t type_count, pginline_read_callback reader,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *out)
@@ -978,16 +2039,33 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     if (direction != 1 && direction != 2)
         return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid COPY direction");
-    return exchange_request(input, length, request_id, false, writer, context,
+    return exchange_request(session_handle, input, length, request_id, false, writer, context,
                             reader, direction, types, type_count, ready, out);
 }
 
-PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *out)
+PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_session_handle session_handle, pginline_buffer *out)
 {
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
+    if (session_handle != PGINLINE_DEFAULT_SESSION && !spawn_prototype_enabled())
+        return fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
     pginline_mutex_lock(&api_lock);
     int32_t rc = PGINLINE_OK;
+    if (session_handle != PGINLINE_DEFAULT_SESSION) {
+        /* Free exactly this handle's pooled connection; the lifetime
+         * and every other session stay active. Unknown/released
+         * handles reject before anything is closed. */
+        if (state != 1)
+            rc = fail(out, PGINLINE_INVALID_STATE, "PostgreSQL engine is not usable");
+        else if (!spawn_lifetime)
+            rc = fail(out, PGINLINE_INVALID_ARGUMENT, "Non-default session handles are not supported yet");
+        else
+            rc = submit((struct request){.op = OP_FREE_SESSION,
+                                         .session_handle = session_handle,
+                                         .out = out});
+        pginline_mutex_unlock(&api_lock);
+        return rc;
+    }
     /* Only a proven-healthy OP_CLOSE (state was active, close_call ran the
      * terminate pump and the upstream reset, and bridge cleanup succeeded)
      * makes the process reusable. OP_STOP, failed startup and poisoned

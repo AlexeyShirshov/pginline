@@ -147,7 +147,7 @@ public sealed class SeedAndRuntimeTests : IDisposable
         Directory.CreateDirectory(Path.Combine(runtime, "share", "postgresql"));
         File.WriteAllText(Path.Combine(runtime, "share", "postgresql", "postgres.bki"), "bki");
         File.WriteAllText(Path.Combine(runtime, RuntimePackage.ManifestName), """
-            {"schema":999,"abi":8,"postgresql":"17.5","rid":"linux-x64","glibc_min":"2.39","windows_experimental":false,"macos_min":"13.0","files":{}}
+            {"schema":999,"abi":9,"postgresql":"17.5","rid":"linux-x64","glibc_min":"2.39","windows_experimental":false,"macos_min":"13.0","files":{}}
             """);
         // On hosts below the glibc floor, formatting the mismatch message
         // itself trips DetectRid's PlatformNotSupportedException first.
@@ -175,7 +175,7 @@ public sealed class SeedAndRuntimeTests : IDisposable
         // required-files check only after native-library resolution; either
         // way the invalid runtime is rejected with InvalidDataException.
         File.WriteAllText(Path.Combine(runtime, RuntimePackage.ManifestName), """
-            {"schema":1,"abi":8,"postgresql":"17.5","rid":"linux-x64","glibc_min":"2.39","windows_experimental":false,"macos_min":"13.0","files":{}}
+            {"schema":1,"abi":9,"postgresql":"17.5","rid":"linux-x64","glibc_min":"2.39","windows_experimental":false,"macos_min":"13.0","files":{}}
             """);
         var error = Assert.ThrowsAny<Exception>(() => RuntimePackage.Resolve(runtime));
         Assert.True(error is InvalidDataException or PlatformNotSupportedException);

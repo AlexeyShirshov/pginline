@@ -27,11 +27,16 @@
        Do not publish a managed-only shell package. -->
   <ItemGroup Condition="'$(PgInlinePackageRoot)' != ''">
     <None Include="$(PgInlinePackageRoot)/linux-x64/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-x64/native/libpginline.so" />
-    <None Include="$(PgInlinePackageRoot)/linux-x64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/linux-x64/" />
+    <!-- Spawn-prototype bin/postgres stays in staged dev payloads only:
+         release packages must not ship external database executables
+         (verify-nuget-package.py), and the spawn gate refuses by name
+         when it is absent, exactly like pre-S3 payloads. pack-linux.sh
+         strips the manifest entry to match. -->
+    <None Include="$(PgInlinePackageRoot)/linux-x64/runtime/**/*" Exclude="$(PgInlinePackageRoot)/linux-x64/runtime/bin/postgres" Pack="true" PackagePath="pginline-runtime/linux-x64/" />
     <None Include="$(PgInlinePackageRoot)/linux-x64/notices/**/*" Pack="true" PackagePath="notices/linux-x64/" />
     <None Include="$(PgInlinePackageRoot)/linux-x64/build-info.txt" Pack="true" PackagePath="notices/linux-x64/build-info.txt" />
     <None Include="$(PgInlinePackageRoot)/linux-arm64/native/libpginline.so" Pack="true" PackagePath="runtimes/linux-arm64/native/libpginline.so" />
-    <None Include="$(PgInlinePackageRoot)/linux-arm64/runtime/**/*" Pack="true" PackagePath="pginline-runtime/linux-arm64/" />
+    <None Include="$(PgInlinePackageRoot)/linux-arm64/runtime/**/*" Exclude="$(PgInlinePackageRoot)/linux-arm64/runtime/bin/postgres" Pack="true" PackagePath="pginline-runtime/linux-arm64/" />
     <None Include="$(PgInlinePackageRoot)/linux-arm64/notices/**/*" Pack="true" PackagePath="notices/linux-arm64/" />
     <None Include="$(PgInlinePackageRoot)/linux-arm64/build-info.txt" Pack="true" PackagePath="notices/linux-arm64/build-info.txt" />
     <None Include="$(PgInlinePackageRoot)/win-x64/native/pginline_native.dll" Pack="true" PackagePath="runtimes/win-x64/native/pginline_native.dll" />

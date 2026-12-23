@@ -6,17 +6,18 @@
 #include "darwin_environment.h"
 #include "darwin_signals.h"
 #include "darwin_process.h"
+#include "darwin_loader.h"
 #include <errno.h>
 #include <stdbool.h>
 
 extern void (*pginline_interrupt_hook)(void);
-static _Thread_local bool paths_ready, env_ready, signals_ready, process_ready;
+static _Thread_local bool paths_ready, env_ready, signals_ready, process_ready, loader_ready;
 
 static int scope_error(void) { return errno ? errno : EIO; }
 
 int pginline_worker_isolate(const char *data_dir)
 {
-    if (paths_ready || env_ready || signals_ready || process_ready) return EBUSY;
+    if (paths_ready || env_ready || signals_ready || process_ready || loader_ready) return EBUSY;
     if (pginline_darwin_paths_begin(data_dir)) return scope_error();
     paths_ready = true;
     if (pginline_darwin_environment_begin()) return scope_error();
@@ -25,6 +26,11 @@ int pginline_worker_isolate(const char *data_dir)
     signals_ready = true;
     if (pginline_darwin_process_begin()) return scope_error();
     process_ready = true;
+    /* Record the staged-extension tracking identity before backend start
+     * (step B, macOS analogue of the Linux bridge roots); the runtime
+     * pkglib identity is read from pkglib_path by the loader itself. */
+    if (pginline_darwin_loader_set_staged_data_dir(data_dir)) return scope_error();
+    loader_ready = true;
     pginline_interrupt_hook = pginline_darwin_poll_signals;
     return 0;
 }
@@ -38,6 +44,10 @@ int pginline_worker_release(void)
 {
     int result = 0;
     pginline_interrupt_hook = NULL;
+    if (loader_ready) {
+        pginline_darwin_loader_clear_staged();
+        loader_ready = false;
+    }
     if (process_ready) {
         if (pginline_darwin_process_end(NULL) && !result) result = scope_error();
         process_ready = false;

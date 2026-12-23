@@ -90,6 +90,15 @@ public sealed partial class PgInline
 
     private unsafe PgCopyResult RunCopy(byte[] packet, CopyTransfer transfer, bool import, uint[]? types,
         PgCommandOptions options, PgTransaction? transaction)
+        => RunCopy(packet, transfer, import, types, options, transaction, _session, stateSink: null);
+
+    // #88 S5: session COPY variant. Default behavior unchanged for the
+    // default session; a nonzero handle (pool+gate validated by the
+    // session layer) routes COPY and its cancel strictly by that
+    // handle and reports ReadyForQuery state to the session sink.
+    private unsafe PgCopyResult RunCopy(byte[] packet, CopyTransfer transfer, bool import, uint[]? types,
+        PgCommandOptions options, PgTransaction? transaction, SessionHandle handle,
+        Action<PgTransactionState>? stateSink)
     {
         EnsureUsable();
         if (transaction is not null) EnsureTransaction(transaction);
@@ -97,22 +106,29 @@ public sealed partial class PgInline
         linked.Token.ThrowIfCancellationRequested();
         ulong id = checked(++_nextRequest);
         transfer.RequestId = id;
-        using var control = new CommandControl(id, options with { CancellationToken = linked.Token }, transfer.StopIo);
-        var handle = GCHandle.Alloc(transfer);
+        transfer.Session = handle;
+        transfer.SessionPrevalidated = !handle.IsDefault;
+        using var control = new CommandControl(id, options with { CancellationToken = linked.Token }, transfer.StopIo, handle,
+            sessionPrevalidated: !handle.IsDefault);
+        var gh = GCHandle.Alloc(transfer);
         try
         {
             fixed (byte* input = packet)
             fixed (uint* expected = types)
             {
                 delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> read = import ? &CopyTransfer.Read : null;
-                int rc = NativeMethods.Copy(input, (nuint)packet.Length, id, import ? 1 : 2,
+                if (handle.IsDefault)
+                    handle.ValidateSupported();
+                else
+                    SessionHandle.ValidateChildTransportGate();
+                int rc = NativeMethods.Copy(handle.Value, input, (nuint)packet.Length, id, import ? 1 : 2,
                     expected, types?.Length ?? -1, read, &CopyTransfer.Write,
-                    GCHandle.ToIntPtr(handle), out byte ready, out var output);
+                    GCHandle.ToIntPtr(gh), out byte ready, out var output);
                 try
                 {
-                    if (rc != 0 && rc != 1) Fail();
+                    if (rc != 0 && rc != 1) FailForFault(handle, rc);
                     CheckStatus(rc, output, "Native COPY failed");
-                    SetState((PgTransactionState)ready);
+                    ApplyState((PgTransactionState)ready, stateSink);
                     if (transfer.SqlError is { } sqlError)
                     {
                         Exception translated = control.Translate(sqlError);
@@ -131,7 +147,7 @@ public sealed partial class PgInline
                 finally { NativeMethods.Free(output.Data); }
             }
         }
-        finally { handle.Free(); }
+        finally { gh.Free(); }
     }
 }
 

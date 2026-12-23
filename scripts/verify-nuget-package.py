@@ -158,7 +158,7 @@ def verify_rid(package, names, rid, machine):
             + ", ".join(sorted(required - names)))
     manifest = json.loads(package.read(prefix + "pginline-manifest.json"))
     require(manifest["schema"] == 1 and manifest["rid"] == rid
-            and manifest["abi"] == 8 and manifest["postgresql"] == "17.5"
+            and manifest["abi"] == 9 and manifest["postgresql"] == "17.5"
             and (manifest.get("windows_experimental") is True if windows
                  else manifest.get("macos_min") == "13.0" if macos
                  else manifest.get("glibc_min") == "2.39"),

@@ -37,24 +37,24 @@ public sealed class PgSparseVector
 
 public static partial class PgCodecs
 {
-    /// <summary>pgvector float32 values, binary binding and canonical text results.</summary>
+    /// <summary>pgvector float32 values, binary binding, binary results and canonical text results.</summary>
     public static PgCodec<float[]> Vector(PgTypeInfo type)
     {
         RequireVectorType(type, "vector");
-        return new(type.Oid, EncodeVectorText, DecodeVector, EncodeVectorBinary);
+        return new(type.Oid, EncodeVectorText, DecodeVector, EncodeVectorBinary, DecodeVectorBinary);
     }
 
-    /// <summary>pgvector float16 values, binary binding and canonical text results.</summary>
+    /// <summary>pgvector float16 values, binary binding, binary results and canonical text results.</summary>
     public static PgCodec<Half[]> HalfVector(PgTypeInfo type)
     {
         RequireVectorType(type, "halfvec");
-        return new(type.Oid, EncodeHalfText, DecodeHalf, EncodeHalfBinary);
+        return new(type.Oid, EncodeHalfText, DecodeHalf, EncodeHalfBinary, DecodeHalfBinary);
     }
 
     public static PgCodec<PgSparseVector> SparseVector(PgTypeInfo type)
     {
         RequireVectorType(type, "sparsevec");
-        return new(type.Oid, EncodeSparseText, DecodeSparse, EncodeSparseBinary);
+        return new(type.Oid, EncodeSparseText, DecodeSparse, EncodeSparseBinary, DecodeSparseBinary);
     }
 
     /// <summary>PostgreSQL bit/varbit values, preserving length and leading zeroes.</summary>
@@ -63,7 +63,7 @@ public static partial class PgCodecs
         ArgumentNullException.ThrowIfNull(type);
         if (type.Kind != PgTypeKind.Base || (type.Oid != (uint)PgType.Bit && type.Oid != (uint)PgType.Varbit))
             throw new ArgumentException("Expected PostgreSQL bit or varbit.", nameof(type));
-        return new(type.Oid, ValidateBits, ValidateBits, EncodeBits);
+        return new(type.Oid, ValidateBits, ValidateBits, EncodeBits, DecodeBitsBinary);
     }
 
     private static void RequireVectorType(PgTypeInfo type, string name)
@@ -118,6 +118,23 @@ public static partial class PgCodecs
         return values;
     }
 
+    // Inverse of EncodeVectorBinary: int16 dimension, then float32 elements.
+    private static float[] DecodeVectorBinary(byte[] bytes)
+    {
+        if (bytes.Length < 4) throw new FormatException("Invalid pgvector binary value.");
+        short dimension = BinaryPrimitives.ReadInt16BigEndian(bytes);
+        if (dimension < 1 || bytes.Length != 4 + 4L * dimension)
+            throw new FormatException("Invalid pgvector binary value.");
+        CheckDenseLength(dimension);
+        var values = new float[dimension];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(4 + 4 * i)));
+            if (!float.IsFinite(values[i])) throw new FormatException("Nonfinite pgvector element.");
+        }
+        return values;
+    }
+
     private static string EncodeHalfText(Half[] values)
     {
         CheckDenseLength(values.Length);
@@ -152,6 +169,23 @@ public static partial class PgCodecs
         for (int i = 0; i < values.Length; i++)
         {
             values[i] = (Half)floats[i];
+            if (!Half.IsFinite(values[i])) throw new FormatException("Invalid halfvec element.");
+        }
+        return values;
+    }
+
+    // Inverse of EncodeHalfBinary: int16 dimension, then uint16 half elements.
+    private static Half[] DecodeHalfBinary(byte[] bytes)
+    {
+        if (bytes.Length < 4) throw new FormatException("Invalid halfvec binary value.");
+        short dimension = BinaryPrimitives.ReadInt16BigEndian(bytes);
+        if (dimension < 1 || bytes.Length != 4 + 2L * dimension)
+            throw new FormatException("Invalid halfvec binary value.");
+        CheckDenseLength(dimension);
+        var values = new Half[dimension];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(4 + 2 * i)));
             if (!Half.IsFinite(values[i])) throw new FormatException("Invalid halfvec element.");
         }
         return values;
@@ -204,6 +238,33 @@ public static partial class PgCodecs
         return new PgSparseVector(dimension, index, values);
     }
 
+    // Inverse of EncodeSparseBinary: int32 dimension, int32 nonzero count,
+    // then zero-based int32 indices, then float32 values.
+    private static PgSparseVector DecodeSparseBinary(byte[] bytes)
+    {
+        if (bytes.Length < 12) throw new FormatException("Invalid sparsevec binary value.");
+        int dimension = BinaryPrimitives.ReadInt32BigEndian(bytes);
+        int count = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(4));
+        if (count < 0 || bytes.Length != 12L + 8L * count)
+            throw new FormatException("Invalid sparsevec binary value.");
+        var indices = new int[count];
+        var values = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            indices[i] = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(12 + 4 * i));
+            values[i] = BitConverter.Int32BitsToSingle(
+                BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(12 + 4 * count + 4 * i)));
+        }
+        try
+        {
+            return new PgSparseVector(dimension, indices, values);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new FormatException("Invalid sparsevec binary value.", ex);
+        }
+    }
+
     private static string ValidateBits(string bits)
     {
         foreach (char bit in bits) if (bit is not ('0' or '1')) throw new FormatException("Expected only 0 and 1.");
@@ -219,5 +280,19 @@ public static partial class PgCodecs
         for (int i = 0; i < bits.Length; i++)
             if (bits[i] == '1') bytes[4 + i / 8] |= (byte)(0x80 >> (i % 8));
         return bytes;
+    }
+
+    // Inverse of EncodeBits: int32 bit length, then packed bits, most
+    // significant bit of each byte first.
+    private static string DecodeBitsBinary(byte[] bytes)
+    {
+        if (bytes.Length < 4) throw new FormatException("Invalid bit binary value.");
+        int bitLength = BinaryPrimitives.ReadInt32BigEndian(bytes);
+        if (bitLength < 0 || bytes.Length != 4L + (bitLength + 7L) / 8)
+            throw new FormatException("Invalid bit binary value.");
+        var chars = new char[bitLength];
+        for (int i = 0; i < bitLength; i++)
+            chars[i] = (bytes[4 + i / 8] & (0x80 >> (i % 8))) != 0 ? '1' : '0';
+        return new string(chars);
     }
 }

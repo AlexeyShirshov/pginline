@@ -31,7 +31,10 @@ codesign --verify --strict "$native"
 [[ "$(lipo -archs "$native")" == "$arch" ]]
 [[ "$(otool -D "$native" | tail -n 1)" == '@rpath/libpginline.dylib' ]]
 nm -gjU "$native" | LC_ALL=C sort > "$stage/notices/macos-exports.txt"
-diff -u "$root/native/platform/macos/exports.txt" "$stage/notices/macos-exports.txt"
+# Step D: expected exports are the 13 ABI symbols plus the generated
+# bounded archive PG fragment from the native build.
+diff -u <(LC_ALL=C sort -u "$root/native/platform/macos/exports.txt" \
+    "$build/bridge/pg-provider-exports.txt") "$stage/notices/macos-exports.txt"
 otool -L "$native" > "$stage/notices/macos-dependencies.txt"
 otool -l "$native" > "$stage/notices/macos-load-commands.txt"
 codesign -dv --verbose=4 "$native" > "$stage/notices/macos-signature.txt" 2>&1
@@ -124,7 +127,7 @@ required = {"pginline-template.zip", "share/postgresql/postgres.bki",
             "share/postgresql/extension/vector.control", "share/postgresql/extension/vector--0.8.2.sql"}
 if not required <= files.keys():
     raise SystemExit(f"Missing runtime files: {required - files.keys()}")
-manifest = {"schema": 1, "abi": 8, "rid": rid, "postgresql": version,
+manifest = {"schema": 1, "abi": 9, "rid": rid, "postgresql": version,
             "macos_min": "13.0", "native_sha256": sha(native), "files": files}
 (runtime / "pginline-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 print(f"PASS: macos-package-manifest {rid}, {len(files)} runtime files")

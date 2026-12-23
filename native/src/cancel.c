@@ -11,13 +11,29 @@
 
 extern void (*pginline_interrupt_hook)(void);
 extern bool pginline_command_active;
+/* Defined by postgres_bridge.c (S4): in a gated spawn-child lifetime,
+ * cancel is a per-connection CancelRequest (pid+secret captured at
+ * handshake) sent by the bridge, not the in-process watermark below. */
+extern int pginline_spawn_lifetime_active(void);
+extern int pginline_spawn_cancel(pginline_session_handle handle);
 static _Atomic uint64_t cancelled_id;
 static uint64_t worker_id;
 static bool delivered;
 
-PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id)
+PGINLINE_API void PGINLINE_CALL pginline_cancel(pginline_session_handle session_handle, uint64_t request_id)
 {
     if (!request_id) return;
+    /* Gated lifetime (S4): route strictly by handle to that session's
+     * own backend (pid+secret snapshot in the bridge pool). Unknown or
+     * released handles publish nothing; other sessions are untouched.
+     * The request-id watermark does not exist across connections. */
+    if (pginline_spawn_lifetime_active()) {
+        (void)pginline_spawn_cancel(session_handle);
+        return;
+    }
+    /* No return channel exists to report a rejected handle; publish nothing
+     * for a non-default session instead of cancelling the default one. */
+    if (session_handle != PGINLINE_DEFAULT_SESSION) return;
     /* Monotonic IDs: a late old callback cannot overwrite a newer cancel. */
     uint64_t current = atomic_load_explicit(&cancelled_id, memory_order_relaxed);
     while (current < request_id &&
