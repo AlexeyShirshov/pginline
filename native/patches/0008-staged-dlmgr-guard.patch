@@ -1,0 +1,144 @@
+PgInline staged-identity gate for dynamic library loading (issue #98 S2 attempt 3).
+Mirrors the embedded host_isolation dlopen wrap inside PostgreSQL's dfmgr so the
+gated spawn-child postmaster enforces the same staged-only rule: a library loads
+only from the canonical pkglib directory when it is a reviewed bundled module
+(plpgsql.so/vector.so) or listed in the data directory tracking record
+(.pginline-consumer-extensions.json). Linux-only body; other platforms unchanged
+(their embedded loaders already enforce identity and have no gated child).
+diff --git a/src/backend/utils/fmgr/dfmgr.c b/src/backend/utils/fmgr/dfmgr.c
+--- a/src/backend/utils/fmgr/dfmgr.c
++++ b/src/backend/utils/fmgr/dfmgr.c
+@@ -169,6 +169,119 @@
+ }
+ 
+ 
++#if defined(__linux__)
++/*
++ * PgInline staged-identity gate (Linux only): a library may load only
++ * when its canonical path lies directly in the pkglib directory and
++ * it is either a reviewed bundled module (plpgsql.so / vector.so) or
++ * it is listed in the managed tracking record for this data directory
++ * (.pginline-consumer-extensions.json, written by consumer-extension
++ * staging). This mirrors the embedded dlopen wrap in host_isolation.c
++ * for the gated child postmaster, which has no wrap. The data
++ * directory comes from PGDATA (embedded bridge) or PGINLINE_DATA_DIR
++ * (spawn-child environment). Anything else fails closed. The check
++ * runs before the already-loaded scan, so a previously loaded
++ * library is rechecked on every load attempt.
++ */
++static bool
++pginline_staged_load_allowed(const char *libname)
++{
++	char	   *canonical = realpath(libname, NULL);
++	char	   *canonical_pkglib;
++	bool		allowed = false;
++
++	if (canonical == NULL)
++		return false;
++	canonical_pkglib = realpath(pkglib_path, NULL);
++	if (canonical_pkglib == NULL)
++	{
++		free(canonical);
++		return false;
++	}
++	{
++		const char *slash = strrchr(canonical, '/');
++
++		if (slash != NULL &&
++			(size_t) (slash - canonical) == strlen(canonical_pkglib) &&
++			strncmp(canonical, canonical_pkglib, slash - canonical) == 0)
++		{
++			const char *base = slash + 1;
++
++			if (strcmp(base, "plpgsql.so") == 0 ||
++				strcmp(base, "vector.so") == 0)
++				allowed = true;
++			else
++			{
++				const char *data_dir = getenv("PGDATA");
++
++				if (data_dir == NULL || *data_dir == '\0')
++					data_dir = getenv("PGINLINE_DATA_DIR");
++				if (data_dir != NULL && *data_dir != '\0')
++				{
++					char		pathbuf[MAXPGPATH];
++					char		relative[MAXPGPATH];
++					FILE	   *file;
++					struct stat st;
++					char	   *text;
++					size_t		got;
++
++					snprintf(relative, sizeof(relative),
++							 "lib/postgresql/%s", base);
++					snprintf(pathbuf, sizeof(pathbuf), "%s/%s",
++							 data_dir,
++							 ".pginline-consumer-extensions.json");
++					file = fopen(pathbuf, "r");
++					if (file != NULL && stat(pathbuf, &st) == 0 &&
++						st.st_size >= 0 && st.st_size <= 256 * 1024)
++					{
++						text = malloc((size_t) st.st_size + 1);
++						if (text != NULL)
++						{
++							const char *cursor;
++
++							got = fread(text, 1, (size_t) st.st_size, file);
++							text[got] = '\0';
++							cursor = text;
++							while ((cursor = strstr(cursor, "\"path\"")) != NULL)
++							{
++								const char *start;
++								size_t		entry_len;
++
++								cursor += strlen("\"path\"");
++								while (*cursor == ' ' || *cursor == '\t' ||
++									   *cursor == '\n' || *cursor == '\r' ||
++									   *cursor == ':')
++									++cursor;
++								if (*cursor != '"')
++									break;
++								++cursor;
++								start = cursor;
++								while (*cursor && *cursor != '"' && *cursor != '\\')
++									++cursor;
++								entry_len = (size_t) (cursor - start);
++								if (entry_len == strlen(relative) &&
++									strncmp(start, relative, entry_len) == 0)
++								{
++									allowed = true;
++									break;
++								}
++								++cursor;
++							}
++							free(text);
++						}
++					}
++					if (file != NULL)
++						fclose(file);
++				}
++			}
++		}
++	}
++	free(canonical_pkglib);
++	free(canonical);
++	return allowed;
++}
++#endif
++
+ /*
+  * Load the specified dynamic-link library file, unless it already is
+  * loaded.  Return the pg_dl* handle for the file.
+@@ -188,6 +301,13 @@
+ 	char	   *load_error;
+ 	struct stat stat_buf;
+ 	PG_init_t	PG_init;
++#if defined(__linux__)
++	if (!pginline_staged_load_allowed(libname))
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_FILE),
++				 errmsg("could not load library \"%s\": staged identity not established",
++						libname)));
++#endif
+ 
+ 	/*
+ 	 * Scan the list of loaded FILES to see if the file has been loaded.
