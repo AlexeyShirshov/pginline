@@ -43,7 +43,7 @@ public sealed class ConsumerExtensionLiveTests
             // The reviewed bundled path is unchanged in the same lifetime.
             engine.Execute("CREATE EXTENSION IF NOT EXISTS vector");
         }
-        finally { DeleteTree(dataDirectory); }
+        finally { DeleteTree(dataDirectory); CleanupRuntimeFixtureFiles(LibraryFileName); }
     }
 
     [Fact]
@@ -70,7 +70,7 @@ public sealed class ConsumerExtensionLiveTests
                     reopened.Scalar<string>("SELECT note FROM fixture_marker WHERE id = 91"));
             }
         }
-        finally { DeleteTree(dataDirectory); }
+        finally { DeleteTree(dataDirectory); CleanupRuntimeFixtureFiles(LibraryFileName); }
     }
 
     [Fact]
@@ -127,7 +127,7 @@ public sealed class ConsumerExtensionLiveTests
                 Assert.Throws<PgSqlException>(() => engine.Execute($"LOAD '{escaped}'"));
                 Assert.Equal(42, engine.Scalar<int>("SELECT 42"));
             }
-            finally { File.Delete(outsidePath); }
+            finally { File.Delete(outsidePath); CleanupRuntimeFixtureFiles(unstagedLibraryName); }
         }
         finally { DeleteTree(dataDirectory); }
     }
@@ -162,6 +162,7 @@ public sealed class ConsumerExtensionLiveTests
         {
             File.Delete(bogusSource);
             DeleteTree(dataDirectory);
+            CleanupRuntimeFixtureFiles(LibraryFileName);
         }
     }
 
@@ -195,6 +196,32 @@ public sealed class ConsumerExtensionLiveTests
         {
             File.Delete(bogusSource);
             DeleteTree(dataDirectory);
+            CleanupRuntimeFixtureFiles(LibraryFileName);
+        }
+    }
+
+    // Staging copies fixture files INTO the shared runtime directory (the
+    // same tree the candidate job later tars as the stage payload and
+    // packs). Delete them again so the staged payload stays byte-identical
+    // to its pre-test manifest inventory; leftovers fail the package
+    // manifest/file inventory verification (live CI evidence: run
+    // 51143742719 package job, linux-x64 inventory mismatch from
+    // consumer_fixture* files the tests had copied into pkglib).
+    private static void CleanupRuntimeFixtureFiles(string libraryName)
+    {
+        string? runtimeDir = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
+        if (string.IsNullOrWhiteSpace(runtimeDir)) return;
+        string[] paths =
+        [
+            Path.Combine(runtimeDir, "lib", "postgresql", libraryName),
+            Path.Combine(runtimeDir, "share", "postgresql", "extension", "consumer_fixture.control"),
+            Path.Combine(runtimeDir, "share", "postgresql", "extension", "consumer_fixture--1.0.sql"),
+        ];
+        foreach (string path in paths)
+        {
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 
