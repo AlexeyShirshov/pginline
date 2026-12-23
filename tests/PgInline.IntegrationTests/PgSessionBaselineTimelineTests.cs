@@ -224,4 +224,94 @@ public sealed class PgSessionBaselineTimelineTests(EngineFixture fixture, ITestO
         Assert.Equal(PgTransactionState.Idle, a.TransactionState);
         Assert.Equal(PgTransactionState.Idle, b.TransactionState);
     }
+
+    // pr-102 corrective (n=2/3): named gated-runtime evidence distinguishing
+    // the dfmgr staged-identity guard from dynamic-loader dependency
+    // failures. Staged loads (bundled vector + tracked consumer fixture)
+    // must succeed in the gated backend; an unstaged library must be
+    // rejected by the guard message, not by a loader error. Markers are
+    // appended to the same timeline evidence file as the S1 observer.
+    [Fact]
+    public async Task GatedStagedAndUnstagedLoads_NamedEvidence()
+    {
+        RequireGate();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = timeout.Token;
+
+        void Evidence(string label)
+        {
+            var line = $"ISSUE98-BASELINE-TIMELINE-EVIDENCE {label}";
+            output.WriteLine(line);
+            Console.WriteLine(line);
+            var timelinePath = Environment.GetEnvironmentVariable("ISSUE98_BASELINE_TIMELINE_FILE");
+            if (string.IsNullOrWhiteSpace(timelinePath))
+                timelinePath = Path.Combine(AppContext.BaseDirectory, "baseline-timeline.txt");
+            try
+            {
+                File.AppendAllText(timelinePath, line + "\n");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best-effort evidence export: never fail the scenario on IO.
+            }
+        }
+
+        string? runtimeDir = Environment.GetEnvironmentVariable("PGINLINE_RUNTIME_PATH");
+        string? fixtureDir = Environment.GetEnvironmentVariable("PGINLINE_CONSUMER_FIXTURE_DIR");
+        if (string.IsNullOrWhiteSpace(runtimeDir) || string.IsNullOrWhiteSpace(fixtureDir) ||
+            !File.Exists(Path.Combine(fixtureDir, "consumer_fixture.so")))
+        {
+            Assert.Skip("pr-102 named staged evidence requires PGINLINE_RUNTIME_PATH and the consumer fixture.");
+        }
+
+        await using var session = Db.OpenSession();
+
+        // Bundled staged dependency: vector.so is DT_NEEDED-linked against
+        // the provider (libpginline.so) exactly like the consumer fixture.
+        await session.QueryAsync("LOAD '$libdir/vector'", token);
+        Evidence("PR102-GATED-STAGED-VECTOR-LOAD-OK");
+        Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+
+        string pkglib = Path.Combine(runtimeDir, "lib", "postgresql");
+        string fixtureSo = Path.Combine(fixtureDir, "consumer_fixture.so");
+        string stagedPath = Path.Combine(pkglib, "consumer_fixture.so");
+        string unstagedName = "consumer_fixture_unstaged_gated";
+        string unstagedPath = Path.Combine(pkglib, unstagedName + ".so");
+        string trackingPath = Path.Combine(Fixture.DataDirectory, ".pginline-consumer-extensions.json");
+        string? priorTracking = File.Exists(trackingPath) ? File.ReadAllText(trackingPath) : null;
+        try
+        {
+            File.Copy(fixtureSo, stagedPath, overwrite: true);
+            string sha = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(fixtureSo))).ToLowerInvariant();
+            File.WriteAllText(trackingPath,
+                "{\"schema\":1,\"files\":[{\"path\":\"lib/postgresql/consumer_fixture.so\",\"sha256\":\"" + sha + "\"}]}\n");
+
+            // Tracked staged consumer library loads in the gated backend.
+            await session.QueryAsync("LOAD '$libdir/consumer_fixture'", token);
+            Evidence("PR102-GATED-STAGED-CONSUMER-LOAD-OK");
+
+            // Unstaged library (placed, never tracked) is rejected by the
+            // dfmgr guard itself, distinguishable from a loader failure.
+            File.Copy(fixtureSo, unstagedPath, overwrite: true);
+            var error = await Assert.ThrowsAsync<PgSqlException>(
+                () => session.QueryAsync($"LOAD '$libdir/{unstagedName}'", token));
+            Assert.Contains("staged identity not established", error.Message);
+            Evidence("PR102-GATED-UNSTAGED-REJECTED-GUARD");
+            Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+        }
+        finally
+        {
+            if (File.Exists(unstagedPath)) File.Delete(unstagedPath);
+            if (File.Exists(stagedPath)) File.Delete(stagedPath);
+            if (priorTracking is null)
+            {
+                if (File.Exists(trackingPath)) File.Delete(trackingPath);
+            }
+            else
+            {
+                File.WriteAllText(trackingPath, priorTracking);
+            }
+        }
+    }
 }

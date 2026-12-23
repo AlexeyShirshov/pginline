@@ -173,6 +173,39 @@ internal static partial class Program
             if (Directory.Exists(sequential)) Directory.Delete(sequential, true);
         }
         Console.WriteLine("PASS: windows-dll-sequential-lifetimes");
+        // pr-102 corrective (n=2/3): a gated attempt on Windows must be
+        // rejected at startup with no fallback to the default backend.
+        // The gated lifetime can never become active here (the spawn
+        // prototype is Linux-only and its stub fails closed), which is
+        // also what makes the native gated-streaming stub unreachable
+        // through public entries on Windows. This runs last: a failed
+        // startup poisons the process lifetime by design.
+        {
+            string gatedData = data + "-gated-attempt";
+            Environment.SetEnvironmentVariable("PGINLINE_SPAWN_CHILD_PROTOTYPE", "1");
+            try
+            {
+                try
+                {
+                    using var gated = PgInline.Open(gatedData);
+                    throw new InvalidOperationException("Gated attempt unexpectedly opened an engine on Windows.");
+                }
+                catch (PgNativeException error)
+                {
+                    Require(error.Status == 4,
+                        $"Windows gated attempt status={error.Status}, want STARTUP_FAILED(4): {error.Message}");
+                    Require(error.Message.Contains("gated off on this platform", StringComparison.Ordinal),
+                        "Windows gated attempt did not reach the platform stub: " + error.Message);
+                    Require(error.Message.Contains("refusing to fall back", StringComparison.Ordinal),
+                        "Windows gated attempt did not refuse fallback: " + error.Message);
+                    Console.WriteLine($"PASS: windows-gated-attempt-rejected-no-fallback status={error.Status}");
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PGINLINE_SPAWN_CHILD_PROTOTYPE", null);
+            }
+        }
         Console.WriteLine("SYSTEM_ID=" + identity);
         Console.WriteLine(writing ? "PASS: windows-dll-in-process-bootstrap" : "PASS: windows-dll-persisted-reopen");
         Console.WriteLine("PASS: windows-dll-managed-host-isolation");
