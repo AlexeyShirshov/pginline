@@ -1,8 +1,49 @@
 diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
-index c1dd8b5..345659b 100644
+index c1dd8b5..3c18eb5 100644
 --- a/src/backend/access/transam/xlog.c
 +++ b/src/backend/access/transam/xlog.c
-@@ -4925,6 +4925,31 @@ XLOGShmemInit(void)
+@@ -1629,13 +1629,27 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
+  * that point anymore, and must not call GetXLogBuffer() with an older 'ptr'
+  * later, because older buffers might be recycled already)
+  */
++#ifdef __PGLITE__
++/*
++ * GetXLogBuffer page cache, file-scope so XLOGShmemInit can invalidate it
++ * across embedded lifetimes: a cached pointer into the previous
++ * lifetime's WAL buffers names unmapped memory after the segment is
++ * released, and a same-page insert in the new lifetime would take the
++ * fast path and write through the stale pointer.
++ */
++static uint64 cachedPage = 0;
++static char *cachedPos = NULL;
++#endif
++
+ static char *
+ GetXLogBuffer(XLogRecPtr ptr, TimeLineID tli)
+ {
+ 	int			idx;
+ 	XLogRecPtr	endptr;
++#ifndef __PGLITE__
+ 	static uint64 cachedPage = 0;
+ 	static char *cachedPos = NULL;
++#endif
+ 	XLogRecPtr	expectedEndPtr;
+ 
+ 	/*
+@@ -4916,6 +4930,12 @@ XLOGShmemInit(void)
+ 	XLogCtl = (XLogCtlData *)
+ 		ShmemInitStruct("XLOG Ctl", XLOGShmemSize(), &foundXLog);
+ 
++#ifdef __PGLITE__
++	/* Any cached WAL buffer position names the previous lifetime's segment. */
++	cachedPage = 0;
++	cachedPos = NULL;
++#endif
++
+ 	localControlFile = ControlFile;
+ 	ControlFile = (ControlFileData *)
+ 		ShmemInitStruct("Control File", sizeof(ControlFileData), &foundCFile);
+@@ -4925,6 +4945,31 @@ XLOGShmemInit(void)
  		/* both should be present or neither */
  		Assert(foundCFile && foundXLog);
  
