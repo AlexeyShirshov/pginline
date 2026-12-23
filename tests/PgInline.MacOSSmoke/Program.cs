@@ -41,7 +41,7 @@ internal static class Program
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
         string markerPrefix = aot ? "macos-managed-aot-" : "macos-managed-jit-";
         string rid = PgInlineRuntime.RuntimeIdentifier;
-        Require(rid is "osx-arm64" or "osx-x64" && PgInlineRuntime.AbiVersion == 8,
+        Require(rid is "osx-arm64" or "osx-x64" && PgInlineRuntime.AbiVersion == 9,
             "Incorrect native macOS ABI/RID.");
         if (packaged)
         {

@@ -13,7 +13,7 @@ internal static class Program
         Console.WriteLine("EXECUTION_MODE=" + (aot ? "native-aot" : "jit"));
         if (aot) Console.WriteLine("PASS: native-aot-execution");
         var version = PgInlineRuntime.AbiVersion;
-        Require(version == 8, $"Unexpected native ABI version: {version}");
+        Require(version == 9, $"Unexpected native ABI version: {version}");
         Console.WriteLine("PASS: abi-probe");
 
         if (args.Length == 0)

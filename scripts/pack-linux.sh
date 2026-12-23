@@ -28,6 +28,22 @@ for file in THIRD-PARTY-NOTICES.txt build-info.txt; do
         done
     } > "$stage/$file"
 done
+# Spawn-prototype bin/postgres is staged for dev/smoke payloads but must
+# not ship in the package (external database executables are blocked by
+# verify-nuget-package.py --release; the spawn gate refuses by name when
+# it is absent, like pre-S3 payloads). Strip its manifest inventory entry
+# so the packaged manifest matches the packaged file set exactly.
+python3 - "$stage" <<'PY'
+import json, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+for rid in ("linux-x64", "linux-arm64"):
+    manifest_path = stage / rid / "runtime" / "pginline-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("files", {}).pop("bin/postgres", None) is not None:
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        print(f"Stripped bin/postgres from packaged {rid} manifest inventory.")
+PY
 mkdir -p "$out"
 [[ -z "$(find "$out" -maxdepth 1 -name '*.nupkg' -print -quit)" ]] || {
     echo "Choose a fresh package output directory." >&2; exit 1;
