@@ -95,7 +95,7 @@ internal static class RegressionSmoke
         string rid = PgInlineRuntime.RuntimeIdentifier;
         if (expectedAot != (aot ? "1" : "0") ||
             rid != Environment.GetEnvironmentVariable("PGINLINE_EXPECT_RID") ||
-            PgInlineRuntime.AbiVersion != 8)
+            PgInlineRuntime.AbiVersion != 9)
             throw new InvalidOperationException("Unexpected reference parity runtime mode/RID/ABI.");
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.WriteLine("PARITY_RID=" + rid);

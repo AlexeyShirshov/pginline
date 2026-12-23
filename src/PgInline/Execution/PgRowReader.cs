@@ -16,7 +16,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
 {
     private const int MaxTransportChunkSize = 64 * 1024;
 
-    private readonly PgInline? _owner;
+    private readonly IReaderOwner? _owner;
     private readonly Channel<byte[]> _channel;
     private readonly TaskCompletionSource<Exception?> _producer = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _readGate = new(1, 1);
@@ -35,7 +35,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private bool _streamingRow, _fieldEndPending;
     private int _streamNextField, _streamCurrentField = -1, _streamFieldRemaining, _streamRowRemaining;
 
-    internal PgRowReader(PgInline owner, CancellationToken token)
+    internal PgRowReader(IReaderOwner owner, CancellationToken token)
         : this(owner, CreateTransportChannel(), token)
     {
     }
@@ -43,7 +43,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     // Internal seam for managed-boundary unit tests without an engine: the
     // owner is null (release then skips the reservation) and the caller feeds
     // the transport channel directly and completes it via CompleteProducer.
-    internal PgRowReader(PgInline? owner, Channel<byte[]> transport, CancellationToken token)
+    internal PgRowReader(IReaderOwner? owner, Channel<byte[]> transport, CancellationToken token)
     {
         _owner = owner;
         _channel = transport;

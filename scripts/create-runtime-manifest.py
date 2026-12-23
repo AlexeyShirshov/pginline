@@ -78,7 +78,7 @@ def main():
     manifest = {
         "schema": 1,
         "rid": rid,
-        "abi": 8,
+        "abi": 9,
         "glibc_min": "2.39",
         "postgresql": pg_version,
         "native_sha256": sha(stage / "native/libpginline.so"),

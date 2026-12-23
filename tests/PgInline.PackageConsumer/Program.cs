@@ -24,7 +24,7 @@ Require(!NativeLibrary.TryGetExport(host, "error_context_stack", out _),
     "Unexpected PostgreSQL symbol in the host before opening the engine.");
 
 using var db = Engine.Open(path);
-Require(PgInlineRuntime.AbiVersion == 8, "Unexpected ABI.");
+Require(PgInlineRuntime.AbiVersion == 9, "Unexpected ABI.");
 var expectedRid = Environment.GetEnvironmentVariable("PGINLINE_EXPECT_RID");
 Require(expectedRid is "linux-x64" or "linux-arm64", "Missing expected native RID.");
 Require(PgInlineRuntime.RuntimeIdentifier == expectedRid, "Loaded runtime RID differs from the native runner.");
