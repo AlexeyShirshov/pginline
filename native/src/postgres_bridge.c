@@ -649,17 +649,44 @@ struct spawn_connection {
     int32_t backend_pid;
     int32_t backend_secret;
     int poisoned;
+    /* #98 S2 attempt 2: per-connection IO thread, created BY the
+     * native worker thread after its unshare(CLONE_FILES) isolation
+     * (host_isolation.c), so it shares the worker's private fd table
+     * where the handshake socket fd is valid. The IO thread is the
+     * only thread that ever sends/receives on fd; any calling thread
+     * submits one exchange at a time through the io_* fields under
+     * the slot lock and waits on the slot condvar. All io_* fields
+     * are guarded by spawn_slot_locks[slot]. */
+    pginline_thread io_thread;
+    int io_started;
+    int io_stopping;
+    int io_inflight;
+    int io_job_ready;
+    int io_job_done;
+    int io_busy;
+    int32_t io_result;
+    int io_fd;
+    const uint8_t *io_input;
+    size_t io_length;
+    pginline_buffer *io_out;
+    pginline_session_handle io_handle;
 };
 static struct spawn_connection spawn_pool[SPAWN_POOL_USABLE];
 static pginline_mutex spawn_pool_lock = PGINLINE_MUTEX_INIT;
-/* #98 S2: one lock per pooled slot serializes socket I/O on that
- * connection (protocol framing is per-connection) while independent
- * connections proceed concurrently on their calling threads. Lock
+/* One lock+condvar per pooled slot serializes submission/framing on
+ * that connection (protocol framing is per-connection) while
+ * independent connections' IO threads proceed concurrently. Lock
  * order is always slot lock -> spawn_pool_lock; the cancel hook takes
- * spawn_pool_lock alone and never touches a slot lock. */
+ * spawn_pool_lock alone (its own short-lived socket, created and used
+ * on the calling thread) and never touches a slot lock. */
 static pginline_mutex spawn_slot_locks[SPAWN_POOL_USABLE] = {
     PGINLINE_MUTEX_INIT, PGINLINE_MUTEX_INIT, PGINLINE_MUTEX_INIT,
     PGINLINE_MUTEX_INIT, PGINLINE_MUTEX_INIT };
+static pginline_cond spawn_slot_changed[SPAWN_POOL_USABLE] = {
+    PGINLINE_COND_INIT, PGINLINE_COND_INIT, PGINLINE_COND_INIT,
+    PGINLINE_COND_INIT, PGINLINE_COND_INIT };
+static int spawn_slot_indexes[SPAWN_POOL_USABLE] = { 0, 1, 2, 3, 4 };
+static void *gated_io_thread_main(void *argument);
 
 static uint32_t spawn_read_be32(const uint8_t *p)
 {
@@ -691,8 +718,15 @@ static int spawn_recv_exact(int fd, uint8_t *bytes, size_t length)
     return 0;
 }
 
-static void spawn_pool_store(int slot, pginline_session_handle handle, int fd,
-                             int32_t backend_pid, int32_t backend_secret)
+/* Publish one pooled connection and start its IO thread. CALLER
+ * CONTEXT: the native worker thread only (spawn_child_start readiness
+ * and spawn_pool_add both run there) -- creating the thread here, after
+ * the worker's unshare(CLONE_FILES) isolation, is what makes the
+ * handshake fd valid on the IO thread. Returns 0 on success; on
+ * thread-creation failure the slot is cleared and the fd closed
+ * (still in the worker's table) and -1 is returned. */
+static int spawn_pool_store(int slot, pginline_session_handle handle, int fd,
+                            int32_t backend_pid, int32_t backend_secret)
 {
     pginline_mutex_lock(&spawn_pool_lock);
     spawn_pool[slot].used = 1;
@@ -702,17 +736,56 @@ static void spawn_pool_store(int slot, pginline_session_handle handle, int fd,
     spawn_pool[slot].backend_secret = backend_secret;
     spawn_pool[slot].poisoned = 0;
     pginline_mutex_unlock(&spawn_pool_lock);
+    pginline_thread thread;
+    int rc = pginline_thread_create(&thread, gated_io_thread_main,
+                                    &spawn_slot_indexes[slot]);
+    if (rc) {
+        pginline_mutex_lock(&spawn_pool_lock);
+        if (spawn_pool[slot].fd >= 0)
+            close(spawn_pool[slot].fd);
+        memset(&spawn_pool[slot], 0, sizeof(spawn_pool[slot]));
+        spawn_pool[slot].fd = -1;
+        pginline_mutex_unlock(&spawn_pool_lock);
+        return -1;
+    }
+    pginline_mutex_lock(&spawn_slot_locks[slot]);
+    spawn_pool[slot].io_thread = thread;
+    spawn_pool[slot].io_started = 1;
+    pginline_mutex_unlock(&spawn_slot_locks[slot]);
+    return 0;
 }
 
-/* Close every pooled connection and clear the map. Each slot lock is
- * taken first (lock order slot -> pool) so a gated exchange in flight
- * on a calling thread finishes its framing before its fd closes; the
- * cancel hook only copies fields under spawn_pool_lock, so clearing a
- * slot makes a racing cancel find no slot and publish nothing.
- * Idempotent. */
+/* Stop one slot's IO thread: wait out any in-flight exchange (the
+ * submitter clears io_inflight only after consuming the result),
+ * flag stopping, then join WITHOUT holding the slot lock (the IO
+ * thread needs it to publish completion/exit). Caller must not hold
+ * the slot lock. Idempotent; a resilience no-op when never started. */
+static void gated_slot_stop_io(int slot)
+{
+    pginline_thread thread;
+    int started;
+    pginline_mutex_lock(&spawn_slot_locks[slot]);
+    while (spawn_pool[slot].io_inflight)
+        pginline_cond_wait(&spawn_slot_changed[slot], &spawn_slot_locks[slot]);
+    spawn_pool[slot].io_stopping = 1;
+    started = spawn_pool[slot].io_started;
+    thread = spawn_pool[slot].io_thread;
+    spawn_pool[slot].io_started = 0;
+    pginline_cond_broadcast(&spawn_slot_changed[slot]);
+    pginline_mutex_unlock(&spawn_slot_locks[slot]);
+    if (started)
+        pginline_thread_join(thread);
+}
+
+/* Close every pooled connection and clear the map. Each slot's IO
+ * thread is stopped and joined first (worker context), so no thread
+ * can be mid-framing when its fd closes; the cancel hook only copies
+ * fields under spawn_pool_lock, so clearing a slot makes a racing
+ * cancel find no slot and publish nothing. Idempotent. */
 static void spawn_pool_close_all(void)
 {
     for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
+        gated_slot_stop_io(i);
         pginline_mutex_lock(&spawn_slot_locks[i]);
         pginline_mutex_lock(&spawn_pool_lock);
         if (spawn_pool[i].used && spawn_pool[i].fd >= 0)
@@ -971,7 +1044,11 @@ static int32_t spawn_pool_add(pginline_session_handle handle,
         int rc = spawn_handshake_once(spawn_sock_path, &fd, &pid, &secret,
                                       message, sizeof(message));
         if (rc == 0) {
-            spawn_pool_store(slot, handle, fd, pid, secret);
+            if (spawn_pool_store(slot, handle, fd, pid, secret) != 0) {
+                spawn_set_error(err, err_size,
+                    "Cannot start the spawn-child session IO thread; refusing to fall back to the default backend");
+                return PGINLINE_OUT_OF_MEMORY;
+            }
             return PGINLINE_OK;
         }
         if (rc == -2) {
@@ -1179,8 +1256,13 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
                                              handshake_message,
                                              sizeof(handshake_message));
         if (handshake == 0) {
-            spawn_pool_store(0, PGINLINE_DEFAULT_SESSION, fd,
-                             backend_pid, backend_secret);
+            if (spawn_pool_store(0, PGINLINE_DEFAULT_SESSION, fd,
+                                 backend_pid, backend_secret) != 0) {
+                spawn_set_error(err, err_size,
+                    "Spawn-child prototype: cannot start the default session IO thread; supervised stop applied");
+                (void)spawn_child_stop(NULL, 0);
+                return -1;
+            }
             return 0;
         }
         if (handshake == -2) {
@@ -1390,12 +1472,16 @@ static void gated_poison_slot_locked(int slot, pginline_session_handle handle)
  * itself exited, so no session connection can be trusted any more.
  * Every later gated exchange/alloc then rejects explicitly on its own
  * slot; nothing reconnects and nothing falls back to a default.
- * Each slot lock is taken in turn (#98 S2) so an in-flight exchange
- * on a calling thread completes its (failing) framing first. */
+ * Each slot's IO thread is left running (idle) -- only its fd drops;
+ * an in-flight exchange is waited out first (io_inflight clears only
+ * after the submitter consumed the result) so no fd closes
+ * mid-framing. Lock order slot -> pool. */
 static void gated_poison_all_slots(void)
 {
     for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
         pginline_mutex_lock(&spawn_slot_locks[i]);
+        while (spawn_pool[i].io_inflight)
+            pginline_cond_wait(&spawn_slot_changed[i], &spawn_slot_locks[i]);
         pginline_mutex_lock(&spawn_pool_lock);
         if (spawn_pool[i].used) {
             spawn_pool[i].poisoned = 1;
@@ -1428,17 +1514,130 @@ static int gated_response_ready_at_end(const uint8_t *data, size_t size)
     return 0;
 }
 
-/* Gated exchange (#98 S2: calling-thread context, concurrent across
- * independent connections): forward the managed wire bytes verbatim
- * over the handle's own connection and read the framed response
- * through its single ReadyForQuery into a per-request bounded buffer
- * (never the in-process worker's global buffer, so concurrent gated
- * exchanges cannot corrupt each other's framing). The slot lock
- * serializes framing on this one connection; other sessions proceed
- * in parallel on their own backends. Binary result bytes and
- * ErrorResponse pass through transparently; the ReadyForQuery status
- * byte stays the transaction-state source. Unknown/released/poisoned
- * handles reject before any byte is sent. */
+/* One gated socket exchange, executed ONLY on the slot's IO thread
+ * (worker-context fd table, see spawn_pool_store). Forwards the
+ * managed wire bytes verbatim over the handle's own connection and
+ * reads the framed response through its single ReadyForQuery into a
+ * per-request bounded buffer (never the in-process worker's global
+ * buffer). Failure points that tear the connection set *poison so
+ * the IO thread poisons exactly this slot after the framing loop;
+ * status codes/messages are byte-identical to the attempt-1
+ * calling-thread version. No locks are taken here. */
+static int32_t gated_socket_exchange(int fd, const uint8_t *input,
+                                     size_t length, pginline_buffer *out,
+                                     int *poison)
+{
+    uint8_t *buffer = NULL;
+    size_t buffer_size = 0, buffer_capacity = 0;
+    int32_t rc;
+    *poison = 0;
+    if (spawn_send_exact(fd, input, length) != 0) {
+        *poison = 1;
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child session connection failed while sending the request");
+    }
+    for (;;) {
+        uint8_t header[5];
+        if (spawn_recv_exact(fd, header, sizeof(header)) != 0) {
+            *poison = 1;
+            free(buffer);
+            return fail(out, PGINLINE_ENGINE_FAILED,
+                "Spawn-child session connection closed before ReadyForQuery");
+        }
+        uint32_t size = spawn_read_be32(header + 1);
+        size_t message_size = (size_t)size + 1;
+        if (size < 4 || message_size > SPAWN_RESPONSE_LIMIT ||
+            buffer_size + message_size > SPAWN_RESPONSE_LIMIT) {
+            *poison = 1;
+            free(buffer);
+            return fail(out, PGINLINE_RESPONSE_LIMIT,
+                "Spawn-child session response exceeded framing or 16 MiB buffer limit");
+        }
+        size_t required = buffer_size + message_size;
+        if (required > buffer_capacity) {
+            size_t capacity = buffer_capacity ? buffer_capacity : 4096;
+            while (capacity < required)
+                capacity *= 2;
+            uint8_t *grown = realloc(buffer, capacity);
+            if (!grown) {
+                *poison = 1;
+                free(buffer);
+                return fail(out, PGINLINE_OUT_OF_MEMORY,
+                    "Cannot allocate spawn-child session response buffer");
+            }
+            buffer = grown;
+            buffer_capacity = capacity;
+        }
+        memcpy(buffer + buffer_size, header, sizeof(header));
+        if (size > 4 &&
+            spawn_recv_exact(fd, buffer + buffer_size + 5, size - 4) != 0) {
+            *poison = 1;
+            free(buffer);
+            return fail(out, PGINLINE_ENGINE_FAILED,
+                "Spawn-child session connection closed inside a response message");
+        }
+        int terminal = header[0] == 'Z';
+        buffer_size += message_size;
+        if (terminal) break;
+    }
+    if (!gated_response_ready_at_end(buffer, buffer_size)) {
+        *poison = 1;
+        free(buffer);
+        return fail(out, PGINLINE_ENGINE_FAILED,
+            "Spawn-child session response lacks a single terminal ReadyForQuery");
+    }
+    rc = buffer_copy(out, buffer, buffer_size);
+    free(buffer);
+    return rc;
+}
+
+/* Per-slot IO thread main: created by the worker thread (sharing its
+ * private fd table), serves exactly one connection's exchange queue.
+ * The thread only touches the slot fd (in its own inherited table)
+ * and, on connection-tearing failures, poisons its slot under the
+ * slot lock. Exits when stopping is flagged with no job pending. */
+static void *gated_io_thread_main(void *argument)
+{
+    int slot = *(const int *)argument;
+    for (;;) {
+        pginline_mutex_lock(&spawn_slot_locks[slot]);
+        while (!spawn_pool[slot].io_job_ready && !spawn_pool[slot].io_stopping)
+            pginline_cond_wait(&spawn_slot_changed[slot],
+                               &spawn_slot_locks[slot]);
+        if (spawn_pool[slot].io_stopping && !spawn_pool[slot].io_job_ready) {
+            pginline_mutex_unlock(&spawn_slot_locks[slot]);
+            return NULL;
+        }
+        spawn_pool[slot].io_busy = 1;
+        spawn_pool[slot].io_job_ready = 0;
+        int fd = spawn_pool[slot].io_fd;
+        const uint8_t *input = spawn_pool[slot].io_input;
+        size_t length = spawn_pool[slot].io_length;
+        pginline_buffer *out = spawn_pool[slot].io_out;
+        pginline_session_handle handle = spawn_pool[slot].io_handle;
+        pginline_mutex_unlock(&spawn_slot_locks[slot]);
+        int poison = 0;
+        int32_t rc = gated_socket_exchange(fd, input, length, out, &poison);
+        pginline_mutex_lock(&spawn_slot_locks[slot]);
+        if (poison)
+            gated_poison_slot_locked(slot, handle);
+        spawn_pool[slot].io_result = rc;
+        spawn_pool[slot].io_busy = 0;
+        spawn_pool[slot].io_job_done = 1;
+        pginline_cond_broadcast(&spawn_slot_changed[slot]);
+        pginline_mutex_unlock(&spawn_slot_locks[slot]);
+    }
+}
+
+/* Gated exchange submission (#98 S2 attempt 2): any calling thread
+ * enqueues exactly one exchange to the slot's worker-context IO
+ * thread and waits for its result. Per-connection order is the slot
+ * queue order (managed per-session serialization makes this the
+ * submission order for gated sessions); independent slots proceed
+ * concurrently on their own IO threads/backends. Binary result bytes
+ * and ErrorResponse pass through transparently; the ReadyForQuery
+ * status byte stays the transaction-state source.
+ * Unknown/released/poisoned handles reject before any byte is sent. */
 static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
                                      pginline_session_handle handle,
                                      pginline_buffer *out)
@@ -1466,9 +1665,13 @@ static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
         return fail(out, PGINLINE_INVALID_ARGUMENT,
             "Unknown or released spawn-child session handle; rejecting before sending");
     pginline_mutex_lock(&spawn_slot_locks[slot]);
+    /* Queue behind any exchange already submitted on this connection. */
+    while (spawn_pool[slot].io_inflight && !spawn_pool[slot].io_stopping)
+        pginline_cond_wait(&spawn_slot_changed[slot], &spawn_slot_locks[slot]);
     int fd = -1;
     int poisoned = 0;
     int valid = 0;
+    int stopping = spawn_pool[slot].io_stopping;
     pginline_mutex_lock(&spawn_pool_lock);
     if (spawn_pool[slot].used && spawn_pool[slot].handle == handle) {
         fd = spawn_pool[slot].fd;
@@ -1481,87 +1684,31 @@ static int32_t gated_exchange_engine(const uint8_t *input, size_t length,
         return fail(out, PGINLINE_INVALID_ARGUMENT,
             "Unknown or released spawn-child session handle; rejecting before sending");
     }
-    if (poisoned || fd < 0) {
+    if (stopping || poisoned || fd < 0) {
         /* Slot-scoped status (#88 S6-C1/C2): this slot is already
-         * poisoned; the managed layer faults only this session for
+         * poisoned (or its IO thread is stopping at free/close);
+         * the managed layer faults only this session for
          * PGINLINE_ENGINE_FAILED, so the reuse reject must not use
          * the engine-scoped PGINLINE_INVALID_STATE. */
         pginline_mutex_unlock(&spawn_slot_locks[slot]);
         return fail(out, PGINLINE_ENGINE_FAILED,
             "Spawn-child session connection is poisoned; refusing to reuse or reconnect it");
     }
-    uint8_t *buffer = NULL;
-    size_t buffer_size = 0, buffer_capacity = 0;
-    int32_t rc;
-    if (spawn_send_exact(fd, input, length) != 0) {
-        gated_poison_slot_locked(slot, handle);
-        rc = fail(out, PGINLINE_ENGINE_FAILED,
-            "Spawn-child session connection failed while sending the request");
-        pginline_mutex_unlock(&spawn_slot_locks[slot]);
-        return rc;
-    }
-    for (;;) {
-        uint8_t header[5];
-        if (spawn_recv_exact(fd, header, sizeof(header)) != 0) {
-            gated_poison_slot_locked(slot, handle);
-            free(buffer);
-            rc = fail(out, PGINLINE_ENGINE_FAILED,
-                "Spawn-child session connection closed before ReadyForQuery");
-            pginline_mutex_unlock(&spawn_slot_locks[slot]);
-            return rc;
-        }
-        uint32_t size = spawn_read_be32(header + 1);
-        size_t message_size = (size_t)size + 1;
-        if (size < 4 || message_size > SPAWN_RESPONSE_LIMIT ||
-            buffer_size + message_size > SPAWN_RESPONSE_LIMIT) {
-            gated_poison_slot_locked(slot, handle);
-            free(buffer);
-            rc = fail(out, PGINLINE_RESPONSE_LIMIT,
-                "Spawn-child session response exceeded framing or 16 MiB buffer limit");
-            pginline_mutex_unlock(&spawn_slot_locks[slot]);
-            return rc;
-        }
-        size_t required = buffer_size + message_size;
-        if (required > buffer_capacity) {
-            size_t capacity = buffer_capacity ? buffer_capacity : 4096;
-            while (capacity < required)
-                capacity *= 2;
-            uint8_t *grown = realloc(buffer, capacity);
-            if (!grown) {
-                gated_poison_slot_locked(slot, handle);
-                free(buffer);
-                rc = fail(out, PGINLINE_OUT_OF_MEMORY,
-                    "Cannot allocate spawn-child session response buffer");
-                pginline_mutex_unlock(&spawn_slot_locks[slot]);
-                return rc;
-            }
-            buffer = grown;
-            buffer_capacity = capacity;
-        }
-        memcpy(buffer + buffer_size, header, sizeof(header));
-        if (size > 4 &&
-            spawn_recv_exact(fd, buffer + buffer_size + 5, size - 4) != 0) {
-            gated_poison_slot_locked(slot, handle);
-            free(buffer);
-            rc = fail(out, PGINLINE_ENGINE_FAILED,
-                "Spawn-child session connection closed inside a response message");
-            pginline_mutex_unlock(&spawn_slot_locks[slot]);
-            return rc;
-        }
-        int terminal = header[0] == 'Z';
-        buffer_size += message_size;
-        if (terminal) break;
-    }
-    if (!gated_response_ready_at_end(buffer, buffer_size)) {
-        gated_poison_slot_locked(slot, handle);
-        free(buffer);
-        rc = fail(out, PGINLINE_ENGINE_FAILED,
-            "Spawn-child session response lacks a single terminal ReadyForQuery");
-        pginline_mutex_unlock(&spawn_slot_locks[slot]);
-        return rc;
-    }
-    rc = buffer_copy(out, buffer, buffer_size);
-    free(buffer);
+    spawn_pool[slot].io_inflight = 1;
+    spawn_pool[slot].io_job_ready = 1;
+    spawn_pool[slot].io_job_done = 0;
+    spawn_pool[slot].io_fd = fd;
+    spawn_pool[slot].io_input = input;
+    spawn_pool[slot].io_length = length;
+    spawn_pool[slot].io_out = out;
+    spawn_pool[slot].io_handle = handle;
+    pginline_cond_broadcast(&spawn_slot_changed[slot]);
+    while (!spawn_pool[slot].io_job_done)
+        pginline_cond_wait(&spawn_slot_changed[slot], &spawn_slot_locks[slot]);
+    int32_t rc = spawn_pool[slot].io_result;
+    spawn_pool[slot].io_inflight = 0;
+    spawn_pool[slot].io_job_done = 0;
+    pginline_cond_broadcast(&spawn_slot_changed[slot]);
     pginline_mutex_unlock(&spawn_slot_locks[slot]);
     return rc;
 }
@@ -1596,9 +1743,12 @@ static int32_t gated_free_engine(pginline_session_handle handle,
     if (slot < 0)
         return fail(out, PGINLINE_INVALID_ARGUMENT,
             "Unknown or already released spawn-child session handle");
-    /* #98 S2: wait for any in-flight exchange on this slot (lock
-     * order slot -> pool) before closing its fd, so a dispose can
-     * never close a socket from under a concurrent framing read. */
+    /* #98 S2 attempt 2: stop+join the slot IO thread first (waits
+     * out any in-flight exchange), so no thread can be mid-framing
+     * when the fd closes, and the thread is joined in the worker
+     * context that created it. Only then close+clear under the locks
+     * (slot -> pool order). */
+    gated_slot_stop_io(slot);
     pginline_mutex_lock(&spawn_slot_locks[slot]);
     pginline_mutex_lock(&spawn_pool_lock);
     if (!spawn_pool[slot].used || spawn_pool[slot].handle != handle) {
@@ -1707,12 +1857,12 @@ static int32_t close_engine(pginline_buffer *out)
 /* One synchronous slot, serialized API callers. PG globals and jump buffers
  * never leave this native thread, so the in-process (--single) backend
  * stays single-threaded. Gated-lifetime connections (#88 S3+) are pure
- * socket I/O and, since #98 S2, are serviced concurrently on the
- * calling threads over their independent connections (per-slot locks +
- * per-request buffers in gated_exchange_engine); this worker still
- * owns open/close/alloc/free and the supervised-postmaster lifecycle.
- * There is still exactly one engine lifetime and no intra-backend
- * concurrency. */
+ * socket I/O over independent connections and, since #98 S2, are
+ * serviced concurrently by per-slot IO threads spawned BY this worker
+ * (sharing its private fd table; see spawn_pool_store); this worker
+ * still owns open/close/alloc/free and the supervised-postmaster
+ * lifecycle, and spawns/joins those IO threads. There is still exactly
+ * one engine lifetime and no intra-backend concurrency. */
 enum operation { OP_OPEN, OP_EXCHANGE, OP_CLOSE, OP_STOP,
                  OP_ALLOC_SESSION, OP_FREE_SESSION };
 struct request {
@@ -2091,15 +2241,17 @@ static int32_t exchange_request(pginline_session_handle session_handle,
         if (pos != length)
             return fail(out, PGINLINE_INVALID_ARGUMENT, "Invalid guarded batch member");
     }
-    /* #98 S2: a gated lifetime's buffered exchange is pure socket
-     * I/O over the handle's own connection (no PG globals, no worker
-     * slot), so it runs directly on the calling thread concurrently
-     * with other sessions. The managed layer serializes per session
-     * and drains gated exchanges before native close; the native
-     * per-slot lock preserves per-connection framing. state and
-     * spawn_lifetime are plain ints published before the lifetime
-     * becomes usable and only cleared by the serialized close path
-     * (which the drain makes unreachable while exchanges fly).
+    /* #98 S2 attempt 2: a gated lifetime's buffered exchange is
+     * submitted to the slot's worker-context IO thread (the only
+     * thread whose fd table contains the handshake socket; see
+     * spawn_pool_store) which performs the socket I/O concurrently
+     * with other sessions. The calling thread only enqueues and
+     * waits. The managed layer serializes per session and drains
+     * gated exchanges before native close; the per-slot queue
+     * preserves per-connection framing. state and spawn_lifetime
+     * are plain ints published before the lifetime becomes usable
+     * and only cleared by the serialized close path (which the
+     * drain makes unreachable while exchanges fly).
      * Streaming/COPY stay gated off explicitly; unknown handles
      * reject before any byte is sent. No in-process fallback. */
     if (spawn_lifetime) {
