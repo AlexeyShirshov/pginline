@@ -18,6 +18,19 @@ extern "C" {
 #endif
 
 #define PGINLINE_ABI_VERSION 9u
+
+/* Internal session handle (#88 S2 handle plumbing; S3/S4 gated child
+ * construction). PGINLINE_DEFAULT_SESSION (0) is the default session of
+ * the current lifetime. In the gated Linux lifetime
+ * (PGINLINE_SPAWN_CHILD_PROTOTYPE=1) a nonzero handle routes to its own
+ * pooled connection on the supervised child postmaster; outside that
+ * lifetime (gate off, or non-Linux) every handle-bearing entry point
+ * validates the handle and rejects a nonzero handle with
+ * PGINLINE_INVALID_ARGUMENT (pginline_cancel, whose return type is
+ * void, silently publishes nothing for a nonzero handle). A nonzero
+ * handle never falls back to the default session. */
+typedef uint64_t pginline_session_handle;
+#define PGINLINE_DEFAULT_SESSION ((pginline_session_handle)0)
 typedef struct pginline_buffer {
     uint8_t *data;
     size_t length;
@@ -64,10 +77,12 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_prepare_seed(const char *staging_dir
  * On nonzero status, output is a UTF-8 diagnostic, possibly empty on OOM.
  * See docs/native-abi.md for supported requests and fatal-path restrictions.
  */
-PGINLINE_API int32_t PGINLINE_CALL pginline_open(const char *data_dir,
+PGINLINE_API int32_t PGINLINE_CALL pginline_open(pginline_session_handle session_handle,
+                                                const char *data_dir,
                                                const char *runtime_dir,
                                                pginline_buffer *output);
-PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
+PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(pginline_session_handle session_handle,
+                                                    const uint8_t *input,
                                                    size_t input_len,
                                                    pginline_buffer *output);
 /* Controlled exchanges use a monotonically increasing, nonzero request ID.
@@ -82,12 +97,15 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange(const uint8_t *input,
 typedef int32_t (PGINLINE_CALL *pginline_write_callback)(void *context,
                                                         const uint8_t *bytes, size_t length);
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_controlled(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
 /* One extended-protocol batch member. Native parsing rejects transaction
  * control and COPY before execution. Otherwise identical to controlled exchange. */
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_batch(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t input_len, uint64_t request_id, pginline_buffer *output);
 PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t input_len, uint64_t request_id,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *output);
 /* COPY uses one validated simple query, direction 1=FROM STDIN, 2=TO STDOUT.
@@ -99,11 +117,12 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_exchange_stream(
  * Input and output pointers are borrowed until the synchronous call returns. */
 typedef int32_t (PGINLINE_CALL *pginline_read_callback)(void *context, uint8_t *bytes, size_t capacity);
 PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
+    pginline_session_handle session_handle,
     const uint8_t *input, size_t input_len, uint64_t request_id, int32_t direction,
     const uint32_t *types, int32_t type_count, pginline_read_callback reader,
     pginline_write_callback writer, void *context, uint8_t *ready, pginline_buffer *output);
-PGINLINE_API void PGINLINE_CALL pginline_cancel(uint64_t request_id);
-PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_buffer *output);
+PGINLINE_API void PGINLINE_CALL pginline_cancel(pginline_session_handle session_handle, uint64_t request_id);
+PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_session_handle session_handle, pginline_buffer *output);
 
 #ifdef __cplusplus
 }

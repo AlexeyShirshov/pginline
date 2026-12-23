@@ -12,7 +12,7 @@ namespace PgInline;
 /// managed memory. No other session command can run until the reader ends.</summary>
 public sealed class PgRowReader : IDisposable, IAsyncDisposable
 {
-    private readonly PgInline _owner;
+    private readonly IReaderOwner _owner;
     private readonly Channel<byte[]> _channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(8)
     {
         SingleReader = true,
@@ -33,7 +33,7 @@ public sealed class PgRowReader : IDisposable, IAsyncDisposable
     private string?[]? _row;
     private bool _hasResult, _resultEnded, _finished, _disposed;
 
-    internal PgRowReader(PgInline owner, CancellationToken token)
+    internal PgRowReader(IReaderOwner owner, CancellationToken token)
     {
         _owner = owner;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
