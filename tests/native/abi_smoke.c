@@ -42,7 +42,7 @@ static pginline_buffer query(const char *sql)
     input[3] = length >> 8; input[4] = length;
     memcpy(input + 5, sql, n);
     pginline_buffer out;
-    int32_t rc = pginline_exchange(input, n + 5, &out);
+    int32_t rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, input, n + 5, &out);
     free(input); ok(rc, out);
     return out;
 }
@@ -92,7 +92,7 @@ static void *cancel_after_delay(void *context)
     uint64_t id = *(const uint64_t *)context;
     struct timespec delay = {0, 150000000};
     while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
-    pginline_cancel(id);
+    pginline_cancel(PGINLINE_DEFAULT_SESSION, id);
     return NULL;
 }
 
@@ -140,7 +140,7 @@ static void run_copy_probe(void)
         pginline_buffer out;
         uint8_t ready = 0;
         probe.output_size = 0;
-        int32_t rc = pginline_copy(packet, n + 5, 0, i + 1, NULL, -1,
+        int32_t rc = pginline_copy(PGINLINE_DEFAULT_SESSION, packet, n + 5, 0, i + 1, NULL, -1,
             i == 0 ? copy_input : NULL, copy_output, &probe, &ready, &out);
         ok(rc, out);
         check(!out.data && ready == 'I' && memmem(probe.output, probe.output_size, "COPY 2", 7),
@@ -337,7 +337,7 @@ int main(int argc, char **argv)
     check(pipe(sentinel) == 0, "Cannot create host-owned sentinel pipe");
     struct fd_inventory before = snapshot("before");
     pginline_buffer out;
-    int32_t rc = pginline_open(argv[2], argv[3], &out);
+    int32_t rc = pginline_open(PGINLINE_DEFAULT_SESSION, argv[2], argv[3], &out);
     if (strcmp(argv[1], "startup") == 0) {
         check(rc == PGINLINE_STARTUP_FAILED && out.data && out.length, "Expected contained startup failure");
         pginline_free(out.data);
@@ -381,7 +381,7 @@ int main(int argc, char **argv)
         check(memmem(persisted.data, persisted.length, expected, sizeof(expected)) != NULL,
               "ABI cluster persistence failed");
         pginline_free(persisted.data);
-        rc = pginline_close(&out);
+        rc = pginline_close(PGINLINE_DEFAULT_SESSION, &out);
         ok(rc, out); pginline_free(out.data);
         check_host();
         same_descriptors(&before, "reopen-closed");
@@ -395,15 +395,15 @@ int main(int argc, char **argv)
         /* Invalid but complete protocol frame: PostgreSQL FATAL 08P01.
          * Run exclusively against a disposable cluster in a separate host. */
         const uint8_t frame[] = {'?', 0, 0, 0, 4};
-        rc = pginline_exchange(frame, sizeof(frame), &out);
+        rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, frame, sizeof(frame), &out);
         check(rc == PGINLINE_ENGINE_FAILED && out.data && out.length,
               "Fatal protocol error escaped or lacked diagnostic");
         fprintf(stdout, "FATAL diagnostic: %.*s\n", (int)out.length, (char *)out.data);
         pginline_free(out.data);
-        rc = pginline_exchange(frame, sizeof(frame), &out);
+        rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, frame, sizeof(frame), &out);
         check(rc == PGINLINE_INVALID_STATE, "Poisoned engine accepted another request");
         pginline_free(out.data);
-        rc = pginline_close(&out);
+        rc = pginline_close(PGINLINE_DEFAULT_SESSION, &out);
         ok(rc, out); pginline_free(out.data);
         check_host();
         same_descriptors(&before, "fatal-closed");
@@ -445,7 +445,7 @@ int main(int argc, char **argv)
         pginline_free(next.data);
     }
     const uint8_t invalid[] = {'Q', 0, 0, 0, 4};
-    rc = pginline_exchange(invalid, sizeof(invalid), &out);
+    rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, invalid, sizeof(invalid), &out);
     check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Invalid-frame error missing");
     pginline_free(out.data);
     const uint8_t extended[] = {
@@ -455,25 +455,25 @@ int main(int argc, char **argv)
         69, 0, 0, 0, 9, 0, 0, 0, 0, 0,
         83, 0, 0, 0, 4
     };
-    rc = pginline_exchange(extended, sizeof(extended) - 5, &out);
+    rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, extended, sizeof(extended) - 5, &out);
     check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Missing Sync was accepted");
     pginline_free(out.data);
     uint8_t malformed[sizeof(extended)];
     memcpy(malformed, extended, sizeof(extended));
     malformed[28] = 0xff; /* impossible Bind frame length */
-    rc = pginline_exchange(malformed, sizeof(malformed), &out);
+    rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, malformed, sizeof(malformed), &out);
     check(rc == PGINLINE_INVALID_ARGUMENT && out.data, "Malformed Bind frame was accepted");
     pginline_free(out.data);
     /* Same valid frame sequence, intentionally invalid SQL in Parse. This
      * reproduces the upstream premature ReadyForQuery ordering bug. */
     memcpy(malformed, extended, sizeof(extended));
     malformed[6] = 'X'; /* XELECT $1::int */
-    rc = pginline_exchange(malformed, sizeof(malformed), &out);
+    rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, malformed, sizeof(malformed), &out);
     ok(rc, out);
     check_parse_error(out);
     pginline_free(out.data);
     /* The next complete extended request must work without reconnecting. */
-    rc = pginline_exchange(extended, sizeof(extended), &out);
+    rc = pginline_exchange(PGINLINE_DEFAULT_SESSION, extended, sizeof(extended), &out);
     ok(rc, out);
     const uint8_t row[] = {'D',0,0,0,12,0,1,0,0,0,2,'4','2'};
     check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Native binary Bind did not return 42");
@@ -487,7 +487,7 @@ int main(int argc, char **argv)
     memcpy(stream_input + 5, large_sql, sizeof(large_sql));
     struct stream_probe stream = {.caller = pthread_self()};
     uint8_t ready = 0;
-    rc = pginline_exchange_stream(stream_input, sizeof(stream_input), 0, count_stream, &stream, &ready, &out);
+    rc = pginline_exchange_stream(PGINLINE_DEFAULT_SESSION, stream_input, sizeof(stream_input), 0, count_stream, &stream, &ready, &out);
     ok(rc, out);
     check(stream.bytes > 16u * 1024u * 1024u && ready == 'I' && !out.data && !out.length,
           "Native stream was truncated or buffered");
@@ -501,14 +501,14 @@ int main(int argc, char **argv)
     uint64_t request_id = 42;
     pthread_t canceller;
     check(pthread_create(&canceller, NULL, cancel_after_delay, &request_id) == 0, "Cannot create cancellation caller");
-    rc = pginline_exchange_controlled(slow_input, sizeof(slow_input), request_id, &out);
+    rc = pginline_exchange_controlled(PGINLINE_DEFAULT_SESSION, slow_input, sizeof(slow_input), request_id, &out);
     check(pthread_join(canceller, NULL) == 0, "Cannot join cancellation caller");
     ok(rc, out);
     check(out.data && memmem(out.data, out.length, "C57014", 7), "Native cancellation did not return SQLSTATE 57014");
     pginline_free(out.data);
     /* A late cancel of request 42 must not affect 43. */
-    pginline_cancel(request_id);
-    rc = pginline_exchange_controlled(extended, sizeof(extended), request_id + 1, &out);
+    pginline_cancel(PGINLINE_DEFAULT_SESSION, request_id);
+    rc = pginline_exchange_controlled(PGINLINE_DEFAULT_SESSION, extended, sizeof(extended), request_id + 1, &out);
     ok(rc, out);
     check(out.data && memmem(out.data, out.length, row, sizeof(row)), "Late cancellation affected the next request");
     pginline_free(out.data);
@@ -519,7 +519,7 @@ int main(int argc, char **argv)
     pginline_free(recovered.data);
     check_host();
     same_descriptors(&before, "after-query");
-    rc = pginline_close(&out);
+    rc = pginline_close(PGINLINE_DEFAULT_SESSION, &out);
     ok(rc, out); pginline_free(out.data);
     check_host();
     same_descriptors(&before, "closed");

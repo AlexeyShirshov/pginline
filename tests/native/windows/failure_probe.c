@@ -97,7 +97,7 @@ int wmain(int argc,wchar_t **argv)
     DWORD handles_before=0,handles_after=0;
     require(GetProcessHandleCount(GetCurrentProcess(),&handles_before),"host handle count before");
     pginline_buffer out={0};
-    int32_t rc=pginline_open(data,runtime,&out);
+    int32_t rc=pginline_open(PGINLINE_DEFAULT_SESSION, data,runtime,&out);
     if (startup) {
         status(rc,PGINLINE_STARTUP_FAILED,&out);
         require(contains(&out,"PostgreSQL"),"startup diagnostic");
@@ -108,7 +108,7 @@ int wmain(int argc,wchar_t **argv)
         pginline_free(out.data);
         uint8_t packet[128];
         size_t length=query_frame(packet,sizeof(packet),"SELECT 42");
-        rc=pginline_exchange(packet,length,&out);
+        rc=pginline_exchange(PGINLINE_DEFAULT_SESSION, packet,length,&out);
         status(rc,PGINLINE_OK,&out);
         require(contains(&out,"42"),"real SQL response before failure");
         pginline_free(out.data);
@@ -116,29 +116,29 @@ int wmain(int argc,wchar_t **argv)
             /* The existing native-ABI fatal probe uses this complete but
              * unsupported frame, solely in a disposable local test host. */
             const uint8_t invalid[]={'?',0,0,0,4};
-            rc=pginline_exchange(invalid,sizeof(invalid),&out);
+            rc=pginline_exchange(PGINLINE_DEFAULT_SESSION, invalid,sizeof(invalid),&out);
             status(rc,PGINLINE_ENGINE_FAILED,&out);
             require(contains(&out,"08P01"),"expected protocol FATAL SQLSTATE");
         } else {
             writer_state state={GetCurrentThreadId(),0};
             uint8_t ready=0;
             length=query_frame(packet,sizeof(packet),"SELECT repeat('x', 2 * 1024 * 1024)");
-            rc=pginline_exchange_stream(packet,length,1,reject_response,&state,&ready,&out);
+            rc=pginline_exchange_stream(PGINLINE_DEFAULT_SESSION, packet,length,1,reject_response,&state,&ready,&out);
             status(rc,PGINLINE_ENGINE_FAILED,&out);
             require(state.calls==1,"callback rejection delivered exactly once");
         }
         printf("Failure diagnostic: %.*s\n",(int)out.length,(char *)out.data);
         pginline_free(out.data);
         length=query_frame(packet,sizeof(packet),"SELECT 1");
-        rc=pginline_exchange(packet,length,&out);
+        rc=pginline_exchange(PGINLINE_DEFAULT_SESSION, packet,length,&out);
         status(rc,PGINLINE_INVALID_STATE,&out);
         pginline_free(out.data);
     }
     /* Startup failure has already joined its worker; a poisoned exchange
      * must join on Close without entering PostgreSQL a second time. */
-    rc=pginline_close(&out);status(rc,PGINLINE_OK,&out);pginline_free(out.data);
-    rc=pginline_close(&out);status(rc,PGINLINE_OK,&out);pginline_free(out.data);
-    rc=pginline_open(data,runtime,&out);
+    rc=pginline_close(PGINLINE_DEFAULT_SESSION, &out);status(rc,PGINLINE_OK,&out);pginline_free(out.data);
+    rc=pginline_close(PGINLINE_DEFAULT_SESSION, &out);status(rc,PGINLINE_OK,&out);pginline_free(out.data);
+    rc=pginline_open(PGINLINE_DEFAULT_SESSION, data,runtime,&out);
     status(rc,PGINLINE_INVALID_STATE,&out);pginline_free(out.data);
     require(GetProcessHandleCount(GetCurrentProcess(),&handles_after),"host handle count after");
     printf("Host kernel handles before=%lu after=%lu\n",(unsigned long)handles_before,(unsigned long)handles_after);

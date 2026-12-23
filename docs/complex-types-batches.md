@@ -4,7 +4,7 @@
 
 Use GetTypeInfo/GetTypeInfoAsync by type name or OID. The code resolves names, including schema-qualified names, using native to_regtype with a bound parameter, not identifier substitution. PgTypeInfo contains type kind, schema/name, array/element OIDs, element delimiter, domain base type, composite relation and range/multirange associations. GetCompositeFields/Async returns live attributes in physical attribute order, omitting dropped fields. GetEnumLabels/Async returns enum labels in catalog order.
 
-Catalog results are snapshots, not a global cache. Discover user-defined and extension OIDs in the current database before constructing codecs and refresh after DDL, reconnect or restoring a different database. Discovery uses the ordinary shared session; do it before opening a streaming reader.
+Catalog results are snapshots, not a global cache. Discover user-defined and extension OIDs in the current database before constructing codecs and refresh after DDL, reconnect or restoring a different database. Discovery runs on the default session (`PgInline`); do it before opening a streaming reader.
 
 ## Explicit, composable codecs
 

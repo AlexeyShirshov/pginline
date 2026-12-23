@@ -54,36 +54,36 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_open", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int Open(string dataDirectory, string runtimeDirectory, out NativeBuffer output);
+    internal static partial int Open(ulong sessionHandle, string dataDirectory, string runtimeDirectory, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_exchange")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int Exchange(byte* input, nuint inputLength, out NativeBuffer output);
+    internal static partial int Exchange(ulong sessionHandle, byte* input, nuint inputLength, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_exchange_controlled")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int ExchangeControlled(byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
+    internal static partial int ExchangeControlled(ulong sessionHandle, byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_exchange_batch")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int ExchangeBatch(byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
+    internal static partial int ExchangeBatch(ulong sessionHandle, byte* input, nuint inputLength, ulong requestId, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_exchange_stream")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int ExchangeStream(byte* input, nuint inputLength, ulong requestId,
+    internal static partial int ExchangeStream(ulong sessionHandle, byte* input, nuint inputLength, ulong requestId,
         delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> writer, nint context, out byte ready, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_copy")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int Copy(byte* input, nuint inputLength, ulong requestId, int direction,
+    internal static partial int Copy(ulong sessionHandle, byte* input, nuint inputLength, ulong requestId, int direction,
         uint* types, int typeCount, delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> reader,
         delegate* unmanaged[Cdecl]<nint, byte*, nuint, int> writer, nint context, out byte ready, out NativeBuffer output);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_cancel")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial void Cancel(ulong requestId);
+    internal static partial void Cancel(ulong sessionHandle, ulong requestId);
 
     [LibraryImport(LibraryName, EntryPoint = "pginline_close")]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-    internal static partial int Close(out NativeBuffer output);
+    internal static partial int Close(ulong sessionHandle, out NativeBuffer output);
 }

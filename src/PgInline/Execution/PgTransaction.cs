@@ -1,8 +1,9 @@
 namespace PgInline;
 
-/// <summary>Handle for a transaction on the single shared session. All commands
-/// on that session participate; callers do not get independent transactions.
-/// Do not mix raw BEGIN/COMMIT/ROLLBACK with a managed transaction handle.</summary>
+/// <summary>Handle for a transaction on the default shared session. All
+/// commands on that session participate. For an independent transaction
+/// use <see cref="PgSessionTransaction"/>. Do not mix raw
+/// BEGIN/COMMIT/ROLLBACK with a managed transaction handle.</summary>
 public sealed partial class PgTransaction : IDisposable, IAsyncDisposable
 {
     private readonly PgInline _owner;
