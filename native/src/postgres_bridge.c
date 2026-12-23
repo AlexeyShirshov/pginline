@@ -1807,7 +1807,9 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(pginline_session_handle session
 }
 /* Validate the complete bounded request BEFORE touching the engine. A
  * frontend exchange must end at one Sync (or be one simple Query).
- * Restrict portals to unnamed, Execute to all rows, and result format to text.
+ * Restrict portals to unnamed, Execute to all rows, and result format codes to
+ * text (0) or binary (1): count 0 = all-text (legacy), 1 = one code for all
+ * columns, N = one code per column; any other code or a truncated list rejects.
  * PostgreSQL validates SQL, parameter types/counts and actual Bind contents. */
 static uint32_t read_u32(const uint8_t *p)
 {
@@ -1854,7 +1856,10 @@ static int valid_body(uint8_t kind, const uint8_t *p, const uint8_t *end)
                 if (size > (size_t)(end - p)) return 0;
                 p += size;
             }
-            return take_u16(&p, end, &n) && n == 0 && p == end;
+            if (!take_u16(&p, end, &n)) return 0;
+            for (uint32_t i = 0; i < n; ++i)
+                if (!take_u16(&p, end, &code) || code > 1) return 0;
+            return p == end;
         case 'D':
             if (p == end) return 0;
             code = *p++;
