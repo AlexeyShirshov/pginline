@@ -152,6 +152,7 @@ static _Thread_local env_entry *environment;
 static _Thread_local char *saved_locale;
 static _Thread_local int saved_locale_mode;
 static _Thread_local DWORD saved_thread_error_mode;
+static _Thread_local UINT saved_process_error_mode;
 static _Thread_local unsigned winsock_references;
 
 static bool valid_name(const char *name)
@@ -276,6 +277,17 @@ bool pginline_win_engine_paths_begin(const char *absolute)
     }
     memset(&counts, 0, sizeof(counts));
     saved_thread_error_mode = GetThreadErrorMode();
+    /* Preserve the host-visible process error mode for the whole
+     * lifetime. CRT initialization at DLL load clears
+     * SEM_NOGPFAULTERRORBOX process-wide (live CI evidence, issue #91:
+     * mode 0x8003 -> 0x8001 during the first engine lifetime, tripping
+     * the host-isolation monitor in WindowsSmoke), and the archive's
+     * thread-scoped SetErrorMode redirect cannot undo a process-wide
+     * change made outside the archive. Re-assert the bit at scope begin
+     * and restore the captured process mode at scope end, so neither
+     * the lifetime nor disposal changes host-visible state. */
+    saved_process_error_mode = GetErrorMode() | SEM_NOGPFAULTERRORBOX;
+    SetErrorMode(saved_process_error_mode);
     active = true;
     return true;
 }
@@ -293,6 +305,12 @@ bool pginline_win_engine_paths_end(pginline_win_path_counts *result)
     bool scope_ok = pginline_win_files_release(&scope);
     release_environment();
     bool locale_ok = end_locale();
+    /* Restore the process mode captured (and bit-asserted) at scope
+     * begin; see the comment there. Signals-shutdown failure in
+     * pginline_worker_release skips this end entirely, but that path
+     * already fails the lifetime closed (EIO), so no host-visible
+     * guarantee is claimed for it. */
+    SetErrorMode(saved_process_error_mode);
     bool error_mode_ok = !!SetThreadErrorMode(saved_thread_error_mode, NULL);
     return resources_ok && scope_ok && locale_ok && error_mode_ok && winsock_ok;
 }
