@@ -12,7 +12,7 @@ stage="$build/development"
 mkdir -p "$stage/runtime/share" "$stage/runtime/lib/postgresql" "$stage/native"
 # Avoid colliding with the managed PgInline.dll on Windows when the SDK
 # flattens native assets into a RID-specific publish directory.
-cp "$build/bridge/pginline.dll" "$stage/native/pginline_native.dll"
+cp "$build/bridge/pginline_native.dll" "$stage/native/pginline_native.dll"
 cp -aL "$install/share/postgresql" "$stage/runtime/share/"
 # PL/pgSQL is already linked into the engine's private static registry.
 # An extensionless locator lets dfmgr resolve $libdir/plpgsql without

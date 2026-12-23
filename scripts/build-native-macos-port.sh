@@ -144,8 +144,22 @@ nm -u "$output/libpglite-with-extensions.a" > "$output/archive-undefined-symbols
 nm -gU "$output/macos_engine_probe" > "$output/macho-exports.log"
 
 # Build the actual shared common ABI, not an alternative protocol bridge.
-# The engine archive and its adapters remain private to the dylib.
+# The engine archive exports only the generated bounded PG fragment (step D
+# export gate) plus the 13 ABI symbols; its adapters remain private.
 mkdir -p "$output/bridge"
+# Generate the bounded archive PG export fragment from the scoped archive
+# symbol dump; the 13 ABI symbols stay in exports.txt, never duplicated.
+nm -g "$output/libpglite-scoped.a" > "$output/provider-archive-symbols.log"
+# Intersect with the probe symtab: the archive dump also lists
+# hidden-visibility symbols (PL/pgSQL module internals) that ld will not
+# export from the dylib; the probe shows the link-level exportable set.
+python3 "$root/scripts/generate-provider-exports.py" --macho \
+    --intersect-with "$output/macho-exports.log" \
+    "$output/bridge/pg-provider-exports.txt" "$output/provider-archive-symbols.log"
+LC_ALL=C sort -u "$platform/exports.txt" "$output/bridge/pg-provider-exports.txt" \
+    > "$output/bridge/provider-exports.txt"
+[[ -z "$(comm -12 <(LC_ALL=C sort "$platform/exports.txt") \
+    <(LC_ALL=C sort "$output/bridge/pg-provider-exports.txt"))" ]]
 clang -dynamiclib -std=c11 -O2 -fPIC -fvisibility=hidden -D_DARWIN_C_SOURCE \
     -DPGINLINE_BUILD -D__PGLITE__ \
     -I"$root/native/include" -I"$root/native/src" -I"$platform" \
@@ -156,14 +170,14 @@ clang -dynamiclib -std=c11 -O2 -fPIC -fvisibility=hidden -D_DARWIN_C_SOURCE \
     "$output/darwin_paths.o" "$output/darwin_environment.o" "$output/darwin_getopt.o" \
     "$output/darwin_signals.o" "$output/darwin_process.o" "$output/darwin_loader.o" \
     -Wl,-force_load,"$output/libpglite-scoped.a" \
-    -Wl,-exported_symbols_list,"$platform/exports.txt" \
+    -Wl,-exported_symbols_list,"$output/bridge/provider-exports.txt" \
     -Wl,-install_name,@rpath/libpginline.dylib -Wl,-undefined,error \
     -lz -pthread -o "$output/bridge/libpginline.dylib"
 [[ "$(lipo -archs "$output/bridge/libpginline.dylib")" == "$arch" ]]
 otool -hv "$output/bridge/libpginline.dylib" > "$output/provider-macho-header.log"
 otool -L "$output/bridge/libpginline.dylib" > "$output/provider-macho-dependencies.log"
 nm -gjU "$output/bridge/libpginline.dylib" | LC_ALL=C sort > "$output/provider-exports.log"
-diff -u "$platform/exports.txt" "$output/provider-exports.log"
+diff -u "$output/bridge/provider-exports.txt" "$output/provider-exports.log"
 # No executable PL/pgSQL or dynamic lookup requirement.
 if grep -Eq 'plpgsql|vector\.dylib|pglite-rs|/opt/homebrew/|/usr/local/Cellar/' "$output/provider-macho-dependencies.log"; then
     echo "Unexpected private or development dependency in the ABI dylib" >&2
@@ -184,7 +198,7 @@ echo "PASS: macos-provider-dylib-abi9"
     (cd "$root/native/patches" && shasum -a 256 ./*.patch)
     (cd "$root/native/platform/macos" && shasum -a 256 ./*.patch upstream/*.patch)
     (cd "$upstream/native/patches" && shasum -a 256 ./*.patch)
-    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-with-extensions.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe" "$install/pginline-template.zip"
+    shasum -a 256 "$engine/libpglite.a" "$output/libpglite-with-plpgsql.a" "$output/libpglite-with-extensions.a" "$output/libpglite-scoped.a" "$output/macos_engine_probe" "$install/pginline-template.zip" "$output/bridge/pg-provider-exports.txt" "$output/bridge/provider-exports.txt"
     cat "$output/vector-objects.log"
     "$objcopy" --version
     cat "$output/macho-dependencies.log"

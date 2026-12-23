@@ -125,8 +125,11 @@ public sealed class SessionHandleTests
         Assert.False(typeof(SessionHandle).IsPublic);
         Assert.False(typeof(SessionHandle).IsVisible);
         Assert.Null(Type.GetType("PgInline.PgInlineSession, PgInline", throwOnError: false));
-        // Legacy Open entry point keeps its exact public signature.
-        var open = typeof(PgInline).GetMethod("Open", BindingFlags.Public | BindingFlags.Static);
+        // Legacy Open entry point keeps its exact public signature. Select by
+        // parameter types: the consumer-extension Open overload (issue #91)
+        // makes the bare-name lookup ambiguous after the base merge.
+        var open = typeof(PgInline).GetMethod("Open", BindingFlags.Public | BindingFlags.Static,
+            binder: null, types: [typeof(string), typeof(string)], modifiers: null);
         Assert.NotNull(open);
         Assert.Equal([typeof(string), typeof(string)], open!.GetParameters().Select(p => p.ParameterType));
     }

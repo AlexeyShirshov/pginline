@@ -31,7 +31,10 @@ codesign --verify --strict "$native"
 [[ "$(lipo -archs "$native")" == "$arch" ]]
 [[ "$(otool -D "$native" | tail -n 1)" == '@rpath/libpginline.dylib' ]]
 nm -gjU "$native" | LC_ALL=C sort > "$stage/notices/macos-exports.txt"
-diff -u "$root/native/platform/macos/exports.txt" "$stage/notices/macos-exports.txt"
+# Step D: expected exports are the 13 ABI symbols plus the generated
+# bounded archive PG fragment from the native build.
+diff -u <(LC_ALL=C sort -u "$root/native/platform/macos/exports.txt" \
+    "$build/bridge/pg-provider-exports.txt") "$stage/notices/macos-exports.txt"
 otool -L "$native" > "$stage/notices/macos-dependencies.txt"
 otool -l "$native" > "$stage/notices/macos-load-commands.txt"
 codesign -dv --verbose=4 "$native" > "$stage/notices/macos-signature.txt" 2>&1

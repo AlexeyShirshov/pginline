@@ -109,6 +109,13 @@ gcc -O2 -DBUILDING_DLL -D__PGLITE__ -DWIN32_STACK_RLIMIT=4194304 \
 python3 "$root/scripts/route-windows-archive.py" "$output/libpglite-private-input.a" \
     "$output/win_engine_paths.o" "$output/libpglite-scoped.a" "$output/redirected-symbols.log"
 cat "$output/redirected-symbols.log"
+# Step D export gate: generate the bounded archive PG .def fragment from
+# the scoped archive symbol dump; the 13 ABI symbols stay exported via
+# dllexport in pginline.h and are never duplicated in the .def.
+nm -g --defined-only "$output/libpglite-scoped.a" > "$output/provider-archive-symbols.log"
+mkdir -p "$output/bridge"
+python3 "$root/scripts/generate-provider-exports.py" \
+    "$output/bridge/pg-provider-exports.def" "$output/provider-archive-symbols.log"
 # The upstream static archive has a native Windows compatibility path. Link
 # it into a disposable executable, never a library that consumers can load.
 # The same archive is used by the pinned upstream's Windows Rust linkage,
@@ -142,16 +149,20 @@ for unit in win_worker win_seed_abi; do
 done
 # Explicitly link zlib statically; the shared bridge uses native SRWLOCK
 # and _beginthreadex rather than depending on a winpthreads DLL.
+# The DLL is named pginline_native.dll from the build on, so the import
+# name recorded in the import library is exactly the staged provider name
+# a consumer extension resolves against at load time (step D link contract).
 gcc -shared -static-libgcc -Wl,--exclude-all-symbols -Wl,-Map,"$output/provider-link-map.log" \
     -Wl,--out-implib,"$output/bridge/libpginline.dll.a" \
-    -o "$output/bridge/pginline.dll" "$output/bridge/"*.o \
+    -o "$output/bridge/pginline_native.dll" "$output/bridge/"*.o \
+    "$output/bridge/pg-provider-exports.def" \
     "$output/win_engine_paths.o" "$output/win_files.o" "$output/seed_windows.o" \
     "$output/win_engine_signals.o" "$output/win_engine_loader.o" \
     -Wl,--whole-archive "$output/libpglite-scoped.a" -Wl,--no-whole-archive \
     -Wl,-Bstatic -lz -Wl,-Bdynamic \
     -lws2_32 -lsecur32 -ladvapi32 -lshlwapi -lcrypt32 -lbcrypt -ldbghelp -lm
-objdump -p "$output/bridge/pginline.dll" > "$output/provider-pe.log"
-objdump -f "$output/bridge/pginline.dll" | tee "$output/provider-pe-architecture.log"
+objdump -p "$output/bridge/pginline_native.dll" > "$output/provider-pe.log"
+objdump -f "$output/bridge/pginline_native.dll" | tee "$output/provider-pe-architecture.log"
 grep -q 'file format pei-x86-64' "$output/provider-pe-architecture.log"
 for symbol in abi_version buffer_size free prepare_seed sync_directory open exchange exchange_controlled \
     exchange_batch exchange_stream copy cancel close; do
@@ -160,13 +171,17 @@ for symbol in abi_version buffer_size free prepare_seed sync_directory open exch
     }
 done
 if grep -Eiq 'DLL Name: (msys-2\.0|libwinpthread-1|libgcc_s_seh-1|zlib1)\.dll' "$output/provider-pe.log"; then
-    echo "Unexpected development toolchain runtime dependency in pginline.dll" >&2; exit 1
+    echo "Unexpected development toolchain runtime dependency in pginline_native.dll" >&2; exit 1
 fi
 # Vector's SQL entry points are a private registry, not a public PE ABI.
 if grep -Eq '[[:space:]](pginline_vector_magic|pginline_vector_init|pg_finfo_vector_in|vector_in)$' "$output/provider-pe.log"; then
     echo "Private pgvector entry points escaped into the provider export table" >&2; exit 1
 fi
-sha256sum "$output/bridge/pginline.dll" >> "$output/build-info.txt"
+# The generated .def fragment must not duplicate the dllexport ABI surface.
+if grep -Eq '^[[:space:]]pginline_' "$output/bridge/pg-provider-exports.def"; then
+    echo "Generated provider .def duplicates a PgInline ABI/internal symbol" >&2; exit 1
+fi
+sha256sum "$output/bridge/pginline_native.dll" "$output/bridge/pg-provider-exports.def" >> "$output/build-info.txt"
 echo "PASS: windows-provider-dll-abi"
 
 # Link a C host to the exact DLL import library; execute it beside the DLL.
