@@ -117,8 +117,10 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
     // executing the pg_sleep query. The evidence session's own backend
     // is excluded by pid; its probe text contains the same LIKE
     // pattern, so the pid exclusion is what keeps the count honest.
+    // count(*) is int8 (OID 20); the cast keeps the probe on the Int32
+    // readers used everywhere in this file.
     private const string ActiveSleeperCountSql =
-        "SELECT count(*) FROM pg_stat_activity " +
+        "SELECT count(*)::int FROM pg_stat_activity " +
         "WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep(10)%'";
 
     private static async Task AssertSleepingBackendObservedAsync(
@@ -139,6 +141,26 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
         Assert.Fail(
             "no backend was observed active in pg_stat_activity executing pg_sleep " +
             "within 8s of OpenReaderAsync starting; the query was not provably submitted");
+    }
+
+    // Failure-path cleanup for the cancel scenarios: a failed server-side
+    // observation must never leave a live streaming reader reserved on
+    // the shared engine lifetime (later scenarios would cascade). The
+    // open is cancelled and drained; its outcome is ignored because the
+    // test is already failing with the real error.
+    private static async Task DrainOpenAsync(
+        Task<PgRowReader> openTask, CancellationToken token)
+    {
+        try
+        {
+            var reader = await openTask.WaitAsync(TimeSpan.FromSeconds(15), token);
+            await reader.DisposeAsync();
+        }
+        catch
+        {
+            // The open already failed (the cancellation outcome) or timed
+            // out draining; nothing further can be released here.
+        }
     }
 
     private static async Task AssertOpenCancelledAsync(
@@ -480,16 +502,25 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
         {
             using var operation = new CancellationTokenSource();
             var openTask = Db.OpenReaderAsync("SELECT pg_sleep(10)", operation.Token);
-            await AssertSleepingBackendObservedAsync(
-                async () => (await gatedLifetimeProbe.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
-                openTask, token);
-            Assert.False(
-                openTask.IsCompleted,
-                "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
+            try
+            {
+                await AssertSleepingBackendObservedAsync(
+                    async () => (await gatedLifetimeProbe.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
+                    openTask, token);
+                Assert.False(
+                    openTask.IsCompleted,
+                    "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
 
-            operation.Cancel();
+                operation.Cancel();
 
-            await AssertOpenCancelledAsync(openTask, token);
+                await AssertOpenCancelledAsync(openTask, token);
+            }
+            catch
+            {
+                operation.Cancel();
+                await DrainOpenAsync(openTask, token);
+                throw;
+            }
         }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async cancel-started reader");
@@ -507,19 +538,34 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
         await using var session = Db.OpenSession();
         await AssertSessionBoundAsync(session, token, "before PgSession async cancel-started reader");
 
+        // Evidence must come from an independent PgSession: a default-
+        // session query queues on the FIFO dispatcher behind the stream
+        // producer job and cannot observe the backend while it sleeps
+        // (the #98 overlap pattern works session-to-session).
+        await using var evidence = Db.OpenSession();
+
         {
             using var operation = new CancellationTokenSource();
             var openTask = session.OpenReaderAsync("SELECT pg_sleep(10)", operation.Token);
-            await AssertSleepingBackendObservedAsync(
-                async () => (await Db.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
-                openTask, token);
-            Assert.False(
-                openTask.IsCompleted,
-                "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
+            try
+            {
+                await AssertSleepingBackendObservedAsync(
+                    async () => (await evidence.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
+                    openTask, token);
+                Assert.False(
+                    openTask.IsCompleted,
+                    "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
 
-            operation.Cancel();
+                operation.Cancel();
 
-            await AssertOpenCancelledAsync(openTask, token);
+                await AssertOpenCancelledAsync(openTask, token);
+            }
+            catch
+            {
+                operation.Cancel();
+                await DrainOpenAsync(openTask, token);
+                throw;
+            }
         }
 
         await AssertSessionBoundAsync(session, token, "after PgSession async cancel-started reader");
