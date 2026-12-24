@@ -112,6 +112,64 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
             $"same-Db gated-lifetime probe ({when}): probe session backend pid must be positive, got {probePid}");
     }
 
+    // Server-side started-state evidence for the cancel scenarios: an
+    // independent session counts backends active in pg_stat_activity
+    // executing the pg_sleep query. The evidence session's own backend
+    // is excluded by pid; its probe text contains the same LIKE
+    // pattern, so the pid exclusion is what keeps the count honest.
+    private const string ActiveSleeperCountSql =
+        "SELECT count(*) FROM pg_stat_activity " +
+        "WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep(10)%'";
+
+    private static async Task AssertSleepingBackendObservedAsync(
+        Func<Task<int>> countActiveSleepers, Task openTask, CancellationToken token)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        while (!deadline.IsCancellationRequested)
+        {
+            Assert.False(
+                openTask.IsCompleted,
+                "the reader open finished before the server-side sleep was observed; " +
+                "cancellation-after-start was not exercised");
+            if (await countActiveSleepers() > 0)
+                return;
+            await Task.Delay(50, token);
+        }
+
+        Assert.Fail(
+            "no backend was observed active in pg_stat_activity executing pg_sleep " +
+            "within 8s of OpenReaderAsync starting; the query was not provably submitted");
+    }
+
+    private static async Task AssertOpenCancelledAsync(
+        Task<PgRowReader> openTask, CancellationToken token)
+    {
+        PgRowReader? reader = null;
+        Exception? error = null;
+        try
+        {
+            reader = await openTask.WaitAsync(TimeSpan.FromSeconds(15), token);
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+        }
+
+        if (reader is not null)
+        {
+            await reader.DisposeAsync();
+            Assert.Fail(
+                "the reader open completed successfully although its token was cancelled " +
+                "after the server-side sleep was observed");
+        }
+
+        Assert.True(
+            error is OperationCanceledException ||
+            (error is PgSqlException sqlError && sqlError.SqlState == "57014"),
+            $"expected cancellation (OperationCanceledException or SQLSTATE 57014) from the cancelled reader open, " +
+            $"got {error?.GetType().FullName}: {error?.Message}");
+    }
+
     // PgSession-surface binding: a query on the session itself forces its
     // native allocation (which native code grants only in a gated spawn
     // lifetime); called before the reader and again on the same session
@@ -395,12 +453,19 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
     }
 
     // ---- S4-R (I99-6): cancellation of an already-started read ----
-    // The read is provably started before cancellation: the reader is
-    // opened (result description received), a ReadAsync is in flight
-    // against a server-side pg_sleep(10) that cannot have produced its
-    // row yet, and the pending read is asserted not completed after the
-    // start delay. Cancelling only then cannot be a cancel-before-submit
-    // or a synthetic throw dressed as cancellation.
+    // On the gated child transport the whole response is buffered before
+    // Initialize can return a reader (the #99 gap itself), so there is
+    // no returned reader with an in-flight ReadAsync to cancel:
+    // OpenReaderAsync stays in flight until the first result arrives.
+    // The started state is therefore proven server-side instead of by
+    // client timing: while OpenReaderAsync is pending, an independent
+    // session must observe a backend active in pg_stat_activity
+    // executing the pg_sleep query (the #98 snapshot pattern).
+    // Cancelling the operation token only after that observation cannot
+    // be a cancel-before-submit or a synthetic throw dressed as
+    // cancellation; the surfaced failure must be the cancellation
+    // outcome (OperationCanceledException or SQLSTATE 57014) and the
+    // same session must then recover.
 
     [Fact]
     public async Task PgInlineAsyncReader_Gated_CancelStartedReadThenSessionRecovers_I99_6()
@@ -413,18 +478,18 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "before PgInline async cancel-started reader");
 
         {
-            await using var reader = await Db.OpenReaderAsync("SELECT pg_sleep(10)", token);
-            var pending = reader.ReadAsync(token);
-            await Task.Delay(300, token);
+            using var operation = new CancellationTokenSource();
+            var openTask = Db.OpenReaderAsync("SELECT pg_sleep(10)", operation.Token);
+            await AssertSleepingBackendObservedAsync(
+                async () => (await gatedLifetimeProbe.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
+                openTask, token);
             Assert.False(
-                pending.IsCompleted,
-                "the read must be in flight (started, server still sleeping) before it is cancelled");
+                openTask.IsCompleted,
+                "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
 
-            reader.Cancel();
+            operation.Cancel();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                async () => await pending.WaitAsync(TimeSpan.FromSeconds(10), token));
-            await reader.DisposeAsync();
+            await AssertOpenCancelledAsync(openTask, token);
         }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async cancel-started reader");
@@ -443,18 +508,18 @@ public sealed class GatedReaderAdditionalTests(EngineFixture fixture) : EngineTe
         await AssertSessionBoundAsync(session, token, "before PgSession async cancel-started reader");
 
         {
-            await using var reader = await session.OpenReaderAsync("SELECT pg_sleep(10)", token);
-            var pending = reader.ReadAsync(token);
-            await Task.Delay(300, token);
+            using var operation = new CancellationTokenSource();
+            var openTask = session.OpenReaderAsync("SELECT pg_sleep(10)", operation.Token);
+            await AssertSleepingBackendObservedAsync(
+                async () => (await Db.QueryAsync(ActiveSleeperCountSql, token)).Get<int>(0, 0),
+                openTask, token);
             Assert.False(
-                pending.IsCompleted,
-                "the read must be in flight (started, server still sleeping) before it is cancelled");
+                openTask.IsCompleted,
+                "the reader open must still be in flight (started, server still sleeping) when it is cancelled");
 
-            reader.Cancel();
+            operation.Cancel();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                async () => await pending.WaitAsync(TimeSpan.FromSeconds(10), token));
-            await reader.DisposeAsync();
+            await AssertOpenCancelledAsync(openTask, token);
         }
 
         await AssertSessionBoundAsync(session, token, "after PgSession async cancel-started reader");
