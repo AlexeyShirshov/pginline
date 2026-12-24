@@ -104,7 +104,13 @@ bash "$root/tests/native/consumer_fixture/build-linux.sh" \
     "$build/bridge" "$consumer_fixture"
 export PGINLINE_CONSUMER_FIXTURE_DIR="$consumer_fixture"
 
-dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
+PGINLINE_SPAWN_CHILD_PROTOTYPE=1 ISSUE98_BASELINE_TIMELINE_FILE="$fixture/issue98-baseline-timeline.log" \
+    dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release \
+    --report-xunit-trx --report-xunit-trx-filename PgInline.IntegrationTests.trx \
+    -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
+if [[ -f "$fixture/issue98-baseline-timeline.log" ]]; then
+    cat "$fixture/issue98-baseline-timeline.log"
+fi
 echo "PASS: integration-tests"
 
 echo "PASS: linux-native-rid"

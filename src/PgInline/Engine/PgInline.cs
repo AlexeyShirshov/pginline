@@ -22,7 +22,8 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
     private readonly DispatchQueue _dispatch = new();
     private readonly CancellationTokenSource _copyShutdown = new();
     private Task? _closeTask;
-    private bool _failed; // dispatcher-owned
+    private volatile bool _failed; // dispatcher-owned; also read by gated exchange threads (#98 S2)
+    private int _gatedExchangeCount; // guarded by _gate; gated exchanges in flight off the dispatcher
     private bool _closeClean; // dispatcher-owned; read after the close task completes
     private long _nextStatement;
     private ulong _nextRequest;
@@ -378,6 +379,33 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
             throw new InvalidOperationException("PostgreSQL engine is poisoned. Restart the host process.");
     }
 
+    // #98 S2: gated PgSession buffered exchanges leave the FIFO
+    // dispatcher (per-session serialization lives in the session
+    // transport) and run on caller-threadpool work directly against
+    // the native gated connections. Registration is atomic with the
+    // closing check under _gate, so engine close (CloseCore, on the
+    // dispatcher) drains exactly the exchanges that entered before
+    // close started and rejects every later one; the default session
+    // keeps the FIFO path unchanged.
+    internal void EnterGatedExchange()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closeTask is not null, this);
+            EnsureUsable();
+            _gatedExchangeCount++;
+        }
+    }
+
+    internal void ExitGatedExchange()
+    {
+        lock (_gate)
+        {
+            if (--_gatedExchangeCount == 0)
+                Monitor.PulseAll(_gate);
+        }
+    }
+
     private unsafe WireReply Exchange(byte[] packet, ReplyKind kind, PgCommandOptions options = default, bool batchMember = false)
         => Exchange(packet, kind, options, batchMember, _session, stateSink: null);
 
@@ -391,8 +419,10 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
         SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         options.CancellationToken.ThrowIfCancellationRequested();
+        // Interlocked: gated exchanges may allocate request IDs off
+        // the dispatcher thread (#98 S2); IDs stay unique/monotonic.
         ulong requestId = options.CancellationToken.CanBeCanceled || options.Timeout.HasValue
-            ? checked(++_nextRequest) : 0;
+            ? (ulong)Interlocked.Increment(ref _nextRequest) : 0;
         if (handle.IsDefault)
             handle.ValidateSupported();
         else
@@ -486,7 +516,10 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
             EnsureUsable();
             if (transaction is not null) EnsureTransaction(transaction);
             reader.Token.ThrowIfCancellationRequested();
-            var control = new CommandControl(checked(++_nextRequest),
+            // Capture the ID once (#98 S2): gated exchanges allocating
+            // IDs concurrently must not split control from the call.
+            ulong requestId = (ulong)Interlocked.Increment(ref _nextRequest);
+            var control = new CommandControl(requestId,
                 options with { CancellationToken = reader.Token }, reader.StopOutput, handle,
                 sessionPrevalidated: !handle.IsDefault);
             try
@@ -500,7 +533,7 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
                             handle.ValidateSupported();
                         else
                             SessionHandle.ValidateChildTransportGate();
-                        int rc = NativeMethods.ExchangeStream(handle.Value, input, (nuint)packet.Length, _nextRequest,
+                        int rc = NativeMethods.ExchangeStream(handle.Value, input, (nuint)packet.Length, requestId,
                             &PgRowReader.Receive, GCHandle.ToIntPtr(gh), out byte ready, out var output);
                         try
                         {
@@ -577,6 +610,15 @@ public sealed partial class PgInline : IDisposable, IAsyncDisposable, IReaderOwn
 
     private unsafe void CloseCore()
     {
+        // #98 S2: gated exchanges run off-dispatcher; drain them
+        // before the native close touches the pooled connections.
+        // EnterGatedExchange rejects new entrants once _closeTask is
+        // set, so the count only decreases from here.
+        lock (_gate)
+        {
+            while (_gatedExchangeCount > 0)
+                Monitor.Wait(_gate);
+        }
         SetState(PgTransactionState.Unavailable);
         _session.ValidateSupported();
         int rc = NativeMethods.Close(_session.Value, out var output);
