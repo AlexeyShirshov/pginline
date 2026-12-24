@@ -313,4 +313,98 @@ public sealed class PgSessionFaultTests
         Assert.False(a.IsFaulted);
         Assert.Equal(PgTransactionState.Idle, a.TransactionState);
     }
+
+    // #101 (S1) managed-seam regression: a pre-submission native
+    // rejection (status 1, INVALID_ARGUMENT — the status the gated
+    // bridge uses for unknown/released handles and invalid requests
+    // before any byte is sent) must not fault the originating
+    // PgSession, must not change its transaction state, and must
+    // leave it usable; an unrelated session is untouched. This seam
+    // covers the independent-session side only: the default-session
+    // side needs a live engine, and no live gated claim is made here
+    // (no live route on the S1 host; runtime #101 criteria stay
+    // unverified until a live run exists).
+    [Fact]
+    public async Task S1_PreSubmissionRejection_PreservesSessionTransactionAndUsability()
+    {
+        var pool = new SessionPool();
+        var fake = new FaultFakeTransport();
+        using var a = PgSession.Create(pool, fake);
+        using var b = PgSession.Create(pool, fake);
+
+        var txnA = await a.BeginTransactionAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(PgTransactionState.Active, a.TransactionState);
+
+        fake.ExchangeFault = h => h.Value == a.Handle.Value
+            ? Native(1, "Unknown or released spawn-child session handle; rejecting before sending")
+            : null;
+        var ex = await Assert.ThrowsAsync<PgNativeException>(
+            () => a.QueryAsync("SELECT 1", TestContext.Current.CancellationToken));
+        Assert.Equal(1, ex.Status);
+
+        // No fault latch, no transaction-state change, no abort/reset:
+        // the rejection happened before submission, so the session and
+        // its transaction are exactly as before.
+        Assert.False(a.IsFaulted);
+        Assert.Equal(PgTransactionState.Active, a.TransactionState);
+        Assert.False(txnA.IsCompleted);
+
+        // The unrelated session was never touched and stays usable.
+        Assert.False(b.IsFaulted);
+        _ = await b.QueryAsync("SELECT 2", TestContext.Current.CancellationToken);
+
+        // The originating session continues on the same transaction
+        // once the rejection is gone, and commits normally.
+        fake.ExchangeFault = null;
+        _ = await a.QueryAsync("SELECT 3", TestContext.Current.CancellationToken);
+        Assert.Equal(PgTransactionState.Active, a.TransactionState);
+        await txnA.CommitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(PgTransactionState.Idle, a.TransactionState);
+        Assert.False(a.IsFaulted);
+    }
+
+    [Fact]
+    public async Task S1_ReaderCopyRejection_ReleasesReservation_SessionStaysUsable()
+    {
+        var pool = new SessionPool();
+        var fake = new FaultFakeTransport();
+        using var a = PgSession.Create(pool, fake);
+        using var b = PgSession.Create(pool, fake);
+
+        // Reader rejection before submission: the reservation taken by
+        // OpenReaderPacketAsync must be released, so the same session
+        // can reserve again; the session is not faulted.
+        fake.ReaderFault = h => h.Value == a.Handle.Value
+            ? Native(1, "Unknown or released spawn-child session handle; rejecting before sending")
+            : null;
+        var readerEx = await Assert.ThrowsAsync<PgNativeException>(
+            () => a.OpenReaderAsync("SELECT 1", TestContext.Current.CancellationToken));
+        Assert.Equal(1, readerEx.Status);
+        Assert.False(a.IsFaulted);
+
+        fake.ReaderFault = null;
+        var reader = await a.OpenReaderAsync("SELECT 1", TestContext.Current.CancellationToken);
+        reader.Cancel();
+        await reader.DisposeAsync();
+        Assert.False(a.IsFaulted);
+
+        // COPY rejection before submission: same reservation release,
+        // same non-faulting outcome, and the other session is usable
+        // throughout.
+        fake.CopyFault = h => h.Value == a.Handle.Value
+            ? Native(1, "Unknown or released spawn-child session handle; rejecting before sending")
+            : null;
+        var copyEx = await Assert.ThrowsAsync<PgNativeException>(
+            () => a.CopyFromAsync("COPY t FROM STDIN", new MemoryStream()));
+        Assert.Equal(1, copyEx.Status);
+        Assert.False(a.IsFaulted);
+
+        _ = await b.CopyFromAsync("COPY t FROM STDIN", new MemoryStream());
+        Assert.False(b.IsFaulted);
+
+        fake.CopyFault = null;
+        _ = await a.CopyFromAsync("COPY t FROM STDIN", new MemoryStream());
+        Assert.False(a.IsFaulted);
+        Assert.Equal(PgTransactionState.Idle, a.TransactionState);
+    }
 }
