@@ -138,6 +138,25 @@ public sealed partial class PgInline
                     if (rc != 0 && rc != 1) FailForFault(handle, rc);
                     CheckStatus(rc, output, "Native COPY failed");
                     ApplyState((PgTransactionState)ready, stateSink);
+                    // Gated late-cancel barrier (issue #100, linux-arm64
+                    // CI): a gated cancel is a real CancelRequestPacket
+                    // (backend pid+secret, no request-id correlation in
+                    // the spawn path). FailedIo and CommandControl send
+                    // it synchronously during the COPY, but the
+                    // postmaster processes it asynchronously; if the
+                    // backend finishes the COPY first (CopyFail/drain to
+                    // ReadyForQuery), the pending cancel lands on the
+                    // caller's next statement on this session (57014).
+                    // Absorb it here, before the original outcome is
+                    // thrown, with a barrier statement on the same
+                    // handle: the packet was sent before the barrier,
+                    // so a barrier that completes (after absorbing at
+                    // most a few 57014s) proves the backend has passed
+                    // the flag. Embedded exchanges need no barrier: their
+                    // cancel delivery is request-id scoped in-process.
+                    if (SessionHandle.SpawnChildPrototypeEnabled &&
+                        (transfer.IoError is not null || control.CancellationError() is not null))
+                        DrainLateGatedCancel(handle, stateSink);
                     if (transfer.SqlError is { } sqlError)
                     {
                         Exception translated = control.Translate(sqlError);
@@ -157,6 +176,36 @@ public sealed partial class PgInline
             }
         }
         finally { gh.Free(); }
+    }
+
+    // Absorbs a late gated cancel for the COPY that just ended on this
+    // handle. Runs on the dispatch thread that ran the COPY, after the
+    // native exchange has consumed ReadyForQuery, so no other operation
+    // on this session can interleave. Bounded: at most three barrier
+    // statements; a non-57014 SQL error ends the barrier quietly (it is
+    // cleanup — e.g. SELECT 1 inside an aborted transaction — and the
+    // original COPY outcome below is preserved). A native fault still
+    // propagates: a faulted session must surface, not be papered over.
+    private void DrainLateGatedCancel(SessionHandle handle, Action<PgTransactionState>? stateSink)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                _ = Exchange(WireRequest.Simple("SELECT 1"), ReplyKind.Query,
+                    default, batchMember: false, handle, stateSink);
+                return;
+            }
+            catch (PgSqlException ex) when (ex.SqlState == "57014")
+            {
+                // The late cancel was absorbed by this barrier statement;
+                // retry until one completes cleanly.
+            }
+            catch (PgSqlException)
+            {
+                return;
+            }
+        }
     }
 
     // #98 S2 attempt 3: client-side COPY guard equivalence for the
