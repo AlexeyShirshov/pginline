@@ -52,7 +52,7 @@ pdca по задачам 99-101 автономно автокомит
 
 - Last boundary: Step B0 ACT closed (accepted baseline knowledge).
 - Current step: B0 · Phase: ACT · Cycle: 1 · Plan revision: r1 · Attempt: 1/3
-- Accepted basis: H (dd4ea91258ee0a3d95d16d556f41d89310ed86c2) + accepted B0 baseline knowledge (.pdca/b0-receipts/baseline-excerpts-per-issue.md; full B0/baseline-record.md); B0 step commit(s): recorded in Git state below (status file only, local unpushed).
+- Accepted basis: H (dd4ea91258ee0a3d95d16d556f41d89310ed86c2) + accepted B0 baseline knowledge (.pdca/b0-receipts/baseline-excerpts-per-issue.md; full B0/baseline-record.md); B0 step commit(s): e6088631c44981d0b0618229d8ee6e8c777e6ff0 (status file only, local unpushed) + this follow-up amendment recording that tip (final HEAD reported to driver; no further loop).
 - Outgoing counters/accounting: N=1, Step B0 closed, r=1, n=1/3 (one evidence-only re-gather round, no corrective product attempt; defect B0-1-evidence-outside-check-scope observed at CHECK round 1, closed by re-gather, no recurrence, 0 product fixes).
 - Next step seed: boundary planner call selects next step from baseline gaps per issue (#99 gated reader live proof, #100 gated COPY live proof, #101 pre-submission rc=2 poisoning narrowing) — no next step opened by executor.
 - Disposition: open · Resume: boundary planner call (driver routes); a fresh executor child opens the next step per incremental handover. Campaign Status remains running; Campaign outcome empty/pending; top-level Lessons learned remains pending (campaign not closed).
@@ -125,7 +125,7 @@ B0-1-evidence-outside-check-scope | N=1/r=1/n=1 observed CHECK round 1 | fixes a
 
 #### Git state
 
-status path: /home/alex/sources/pginline-worktrees/issues-99-101/.pdca/status/issues-99-101.md — created this cycle · untracked (durable on disk, not committed) · branch work/0.1.13-issues-99-101 at HEAD dd4ea91258ee0a3d95d16d556f41d89310ed86c2 · product diff vs H: empty · commit in B0: none before CHECK acceptance (auto policy applies only to accepted scopes) · push: none
+status path: /home/alex/sources/pginline-worktrees/issues-99-101/.pdca/status/issues-99-101.md — created this cycle · tracked · committed locally (accepted B0 scope): e6088631c44981d0b0618229d8ee6e8c777e6ff0 + follow-up amendment recording this tip · branch work/0.1.13-issues-99-101 based on H dd4ea91258ee0a3d95d16d556f41d89310ed86c2 · product diff vs H: empty (only this status file differs) · push: none (local only, unpushed)
 
 #### Progress log
 
