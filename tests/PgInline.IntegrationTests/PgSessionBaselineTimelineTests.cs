@@ -314,4 +314,113 @@ public sealed class PgSessionBaselineTimelineTests(EngineFixture fixture, ITestO
             }
         }
     }
+
+    // S2-fix evidence marker: same export route as the S1 observer and
+    // the PR102 gated markers (console/log + timeline evidence file).
+    private void EvidenceMarker(string line)
+    {
+        output.WriteLine(line);
+        Console.WriteLine(line);
+        var timelinePath = Environment.GetEnvironmentVariable("ISSUE98_BASELINE_TIMELINE_FILE");
+        if (string.IsNullOrWhiteSpace(timelinePath))
+            timelinePath = Path.Combine(AppContext.BaseDirectory, "baseline-timeline.txt");
+        try
+        {
+            File.AppendAllText(timelinePath, line + "\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort evidence export: never fail the scenario on IO.
+        }
+    }
+
+    // S2-fix (server-side A/B evidence): B completes while A executes,
+    // then — before A completes — B reads pg_stat_activity for A's
+    // backend pid and must observe it active in pg_sleep. This is
+    // server-side proof of backend statement overlap, not only
+    // client-task completion order (the S1 caveat).
+    [Fact]
+    public async Task TwoSessions_ServerActivityProvesBackendOverlap()
+    {
+        RequireGate();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = timeout.Token;
+        var sw = Stopwatch.StartNew();
+
+        await using var a = Db.OpenSession();
+        await using var b = Db.OpenSession();
+
+        var pidA = (await a.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
+        var pidB = (await b.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
+        Assert.NotEqual(pidA, pidB);
+        EvidenceMarker($"ISSUE98-SERVERAB {sw.ElapsedMilliseconds}ms {DateTimeOffset.UtcNow:O} PIDS pidA={pidA} pidB={pidB}");
+
+        var aTask = a.QueryAsync("SELECT pg_sleep(5)", token);
+        EvidenceMarker($"ISSUE98-SERVERAB {sw.ElapsedMilliseconds}ms {DateTimeOffset.UtcNow:O} A_SUBMITTED inflight={!aTask.IsCompleted}");
+        await Task.Delay(500, token);
+        var aCompletedBeforeB = aTask.IsCompleted;
+
+        var bValue = (await b.QueryAsync("SELECT 1", token)).Get<int>(0, 0);
+        EvidenceMarker($"ISSUE98-SERVERAB {sw.ElapsedMilliseconds}ms {DateTimeOffset.UtcNow:O} B_COMPLETED pidB={pidB} value={bValue} a_completed={aTask.IsCompleted}");
+
+        // Snapshot A's backend from B's session while A is in flight.
+        var snapshot = await b.QueryAsync(
+            $"SELECT pid, state, query FROM pg_stat_activity WHERE pid = {pidA}", token);
+        _ = Assert.Single(snapshot.Rows);
+        var snapPid = snapshot.Get<int>(0, 0);
+        var state = snapshot.Get<string>(0, 1);
+        var query = snapshot.Get<string>(0, 2);
+        var aInflightAtSnapshot = !aTask.IsCompleted;
+        EvidenceMarker($"ISSUE98-SERVERAB {sw.ElapsedMilliseconds}ms {DateTimeOffset.UtcNow:O} SNAPSHOT pidA={pidA} pidB={pidB} snap_pid={snapPid} state={state} a_inflight={aInflightAtSnapshot} query={query}");
+
+        Assert.False(aCompletedBeforeB, "A completed before B was submitted; overlap not exercised");
+        Assert.Equal(1, bValue);
+        Assert.Equal(pidA, snapPid);
+        Assert.Equal("active", state);
+        Assert.Contains("pg_sleep", query);
+        Assert.True(aInflightAtSnapshot, "A completed before the pg_stat_activity snapshot was taken");
+
+        var aResult = await aTask;
+        EvidenceMarker($"ISSUE98-SERVERAB {sw.ElapsedMilliseconds}ms {DateTimeOffset.UtcNow:O} A_COMPLETED_AFTER_SNAPSHOT result_present={!ReferenceEquals(aResult, null)}");
+        Assert.NotNull(aResult);
+    }
+
+    // S2-fix (intervalstyle discriminating observation): in one gated
+    // session, record the effective intervalstyle and the raw interval
+    // text BEFORE any session SET, then typed-read the same value.
+    // A final phase changes only intervalstyle (session SET) and records
+    // that the raw text follows the GUC while typed decode keeps its
+    // ISO-only contract. Markers are emitted before the typed read so a
+    // failure still preserves the discriminating observation.
+    [Fact]
+    public async Task GatedSession_IntervalStyleAndTypedRead()
+    {
+        RequireGate();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = timeout.Token;
+
+        await using var session = Db.OpenSession();
+
+        var style = (await session.QueryAsync("SHOW intervalstyle", token)).Get<string>(0, 0);
+        var raw = (await session.QueryAsync(
+            "SELECT (INTERVAL 'P2M3DT4.000005S')::text", token)).Get<string>(0, 0);
+        EvidenceMarker($"ISSUE98-INTERVALSTYLE INITIAL style={style} raw={raw}");
+
+        Assert.Equal("iso_8601", style);
+        var typed = (await session.QueryAsync(
+            "SELECT INTERVAL 'P2M3DT4.000005S'", token)).Get<PgInterval>(0, 0);
+        Assert.Equal(new PgInterval(2, 3, 4_000_005), typed);
+        EvidenceMarker($"ISSUE98-INTERVALSTYLE INITIAL_TYPED_READ_OK typed={typed}");
+
+        _ = await session.QueryAsync("SET intervalstyle = 'postgres'", token);
+        var styleAfterSet = (await session.QueryAsync("SHOW intervalstyle", token)).Get<string>(0, 0);
+        var rawAfterSet = (await session.QueryAsync(
+            "SELECT (INTERVAL 'P2M3DT4.000005S')::text", token)).Get<string>(0, 0);
+        EvidenceMarker($"ISSUE98-INTERVALSTYLE AFTER_SET style={styleAfterSet} raw={rawAfterSet}");
+        Assert.Equal("postgres", styleAfterSet);
+        Assert.NotEqual(raw, rawAfterSet);
+
+        var postgresText = await session.QueryAsync("SELECT INTERVAL 'P2M3DT4.000005S'", token);
+        Assert.Throws<FormatException>(() => postgresText.Get<PgInterval>(0, 0));
+    }
 }
