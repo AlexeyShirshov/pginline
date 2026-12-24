@@ -1231,12 +1231,19 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
         free(program);
         return -1;
     }
+    /* Session defaults must match the embedded --single startup (see
+     * open_engine below): the typed interval decoder accepts only
+     * ISO-8601 interval text, which PostgreSQL returns only under
+     * intervalstyle=iso_8601; the stock default (postgres) made every
+     * gated typed interval read fail. This sets the child postmaster's
+     * startup default only; a later per-session SET still overrides. */
     char *args[] = {
         program, "-D", (char *)data_dir, "-k", spawn_sock_dir,
         "-c", "listen_addresses=",
         "-c", "max_connections=8",
         "-c", "shared_memory_type=mmap",
         "-c", "dynamic_shared_memory_type=mmap",
+        "-c", "intervalstyle=iso_8601",
         NULL
     };
     /* #98 S2 attempt 3: the child postmaster must resolve the SAME
