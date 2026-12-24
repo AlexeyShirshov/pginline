@@ -9,6 +9,7 @@ internal static partial class Program
 {
     private static async Task Main(string[] args)
     {
+        TraceHostMode("process-entry");
         Require(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64,
             "Expected actual Windows x64 runtime.");
         bool packaged = Environment.GetEnvironmentVariable("PGINLINE_EXPECT_PACKAGED") == "1";
@@ -78,6 +79,8 @@ internal static partial class Program
                 Require(pguser == "managed-host-user",
                     $"Native engine modified host environment (PGUSER='{pguser}').");
                 uint modeNow = GetErrorMode();
+                if (modeNow != errorMode)
+                    Console.WriteLine($"HOSTMODE-TRACE phase=monitor-mismatch mode=0x{modeNow:x8} expected=0x{errorMode:x8} pid={Environment.ProcessId}");
                 Require(modeNow == errorMode,
                     $"Native engine modified host error mode (mode=0x{modeNow:x}, expected=0x{errorMode:x}).");
                 Interlocked.Increment(ref observations);
@@ -88,7 +91,9 @@ internal static partial class Program
         string identity;
         try
         {
+            TraceHostMode("before-first-open");
             using var db = PgInline.Open(data);
+            TraceHostMode("after-first-open");
             Require(db.Scalar<int>("SELECT pg_backend_pid()") == Environment.ProcessId, "Backend is not in the CLR process.");
             Require(db.Scalar<int>("SELECT current_setting('server_version_num')::int") == 170005, "Wrong PostgreSQL version.");
             identity = db.Scalar<string>("SELECT system_identifier::text FROM pg_control_system()");
@@ -145,6 +150,7 @@ internal static partial class Program
             Expect<InvalidOperationException>(() => PgInline.Open(data + "-second"));
             Require(!Directory.Exists(data + "-second"), "Second engine attempt changed filesystem.");
             Console.WriteLine("PASS: windows-dll-managed-regressions");
+            TraceHostMode("after-managed-regressions");
         }
         finally
         {
@@ -154,9 +160,11 @@ internal static partial class Program
         Require(observations > 1 && held.ReadByte() == 'H', "Host file resource not usable after engine shutdown.");
         string? pguserAfter = Environment.GetEnvironmentVariable("PGUSER");
         uint modeAfter = GetErrorMode();
+        TraceHostMode("after-disposal");
         Require(Directory.GetCurrentDirectory() == host && modeAfter == errorMode &&
             pguserAfter == "managed-host-user",
             $"Host state changed after disposal (PGUSER='{pguserAfter}', mode=0x{modeAfter:x}, expected mode=0x{errorMode:x}).");
+        TraceHostMode("before-sequential-lifetimes");
         string sequential = data + "-sequential-" + mode;
         try
         {
@@ -173,6 +181,7 @@ internal static partial class Program
             if (Directory.Exists(sequential)) Directory.Delete(sequential, true);
         }
         Console.WriteLine("PASS: windows-dll-sequential-lifetimes");
+        TraceHostMode("after-sequential-lifetimes");
         // pr-102 corrective (n=2/3): a gated attempt on Windows must be
         // rejected at startup with no fallback to the default backend.
         // The gated lifetime can never become active here (the spawn
@@ -181,6 +190,7 @@ internal static partial class Program
         // through public entries on Windows. This runs last: a failed
         // startup poisons the process lifetime by design.
         {
+            TraceHostMode("before-gated-attempt");
             string gatedData = data + "-gated-attempt";
             Environment.SetEnvironmentVariable("PGINLINE_SPAWN_CHILD_PROTOTYPE", "1");
             try
@@ -206,6 +216,7 @@ internal static partial class Program
                 Environment.SetEnvironmentVariable("PGINLINE_SPAWN_CHILD_PROTOTYPE", null);
             }
         }
+        TraceHostMode("after-gated-attempt");
         Console.WriteLine("SYSTEM_ID=" + identity);
         Console.WriteLine(writing ? "PASS: windows-dll-in-process-bootstrap" : "PASS: windows-dll-persisted-reopen");
         Console.WriteLine("PASS: windows-dll-managed-host-isolation");
@@ -258,6 +269,14 @@ internal static partial class Program
             }
             Console.WriteLine("PASS: windows-dll-crash-wal-recovery");
         }
+    }
+
+    // Diagnostic trace (issue #98 S2-fix n=2/3): read-only GetErrorMode
+    // sampling for host-isolation attribution. Never sets/restores mode.
+    private static void TraceHostMode(string phase)
+    {
+        Console.WriteLine($"HOSTMODE-TRACE phase={phase} mode=0x{GetErrorMode():x8} pid={Environment.ProcessId}");
+        Console.Out.Flush();
     }
 
     private static void Expect<T>(Action action) where T : Exception
