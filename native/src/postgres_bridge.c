@@ -10,6 +10,7 @@
 #include "host_isolation.h"
 #ifdef _WIN32
 #include "win_engine_loader.h"
+#include <windows.h>
 #endif
 #include "cancel.h"
 #include <errno.h>
@@ -1148,10 +1149,22 @@ static int spawn_prototype_enabled(void)
 {
 #if defined(__linux__) && !defined(_WIN32)
     const char *value = spawn_host_getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+    return value && !strcmp(value, "1");
+#elif defined(_WIN32)
+    /* Read the REAL Win32 process environment, not the CRT environ copy:
+     * the managed host sets variables via SetEnvironmentVariableW, which
+     * updates the process env block but not this DLL's CRT snapshot (the
+     * mingw CRT environ is initialized at load). A CRT getenv here missed
+     * in-process gate changes and opened embedded instead of refusing
+     * (pr-102 corrective n=3/3, windows-port run 51519087337). */
+    char value[8];
+    DWORD got = GetEnvironmentVariableA("PGINLINE_SPAWN_CHILD_PROTOTYPE",
+                                        value, (DWORD)sizeof(value));
+    return got == 1 && value[0] == '1';
 #else
     const char *value = getenv("PGINLINE_SPAWN_CHILD_PROTOTYPE");
-#endif
     return value && !strcmp(value, "1");
+#endif
 }
 
 static int spawn_child_stop(char *err, size_t err_size);
