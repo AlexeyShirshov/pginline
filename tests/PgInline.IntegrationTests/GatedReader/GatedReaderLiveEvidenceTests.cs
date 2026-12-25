@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using Xunit;
@@ -741,6 +742,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         Assert.True(setupFree, $"advisory key {key} must be free at setup (stale holder?)");
         Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "setup probe unlock must report true");
         var lockHeld = false;
+        var streamingPid = 0;
         PgRowReader? reader = null;
         try
         {
@@ -759,7 +761,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             Assert.Equal(1, reader.Get<int>(0));
             Assert.Equal(LagExpectedPayload, reader.Get<string>(1));
 
-            var streamingPid = await QueryBackendPidAsync(evidence, FirstRowMarker, token);
+            streamingPid = await QueryBackendPidAsync(evidence, FirstRowMarker, token);
             Assert.True(
                 streamingPid > 0 && streamingPid != observerPid,
                 $"observer pid {observerPid} must differ from streaming backend pid {streamingPid}");
@@ -770,6 +772,32 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedCount(evidence, AdvisoryLockWaitCountSql(FirstRowMarker), token),
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
+            var lockWitnessWait = await ObservedWaitInfo(evidence, FirstRowMarker, token)();
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS lock-witness streamingPid={streamingPid} wait={lockWitnessWait} (lock still held)");
+            if (OperatingSystem.IsLinux())
+            {
+                // Shutdown witness (fix rounds 42-46): the exec'd postmaster
+                // must itself run with SIGCHLD unblocked (child mask reset
+                // pre-exec); the session backend (supplemental) forked from
+                // that postmaster and inherits its mask lineage.
+                var statusLines = await File.ReadAllLinesAsync($"/proc/{streamingPid}/status", token);
+                var sigBlkLine = statusLines
+                    .FirstOrDefault(l => l.StartsWith("SigBlk:", StringComparison.Ordinal));
+                Assert.True(sigBlkLine is not null, $"SigBlk line must exist for backend pid {streamingPid}");
+                var sigBlk = Convert.ToUInt64(sigBlkLine!.Split(':')[1].Trim(), 16);
+                Assert.True((sigBlk & (1UL << 16)) == 0, $"SIGCHLD (bit 16) must be clear in backend SigBlk ({sigBlkLine.Trim()})");
+                Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS sigblk pid={streamingPid} {sigBlkLine.Trim()} SIGCHLD-bit16=clear");
+                var ppidLine = statusLines
+                    .FirstOrDefault(l => l.StartsWith("PPid:", StringComparison.Ordinal));
+                Assert.True(ppidLine is not null, $"PPid line must exist for backend pid {streamingPid}");
+                var postmasterPid = int.Parse(ppidLine!.Split(':')[1].Trim());
+                var postmasterSigBlkLine = (await File.ReadAllLinesAsync($"/proc/{postmasterPid}/status", token))
+                    .FirstOrDefault(l => l.StartsWith("SigBlk:", StringComparison.Ordinal));
+                Assert.True(postmasterSigBlkLine is not null, $"SigBlk line must exist for postmaster pid {postmasterPid}");
+                var postmasterSigBlk = Convert.ToUInt64(postmasterSigBlkLine!.Split(':')[1].Trim(), 16);
+                Assert.True((postmasterSigBlk & (1UL << 16)) == 0, $"SIGCHLD (bit 16) must be clear in postmaster SigBlk ({postmasterSigBlkLine.Trim()})");
+                Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS postmaster-sigblk backendPid={streamingPid} postmasterPid={postmasterPid} {postmasterSigBlkLine.Trim()} SIGCHLD-bit16=clear");
+            }
 
             var released = await ReleaseAdvisoryLockAsync(evidence, key, token);
             lockHeld = released == false && lockHeld;
@@ -788,6 +816,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             Assert.Equal(110, count);
             Assert.Equal(6105, sum);
             Assert.Equal("SELECT 110", reader.CommandTag);
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS drain complete count={count} sum={sum} tag={reader.CommandTag} payloadLen={LagExpectedPayload.Length}");
             Assert.False(await reader.NextResultAsync(token));
         }
         finally
@@ -813,6 +842,40 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         Assert.True(probeFree, "advisory key must be free after release+drain+unlock_all (try-lock probe)");
         Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "probe lock release must report true");
         Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: post-drain probe free+released");
+
+        if (OperatingSystem.IsLinux())
+        {
+            // Shutdown witness (bound): close the evidence session that owns
+            // observerPid, then observe that exact backend pid disappear.
+            // DisposeAsync is synchronous-checked: it completes only after
+            // the native OP_FREE_SESSION ack (PgSession.cs DisposeAsync ->
+            // ReleaseNative -> NativeMethods.Close + CheckStatus).
+            var disposeSw = Stopwatch.StartNew();
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS dispose-start sessionPid={observerPid}");
+            await evidence.DisposeAsync();
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS dispose-complete sessionPid={observerPid} elapsedMs={disposeSw.ElapsedMilliseconds}");
+            var procDir = $"/proc/{observerPid}";
+            var sw = Stopwatch.StartNew();
+            while (Directory.Exists(procDir) && sw.Elapsed < TimeSpan.FromSeconds(10))
+                await Task.Delay(50, token);
+            Assert.False(Directory.Exists(procDir), $"evidence-session backend pid {observerPid} must exit after its session close");
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS backend-exit sessionPid={observerPid} gone=true waitedMs={sw.ElapsedMilliseconds}");
+
+            // Managed completion witness: a fresh session on the same Db
+            // must open and answer after the bound backend exit above —
+            // managed disposal completed, not merely OS disappearance.
+            var afterSession = Db.OpenSession();
+            await AssertSessionBoundAsync(afterSession, token, "after evidence-session close (managed completion witness)");
+            var afterPid = (await afterSession.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
+            var afterResult = (await afterSession.QueryAsync("SELECT 42", token)).Get<int>(0, 0);
+            Assert.Equal(42, afterResult);
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS managed-witness oldSessionPid={observerPid} newSessionPid={afterPid} query42={afterResult}");
+            var reapRowCount = (await afterSession.QueryAsync($"SELECT count(*)::int FROM pg_stat_activity WHERE pid = {observerPid}", token)).Get<int>(0, 0);
+            Assert.Equal(0, reapRowCount);
+            Assert.NotEqual(observerPid, afterPid);
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS reap-witness oldSessionPid={observerPid} absentRows={reapRowCount} newSessionPid={afterPid} slotReusable=true");
+            await afterSession.DisposeAsync();
+        }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async first-row reader");
     }
@@ -868,6 +931,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedCount(evidence, AdvisoryLockWaitCountSql(FirstRowMarker), token),
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
+            var lockWitnessWait = await ObservedWaitInfo(evidence, FirstRowMarker, token)();
+            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS lock-witness streamingPid={streamingPid} wait={lockWitnessWait} (lock still held)");
 
             var released = await ReleaseAdvisoryLockAsync(evidence, key, token);
             lockHeld = released == false && lockHeld;
@@ -886,6 +951,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             Assert.Equal(110, count);
             Assert.Equal(6105, sum);
             Assert.Equal("SELECT 110", reader.CommandTag);
+            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: I99OBS drain complete count={count} sum={sum} tag={reader.CommandTag} payloadLen={LagExpectedPayload.Length}");
             Assert.False(await reader.NextResultAsync(token));
         }
         finally
@@ -1270,5 +1336,194 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async field-retention reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+    }
+}
+
+/// <summary>
+/// Round-48 in-run AF_UNIX calibration (engine-free, no EngineFixture):
+/// binds the I99-5 socket-accounting premise to the staged kernel by
+/// filling a paused-receiver AF_UNIX stream pair in this same CI testhost
+/// and comparing accepted payload against ss queues parsed exactly like
+/// the field-retention test (ss -x -a -p -n; Recv-Q/Send-Q columns).
+/// </summary>
+public sealed class AfUnixCalibrationTests(ITestOutputHelper output)
+{
+    private void Log(string message) => output.WriteLine(message);
+
+    private static (long RecvQ, long SendQ, string Line) SsRowForFd(string ssOutput, int fd)
+    {
+        foreach (var line in ssOutput.Split('\n'))
+        {
+            var tokens = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 4 || tokens[0] != "u_str")
+                continue;
+            if (!long.TryParse(tokens[2], out var recvQ) || !long.TryParse(tokens[3], out var sendQ))
+                continue;
+            if (line.Contains($"fd={fd})", StringComparison.Ordinal))
+                return (recvQ, sendQ, line.Trim());
+        }
+        Assert.Fail($"ss row for fd {fd} not found");
+        return default;
+    }
+
+    private static async Task<string> RunSsAsync(CancellationToken token)
+    {
+        using var proc = Process.Start(new ProcessStartInfo("ss", "-x -a -p -n")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        })!;
+        var stdout = await proc.StandardOutput.ReadToEndAsync(token);
+        await proc.WaitForExitAsync(token);
+        return stdout;
+    }
+
+    private static string SocketInode(Socket socket)
+    {
+        var fd = (int)socket.Handle;
+        var target = new FileInfo($"/proc/self/fd/{fd}").ResolveLinkTarget(true);
+        var raw = target!.ToString();
+        var open = raw.IndexOf('[');
+        var close = raw.IndexOf(']', open);
+        return raw[(open + 1)..close];
+    }
+
+    [Fact]
+    public async Task AfUnixStreamQueueCalibration_I99_5_Premise()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Skip("AF_UNIX calibration is Linux-only (staged-kernel accounting witness).");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var token = timeout.Token;
+        var path = Path.Combine(Path.GetTempPath(), $"i99cal-{Guid.NewGuid():N}.sock");
+        Socket? listener = null;
+        Socket? sender = null;
+        Socket? receiver = null;
+        try
+        {
+            listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            listener.Bind(new UnixDomainSocketEndPoint(path));
+            listener.Listen(1);
+            sender = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            var connectTask = sender.ConnectAsync(new UnixDomainSocketEndPoint(path), token);
+            receiver = await listener.AcceptAsync(token);
+            await connectTask;
+            // Receiver paused: it never reads until the drain stage below.
+            sender.Blocking = false;
+            var senderInode = SocketInode(sender);
+            var receiverInode = SocketInode(receiver);
+            var sndbuf = sender.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendBuffer);
+            Log($"I99OBS-CALIB stage0 sndbuf={sndbuf} senderInode={senderInode} receiverInode={receiverInode} (receiver paused)");
+            var chunk = new byte[65536];
+            Array.Fill(chunk, (byte)'y');
+            long accepted = 0;
+            while (true)
+            {
+                int sent;
+                try { sent = sender.Send(chunk, SocketFlags.None); }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.WouldBlock) { break; }
+                if (sent == 0) break;
+                accepted += sent;
+            }
+            var ss1 = await RunSsAsync(token);
+            var senderRow = SsRowForFd(ss1, (int)sender.Handle);
+            var receiverRow = SsRowForFd(ss1, (int)receiver.Handle);
+            Log($"I99OBS-CALIB filled accepted={accepted} senderRow recvQ={senderRow.RecvQ} sendQ={senderRow.SendQ} receiverRow recvQ={receiverRow.RecvQ} sendQ={receiverRow.SendQ}");
+            Assert.True(receiverRow.RecvQ == accepted, $"receiver Recv-Q ({receiverRow.RecvQ}) must equal accepted payload ({accepted}) at paused witness");
+            Assert.True(senderRow.SendQ + receiverRow.RecvQ >= accepted, $"queue sum ({senderRow.SendQ}+{receiverRow.RecvQ}) must cover accepted payload ({accepted})");
+            Log($"I99OBS-CALIB premise receiverRecvQ==accepted queueSum>=accepted holds: recvQ={receiverRow.RecvQ} sum={senderRow.SendQ + receiverRow.RecvQ} accepted={accepted}");
+
+            var drainWanted = (int)Math.Min(100_000, accepted);
+            var drain = new byte[drainWanted];
+            var drained = 0;
+            while (drained < drain.Length)
+            {
+                var n = receiver.Receive(drain, drained, drain.Length - drained, SocketFlags.None);
+                if (n == 0) break;
+                drained += n;
+            }
+            var ss2 = await RunSsAsync(token);
+            var receiverRow2 = SsRowForFd(ss2, (int)receiver.Handle);
+            Log($"I99OBS-CALIB drained={drained} receiverRow2 recvQ={receiverRow2.RecvQ} sendQ={receiverRow2.SendQ}");
+            Assert.True(receiverRow2.RecvQ == accepted - drained, $"receiver Recv-Q after drain ({receiverRow2.RecvQ}) must equal accepted-drained ({accepted - drained})");
+            Log("I99OBS-CALIB drain-consistent recvQ2==accepted-drained holds");
+        }
+        finally
+        {
+            sender?.Dispose();
+            receiver?.Dispose();
+            listener?.Dispose();
+            try { File.Delete(path); } catch (IOException) { }
+        }
+    }
+}
+
+/// <summary>
+/// Round-49 postmaster wait/reap witness. Own serialized collection
+/// (DisableParallelization, same precedent as ReopenSameDirTests: never
+/// parallel with the Engine collection, whose fixture holds one active
+/// engine for the whole testhost), own gated lifetime on its own data
+/// directory. Records the exec'd postmaster pid (backend PPid), asserts
+/// its SIGCHLD bit clear while alive, disposes the engine (awaited), and
+/// polls the exact postmaster pid's disappearance — a PID-bound
+/// wait/reap receipt after a comparable live-child shutdown.
+/// </summary>
+[CollectionDefinition("PostmasterReap", DisableParallelization = true)]
+public sealed class PostmasterReapCollection;
+
+[Collection("PostmasterReap")]
+public sealed class PostmasterReapTests(ITestOutputHelper output)
+{
+    private void Log(string message) => output.WriteLine(message);
+
+    [Fact]
+    public async Task GatedLifetimeDispose_ReapsPostmaster_I99_Witness()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Skip("Postmaster reap witness is Linux-only (gated spawn transport).");
+        var gate = Environment.GetEnvironmentVariable("PGINLINE_SPAWN_CHILD_PROTOTYPE");
+        if (!string.Equals(gate, "1", StringComparison.Ordinal))
+            Assert.Skip("PGINLINE_SPAWN_CHILD_PROTOTYPE=1 required (gated Linux child transport).");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = timeout.Token;
+        var dataDirectory = Path.Combine(Path.GetTempPath(), "pginline-integration-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dataDirectory);
+        global::PgInline.PgInline? engine = null;
+        try
+        {
+            engine = global::PgInline.PgInline.Open(dataDirectory);
+            var backendPid = engine.Scalar<int>("SELECT pg_backend_pid()");
+            var statusLines = await File.ReadAllLinesAsync($"/proc/{backendPid}/status", token);
+            var ppidLine = statusLines.FirstOrDefault(l => l.StartsWith("PPid:", StringComparison.Ordinal));
+            Assert.True(ppidLine is not null, $"PPid line must exist for backend pid {backendPid}");
+            var postmasterPid = int.Parse(ppidLine!.Split(':')[1].Trim());
+            Assert.True(postmasterPid > 0 && postmasterPid != backendPid && Directory.Exists($"/proc/{postmasterPid}"),
+                $"postmaster pid {postmasterPid} must be alive via backend {backendPid} PPid");
+            var pmSigBlkLine = (await File.ReadAllLinesAsync($"/proc/{postmasterPid}/status", token))
+                .FirstOrDefault(l => l.StartsWith("SigBlk:", StringComparison.Ordinal));
+            Assert.True(pmSigBlkLine is not null, $"SigBlk line must exist for postmaster pid {postmasterPid}");
+            var pmSigBlk = Convert.ToUInt64(pmSigBlkLine!.Split(':')[1].Trim(), 16);
+            Assert.True((pmSigBlk & (1UL << 16)) == 0, $"SIGCHLD (bit 16) must be clear in postmaster SigBlk ({pmSigBlkLine.Trim()})");
+            Log($"I99OBS postmaster-sigblk-direct backendPid={backendPid} postmasterPid={postmasterPid} {pmSigBlkLine.Trim()} SIGCHLD-bit16=clear");
+            var sw = Stopwatch.StartNew();
+            Log($"I99OBS postmaster-dispose-start postmasterPid={postmasterPid} backendPid={backendPid}");
+            await engine.DisposeAsync();
+            Log($"I99OBS postmaster-dispose-complete postmasterPid={postmasterPid} elapsedMs={sw.ElapsedMilliseconds}");
+            engine = null;
+            var procDir = $"/proc/{postmasterPid}";
+            while (Directory.Exists(procDir) && sw.Elapsed < TimeSpan.FromSeconds(30))
+                await Task.Delay(50, token);
+            Assert.False(Directory.Exists(procDir), $"postmaster pid {postmasterPid} must be reaped after dispose");
+            Log($"I99OBS postmaster-reap pid={postmasterPid} gone=true waitedMs={sw.ElapsedMilliseconds}");
+        }
+        finally
+        {
+            if (engine is not null)
+            {
+                try { await engine.DisposeAsync(); } catch (Exception) { }
+            }
+            try { Directory.Delete(dataDirectory, recursive: true); } catch (IOException) { }
+        }
     }
 }
