@@ -6,7 +6,7 @@ using Xunit;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// Issue #99, S6 evidence-only round (corrective round 7): live
+/// Issue #99, S6 evidence-only round (corrective round 8): live
 /// discriminating scenarios for the three findings left unverified by
 /// the whole-goal CHECK (<c>i99-live-first-row-order</c> I99-2,
 /// <c>i99-live-lag-retention</c> I99-4, <c>i99-live-field-retention</c>
@@ -28,15 +28,17 @@ namespace PgInline.IntegrationTests;
 /// assert Client/ClientWrite and never fall back to 'active' alone;
 /// actual (type,event) pairs are captured into failure diagnostics.
 ///
-/// Discriminators (round 4; I99-2 kept from round 3):
-/// - I99-2 (causal advisory-lock gate): the observer holds an exclusive
-///   advisory lock taken BEFORE the streaming query starts; rows &gt;1
-///   must first acquire the shared advisory lock. The consumer receives
-///   row 1, then (program order) the observer must see the marker
-///   backend blocked with wait_event_type='Lock' AND
-///   wait_event='advisory' acquiring row 2's lock. Row 1 delivered
-///   while row 2 is provably not yet producible excludes consumption
-///   of an already-assembled response. Cleanup order is deliberate:
+/// Discriminators (round 9; I99-4/I99-5 kept from rounds 5-8):
+/// - I99-2 (causal advisory-lock gate, flush-forcing segment): the
+///   observer holds an exclusive advisory lock taken BEFORE the
+///   streaming query starts. Branch 1 (rows 1-100, NO lock call)
+///   produces ≈100 KiB — far above PostgreSQL's ~8 KiB-class pq output
+///   buffer — so flushes necessarily occur before branch 2 (rows
+///   101-110, each first acquiring the shared lock) can block the
+///   backend. The consumer receives COMPLETE row 1, then (program
+///   order) the observer must see the marker backend blocked with
+///   wait_event_type='Lock' AND wait_event='advisory' on the branch-2
+///   gate. Cleanup order is deliberate:
 ///   observer lock released BEFORE reader teardown (teardown waits for
 ///   drain and would deadlock behind the lock), then
 ///   pg_advisory_unlock_all() on the reader session (per-row shared
@@ -48,11 +50,11 @@ namespace PgInline.IntegrationTests;
 ///   sequence position across ≥2 samples while paused (production
 ///   halted by backpressure at a bounded high-water position), then
 ///   exact resumed drain (sequence final == N). Comparative assert:
-///   halted positions at ~8 MiB vs ~32 MiB differ by at most the
+///   halted positions at ~32 MiB vs ~64 MiB differ by at most the
 ///   enumerated inventory bound B (ring 256 KiB + IO chunk 64 KiB +
 ///   drain chunk 64 KiB + channel 512 KiB + current-row staging +
 ///   pending-writer allowance + kernel sockets wmem_max+rmem_max from
-///   /proc; asserted B &lt; 8,388,608). Any hidden accumulator would
+///   /proc; asserted B &lt; 33,554,432). Any hidden accumulator would
 ///   keep production advancing or scale the halted position with
 ///   result size. Residual: sequence evaluation-order assumption is
 ///   documented in the design note (no ORDER BY; verified live by
@@ -101,20 +103,31 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     // (and session disposal releases session locks as a backstop).
     private const long AdvisoryLockKey = 991002;
 
-    private const string FirstRowMarker = "I99FIRSTROW";
-    // Row 1 has no lock acquisition (lateral subquery WHERE i > 1);
-    // each later row first blocks on pg_advisory_lock_shared while the
-    // observer holds the exclusive lock. No ORDER BY: a sort node would
-    // consume all input before emitting row 1 and defeat the gate.
+    private const string FirstRowMarker = "I99FIRSTROW2";
+    // Round-9 shape (CI attempt-1 diagnosis + recheck8): v7 lateral form
+    // hung in InitializeAsync (operation cancelled after 2m); v8 UNION
+    // ALL single-row branch 1 still risks the row sitting unflushed in
+    // PostgreSQL's pq output buffer while branch 2 blocks — producing
+    // a row is not sending its complete DataRow. Branch 1 therefore
+    // emits 100 complete rows x 1024-byte payload (~100 KiB ≫ pq
+    // buffer), forcing flushes long before branch 2's first lock
+    // attempt can block the backend. No ORDER BY (sort materializes).
     private const string FirstRowLockSql =
-        "SELECT i AS n FROM generate_series(1, 10) AS i " +
-        "LEFT JOIN LATERAL (SELECT pg_advisory_lock_shared(991002) AS lk WHERE i > 1) s ON true " +
-        "/*I99FIRSTROW*/";
+        "SELECT n, payload FROM (" +
+        "SELECT i AS n, repeat('0123456789abcdef', 64) AS payload FROM generate_series(1, 100) AS i " +
+        "UNION ALL " +
+        "SELECT i, repeat('0123456789abcdef', 64) FROM generate_series(101, 110) AS i " +
+        "WHERE pg_advisory_lock_shared(991002) IS NOT NULL) s " +
+        "/*I99FIRSTROW2*/";
 
     private const string LagMarker = "I99LAG";
     private const int LagPayloadBytesPerRow = 1024;
-    private const int LagSmallRows = 8_192;   // 8,388,608 payload bytes (~8 MiB)
-    private const int LagLargeRows = 32_768;  // 33,554,432 payload bytes (~32 MiB)
+    // Round 8 sizing (CI attempt-1 diagnosis): CI runners expose
+    // wmem_max=rmem_max=4MiB, so the v5 ~8MiB smallest result could not
+    // satisfy B < smallest. Sizes raised to ~32MiB + ~64MiB; B asserted
+    // below the smallest (33,554,432) from actual /proc-read ceilings.
+    private const int LagSmallRows = 32_768;  // 33,554,432 payload bytes (~32 MiB)
+    private const int LagLargeRows = 65_536;  // 67,108,864 payload bytes (~64 MiB)
     private static readonly string LagExpectedPayload =
         string.Concat(Enumerable.Repeat("0123456789abcdef", 64));
 
@@ -246,15 +259,16 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     private static async Task TakeExclusiveAdvisoryLockAsync(PgSession observer, CancellationToken token) =>
         _ = await observer.QueryAsync($"SELECT pg_advisory_lock({AdvisoryLockKey})", token);
 
-    private static async Task ReleaseAdvisoryLockAsync(PgSession observer, CancellationToken token)
+    private static async Task<bool> ReleaseAdvisoryLockAsync(PgSession observer, CancellationToken token)
     {
         try
         {
-            _ = await observer.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token);
+            return (await observer.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
         }
         catch (Exception)
         {
             // Session disposal releases session advisory locks as a backstop.
+            return false;
         }
     }
 
@@ -364,7 +378,9 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             var inodes = new HashSet<long>();
             foreach (var fdPath in Directory.EnumerateFiles($"/proc/{backendPid}/fd"))
             {
-                var target = File.ResolveLinkTarget(fdPath, returnFinalTarget: false)?.ToString() ?? "";
+                // LinkTarget returns raw "socket:[inode]" text (ResolveLinkTarget
+            // yields null for pseudo-targets — the empty-inode-set bug seen in CI).
+            var target = new FileInfo(fdPath).LinkTarget ?? "";
                 if (target.StartsWith("socket:[") && target.EndsWith(']')
                     && long.TryParse(target[8..^1], out var inode))
                 {
@@ -441,7 +457,9 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         var inodes = new HashSet<long>();
         foreach (var fdPath in Directory.EnumerateFiles($"/proc/{pid}/fd"))
         {
-            var target = File.ResolveLinkTarget(fdPath, returnFinalTarget: false)?.ToString() ?? "";
+            // LinkTarget returns raw "socket:[inode]" text (ResolveLinkTarget
+            // yields null for pseudo-targets — the empty-inode-set bug seen in CI).
+            var target = new FileInfo(fdPath).LinkTarget ?? "";
             if (target.StartsWith("socket:[") && target.EndsWith(']')
                 && long.TryParse(target[8..^1], out var inode))
             {
@@ -513,8 +531,10 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     }
 
     // Identifies the UNIQUE exact connected pair between the streaming
-    // backend (pid from pg_stat_activity) and this testhost process
-    // (owner of the PgInline client sockets). Matching paths (v7):
+    // backend (pid from pg_stat_activity) and its client endpoint
+    // (spawn-child-side owner per CI attempt-1 ss evidence; the
+    // testhost main fd table does not contain worker-thread sockets).
+    // Matching paths (v8, via child endpoint):
     // - "reciprocal-exact": backend row inode Sb whose peer == Sc AND
     //   client row inode Sc whose peer == Sb (all four parsed).
     // - "peer-field-exact" (fallback ONLY): exact endpoint identities
@@ -549,57 +569,59 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         }
 
         var rows = ParseSsUnixRows(ssText);
+        var byInode = new Dictionary<long, SsUnixRow>();
+        foreach (var row in rows)
+        {
+            if (row.Inode is long ino && !byInode.ContainsKey(ino))
+                byInode[ino] = row;
+        }
         var backendRows = rows.Where(r => r.Pid == backendPid).ToList();
-        var clientRows = rows.Where(r => r.Pid == selfPid).ToList();
+
+        // Round-8 topology (CI attempt-1 evidence): the backend socket's
+        // peer endpoint is owned by the spawn-child-side endpoint
+        // process, NOT the testhost main fd table (clientInodes from
+        // /proc/self/fd misses worker-thread sockets; ss attributes
+        // the peer row to the child-side owner pid). Identification is
+        // therefore by peer inode, not by self-pid rows: backend row
+        // (pid=backendPid, inode Sb) -> peer Sc -> ss row for Sc
+        // (owner = child pid) whose peer must point back at Sb.
         var exactPairs = new List<(SsUnixRow Backend, SsUnixRow Client, long Sb, long Sc, string Path)>();
-        var setOnlyCandidates = 0;
         foreach (var backendRow in backendRows)
         {
-            foreach (var clientRow in clientRows)
-            {
-                var reciprocalExact = backendRow.PeerInode is long bp && clientRow.Inode is long ci && bp == ci
-                    && clientRow.PeerInode is long cp && backendRow.Inode is long bi && cp == bi;
-                if (reciprocalExact)
-                {
-                    exactPairs.Add((backendRow, clientRow, backendRow.Inode!.Value, clientRow.Inode!.Value, "reciprocal-exact"));
-                    continue;
-                }
-                // Peer-field-exact: identities taken from the peer fields
-                // themselves and proven against fd sets + parsed locals.
-                var peerFieldExact = backendRow.PeerInode is long bp2 && clientInodes.Contains(bp2)
-                    && clientRow.PeerInode is long cp2 && backendInodes.Contains(cp2)
-                    && (clientRow.Inode is null || clientRow.Inode == bp2)
-                    && (backendRow.Inode is null || backendRow.Inode == cp2);
-                if (peerFieldExact)
-                {
-                    exactPairs.Add((backendRow, clientRow, clientRow.PeerInode!.Value, backendRow.PeerInode!.Value, "peer-field-exact"));
-                    continue;
-                }
-                var setOnly = backendRow.PeerInode is long bp3 && clientInodes.Contains(bp3)
-                    && clientRow.PeerInode is long cp3 && backendInodes.Contains(cp3);
-                if (setOnly)
-                    ++setOnlyCandidates;
-            }
+            if (backendRow.PeerInode is not long peerInode)
+                continue;
+            if (!byInode.TryGetValue(peerInode, out var clientRow))
+                continue;
+            var reciprocal = backendRow.Inode is long bi && clientRow.PeerInode == bi
+                && (clientRow.Inode is null || clientRow.Inode == peerInode);
+            var peerFieldExact = clientRow.PeerInode is long cp && backendInodes.Contains(cp)
+                && (clientRow.Inode is null || clientRow.Inode == peerInode)
+                && (backendRow.Inode is null || backendRow.Inode == cp);
+            string? path = reciprocal ? "reciprocal-exact-via-child"
+                : peerFieldExact ? "peer-field-exact-via-child" : null;
+            if (path is null)
+                continue;
+            var sb = backendRow.Inode ?? clientRow.PeerInode!.Value;
+            exactPairs.Add((backendRow, clientRow, sb, peerInode, path));
         }
 
         Log($"{scenario}: pair search backendPid={backendPid} selfPid={selfPid} " +
             $"backendInodes=[{string.Join(",", backendInodes.Order())}] clientInodes=[{string.Join(",", clientInodes.Order())}] " +
-            $"backendRows={backendRows.Count} clientRows={clientRows.Count} exactPairs={exactPairs.Count} setOnlyCandidates={setOnlyCandidates}");
+            $"backendRows={backendRows.Count} exactPairs={exactPairs.Count}");
         foreach (var row in backendRows)
-            Log($"{scenario}: backend candidate recvQ={row.RecvQ} sendQ={row.SendQ} inode={row.Inode} peer={row.PeerInode} :: {row.Line}");
-        foreach (var row in clientRows)
-            Log($"{scenario}: client candidate recvQ={row.RecvQ} sendQ={row.SendQ} inode={row.Inode} peer={row.PeerInode} :: {row.Line}");
+            Log($"{scenario}: backend candidate recvQ={row.RecvQ} sendQ={row.SendQ} inode={row.Inode} peer={row.PeerInode} pid={row.Pid} :: {row.Line}");
+        foreach (var pair in exactPairs)
+            Log($"{scenario}: pair candidate path={pair.Path} Sb={pair.Sb} Sc={pair.Sc} clientOwnerPid={pair.Client.Pid} :: clientRow recvQ={pair.Client.RecvQ} sendQ={pair.Client.SendQ} inode={pair.Client.Inode} peer={pair.Client.PeerInode} :: {pair.Client.Line}");
 
         Assert.True(
             exactPairs.Count == 1,
             $"{scenario}: expected exactly one exact connected pair, found {exactPairs.Count} " +
-            $"(setOnlyCandidates={setOnlyCandidates} earn no credit; backendPid={backendPid} selfPid={selfPid}); " +
-            "candidates listed in test output above");
-        var pair = exactPairs[0];
-        Log($"{scenario}: connected pair path={pair.Path} Sb={pair.Sb} Sc={pair.Sc} " +
-            $"backendRow=[inode={pair.Backend.Inode} peer={pair.Backend.PeerInode} sendQ={pair.Backend.SendQ}] :: {pair.Backend.Line} " +
-            $"clientRow=[inode={pair.Client.Inode} peer={pair.Client.PeerInode} recvQ={pair.Client.RecvQ}] :: {pair.Client.Line}");
-        return (pair.Sb, pair.Sc, pair.Backend.SendQ, pair.Client.RecvQ, pair.Path);
+            $"(backendPid={backendPid} selfPid={selfPid}); candidates listed in test output above");
+        var selectedPair = exactPairs[0];
+        Log($"{scenario}: connected pair path={selectedPair.Path} Sb={selectedPair.Sb} Sc={selectedPair.Sc} clientOwnerPid={selectedPair.Client.Pid} " +
+            $"backendRow=[inode={selectedPair.Backend.Inode} peer={selectedPair.Backend.PeerInode} sendQ={selectedPair.Backend.SendQ} pid={selectedPair.Backend.Pid}] :: {selectedPair.Backend.Line} " +
+            $"clientRow=[inode={selectedPair.Client.Inode} peer={selectedPair.Client.PeerInode} recvQ={selectedPair.Client.RecvQ} pid={selectedPair.Client.Pid}] :: {selectedPair.Client.Line}");
+        return (selectedPair.Sb, selectedPair.Sc, selectedPair.Backend.SendQ, selectedPair.Client.RecvQ, selectedPair.Path);
     }
 
     // Production-position high-water: while paused, require a
@@ -679,6 +701,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         await using var evidence = Db.OpenSession();
         await AssertSessionBoundAsync(evidence, token, "evidence session before PgInline first-row reader");
 
+        var observerPid = (await evidence.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
         var lockHeld = false;
         PgRowReader? reader = null;
         try
@@ -686,11 +709,23 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             await TakeExclusiveAdvisoryLockAsync(evidence, token);
             lockHeld = true;
 
-            reader = await Db.OpenReaderAsync(FirstRowLockSql, token);
-            Assert.Equal(1, reader.FieldCount);
+            // Phase guards (round 8): short WaitAsync deadlines on
+            // open/first-read so a hang fails in seconds, never burns
+            // the whole test budget or wedges the shared lifetime;
+            // the finally below still releases the lock first.
+            reader = await Db.OpenReaderAsync(FirstRowLockSql, token)
+                .WaitAsync(TimeSpan.FromSeconds(30), token);
+            Assert.Equal(2, reader.FieldCount);
 
-            Assert.True(await reader.ReadAsync(token));
+            Assert.True(await reader.ReadAsync(token).WaitAsync(TimeSpan.FromSeconds(30), token));
             Assert.Equal(1, reader.Get<int>(0));
+            Assert.Equal(LagExpectedPayload, reader.Get<string>(1));
+
+            var streamingPid = await QueryBackendPidAsync(evidence, FirstRowMarker, token);
+            Assert.True(
+                streamingPid > 0 && streamingPid != observerPid,
+                $"observer pid {observerPid} must differ from streaming backend pid {streamingPid}");
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: observerPid={observerPid} streamingPid={streamingPid} row1 held");
 
             await WaitForBackendConditionAsync(
                 nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2),
@@ -698,8 +733,13 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
 
-            await ReleaseAdvisoryLockAsync(evidence, token);
-            lockHeld = false;
+            var released = await ReleaseAdvisoryLockAsync(evidence, token);
+            lockHeld = released == false && lockHeld;
+            Assert.True(released, "observer advisory unlock must report true");
+            var reacquired = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
+            Assert.True(reacquired, "exclusive lock must be free immediately after release (try-lock probe)");
+            _ = await evidence.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token);
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true, try-lock reacquired+released)");
 
             var count = 1;
             long sum = 1;
@@ -707,11 +747,12 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             {
                 ++count;
                 Assert.Equal(count, reader.Get<int>(0));
+                Assert.Equal(LagExpectedPayload, reader.Get<string>(1));
                 sum += count;
             }
-            Assert.Equal(10, count);
-            Assert.Equal(55, sum);
-            Assert.Equal("SELECT 10", reader.CommandTag);
+            Assert.Equal(110, count);
+            Assert.Equal(6105, sum);
+            Assert.Equal("SELECT 110", reader.CommandTag);
             Assert.False(await reader.NextResultAsync(token));
         }
         finally
@@ -741,6 +782,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         await using var evidence = Db.OpenSession();
         await AssertSessionBoundAsync(evidence, token, "evidence session before PgSession first-row reader");
 
+        var observerPid = (await evidence.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
         var lockHeld = false;
         PgRowReader? reader = null;
         try
@@ -748,11 +790,23 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             await TakeExclusiveAdvisoryLockAsync(evidence, token);
             lockHeld = true;
 
-            reader = await session.OpenReaderAsync(FirstRowLockSql, token);
-            Assert.Equal(1, reader.FieldCount);
+            // Phase guards (round 8): short WaitAsync deadlines on
+            // open/first-read so a hang fails in seconds, never burns
+            // the whole test budget or wedges the shared lifetime;
+            // the finally below still releases the lock first.
+            reader = await session.OpenReaderAsync(FirstRowLockSql, token)
+                .WaitAsync(TimeSpan.FromSeconds(30), token);
+            Assert.Equal(2, reader.FieldCount);
 
-            Assert.True(await reader.ReadAsync(token));
+            Assert.True(await reader.ReadAsync(token).WaitAsync(TimeSpan.FromSeconds(30), token));
             Assert.Equal(1, reader.Get<int>(0));
+            Assert.Equal(LagExpectedPayload, reader.Get<string>(1));
+
+            var streamingPid = await QueryBackendPidAsync(evidence, FirstRowMarker, token);
+            Assert.True(
+                streamingPid > 0 && streamingPid != observerPid,
+                $"observer pid {observerPid} must differ from streaming backend pid {streamingPid}");
+            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: observerPid={observerPid} streamingPid={streamingPid} row1 held");
 
             await WaitForBackendConditionAsync(
                 nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2),
@@ -760,8 +814,13 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
 
-            await ReleaseAdvisoryLockAsync(evidence, token);
-            lockHeld = false;
+            var released = await ReleaseAdvisoryLockAsync(evidence, token);
+            lockHeld = released == false && lockHeld;
+            Assert.True(released, "observer advisory unlock must report true");
+            var reacquired = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
+            Assert.True(reacquired, "exclusive lock must be free immediately after release (try-lock probe)");
+            _ = await evidence.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token);
+            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true, try-lock reacquired+released)");
 
             var count = 1;
             long sum = 1;
@@ -769,11 +828,12 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             {
                 ++count;
                 Assert.Equal(count, reader.Get<int>(0));
+                Assert.Equal(LagExpectedPayload, reader.Get<string>(1));
                 sum += count;
             }
-            Assert.Equal(10, count);
-            Assert.Equal(55, sum);
-            Assert.Equal("SELECT 10", reader.CommandTag);
+            Assert.Equal(110, count);
+            Assert.Equal(6105, sum);
+            Assert.Equal("SELECT 110", reader.CommandTag);
             Assert.False(await reader.NextResultAsync(token));
         }
         finally
