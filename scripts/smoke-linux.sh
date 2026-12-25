@@ -122,9 +122,8 @@ run_pgdiag_gdb() {
         return 1
     fi
     if ! command -v gdb >/dev/null; then
-        echo "PGDIAG-GDB-MISSING gdb not found; running uninstrumented (milestones only)"
-        "$@"
-        return $?
+        echo "PGDIAG-GDB-MISSING-FATAL gdb not found in diagnostic mode; refusing uninstrumented fallback run" >&2
+        return 125
     fi
     local sup="${log_file}.supervisor.py"
     cat > "$sup" <<'PGDIAG_PY_EOF'
@@ -444,6 +443,8 @@ PGDIAG_PY_EOF
 
 if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
     echo "PGDIAG-GDB-BEGIN diag-abort-trace direct-apphost"
+    export PGINLINE_DIAG_ABORT_TRACE=1
+    echo "PGDIAG-ENV-CONFIRMED value=${PGINLINE_DIAG_ABORT_TRACE:-unset}"
     echo "PGDIAG-GDB-DIRECT-APPHOST coverlet-dropped=proven-unknown-option trx=result-trx"
     dotnet build "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release
     apphost="$root/tests/PgInline.IntegrationTests/bin/linux/Release/net11.0/PgInline.IntegrationTests"
@@ -466,7 +467,7 @@ if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
         exit 1
     fi
     if [[ $gdb_rc -eq 125 ]]; then
-        echo "PGDIAG-SUPERVISOR-UNCLEAN-WRAPPER supervisor-exit=125 wrapper-exit=1" >&2
+        echo "PGDIAG-DIAG-FAILURE rc=125 wrapper-exit=1 (source marker above: PGDIAG-GDB-MISSING-FATAL or PGDIAG-SUPERVISOR-UNCLEAN)" >&2
         exit 1
     fi
     if [[ $gdb_rc -ne 0 ]]; then

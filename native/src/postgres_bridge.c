@@ -51,13 +51,42 @@
 static int pgdiag_enabled = 0;
 static pthread_once_t pgdiag_once = PTHREAD_ONCE_INIT;
 
+/* The engine link wraps getenv for archive objects (--wrap=getenv,
+ * host_isolation.c private environment list): a plain getenv here
+ * would read ONLY that private list and miss the process env — the
+ * round-22 CI break (run 51767403529: gate never fired). Mirror
+ * spawn_host_getenv (defined below): weak __real_getenv resolves to
+ * the real libc call in the wrapped link; unwrapped links fall back
+ * to plain getenv. */
+extern char *__real_getenv(const char *name) __attribute__((weak));
+
+static const char *pgdiag_host_getenv(const char *name)
+{
+    return __real_getenv ? __real_getenv(name) : getenv(name);
+}
+
 static void pgdiag_read_env(void)
 {
-    const char *v = getenv("PGINLINE_DIAG_ABORT_TRACE");
+    const char *v = pgdiag_host_getenv("PGINLINE_DIAG_ABORT_TRACE");
     pgdiag_enabled = (v && strcmp(v, "1") == 0) ? 1 : 0;
-    if (pgdiag_enabled) {
-        const char msg[] = "PGDIAG-INIT milestones-enabled\n";
-        (void)!write(2, msg, sizeof(msg) - 1);
+    if (v) {
+        /* Env present: gate decision is observable in the log. Truly
+         * unset (v==NULL) stays silent, preserving zero-change normal
+         * runs; script-side PGDIAG-ENV-CONFIRMED localizes a lost-env
+         * break by its presence next to a missing INIT. */
+        char buf[192];
+        int len = snprintf(buf, sizeof(buf), "PGDIAG-INIT pid=%ld gate=%s env=%s\n",
+                           (long)getpid(), pgdiag_enabled ? "on" : "off", v);
+        if (len > 0) {
+            if (len >= (int)sizeof(buf))
+                len = (int)sizeof(buf) - 1;
+            ssize_t off = 0;
+            while (off < len) {
+                ssize_t w = write(2, buf + off, (size_t)(len - off));
+                if (w <= 0) break;
+                off += w;
+            }
+        }
     }
 }
 
