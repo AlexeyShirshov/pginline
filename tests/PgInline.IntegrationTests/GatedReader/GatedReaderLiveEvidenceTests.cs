@@ -6,7 +6,7 @@ using Xunit;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// Issue #99, S6 evidence-only round (corrective round 11): live
+/// Issue #99, S6 evidence-only round (corrective round 12): live
 /// discriminating scenarios for the three findings left unverified by
 /// the whole-goal CHECK (<c>i99-live-first-row-order</c> I99-2,
 /// <c>i99-live-lag-retention</c> I99-4, <c>i99-live-field-retention</c>
@@ -97,6 +97,29 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     // DISTINCT buffer from the native drain chunk — counted separately
     // in v7 (double-counting vs drain chunk is safe/conservative).
     private const long CallbackHeldChunkBytes = 64L * 1024;
+
+    // DIAGNOSTIC (round 12, revert after diagnosis): shutdown-milestone
+    // tracing for the deterministic testhost abort after green suites.
+    // Static ctor prints at load; ProcessExit/UnhandledException handlers
+    // print at shutdown with ss start/kill counters. Console-only.
+    private static int s_ssStarts;
+    private static int s_ssKills;
+
+    static GatedReaderLiveEvidenceTests()
+    {
+        Console.WriteLine($"S12-MILESTONE static-ctor pid={Environment.ProcessId} utc={DateTimeOffset.UtcNow:O}");
+        Console.Out.Flush();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            Console.WriteLine($"S12-MILESTONE process-exit begin ssStarts={Volatile.Read(ref s_ssStarts)} ssKills={Volatile.Read(ref s_ssKills)} utc={DateTimeOffset.UtcNow:O}");
+            Console.Out.Flush();
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            Console.WriteLine($"S12-MILESTONE unhandled terminating={e.IsTerminating} ex={e.ExceptionObject}");
+            Console.Out.Flush();
+        };
+    }
 
     // Fixed advisory-lock key for the I99-2 causal gate. Sequential
     // one-lifetime tests reuse it; every take is paired with a release
@@ -421,10 +444,11 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             proc = Process.Start(startInfo);
             if (proc is null)
                 return null;
+            Interlocked.Increment(ref s_ssStarts);
             var text = proc.StandardOutput.ReadToEnd();
             if (!proc.WaitForExit(5000))
             {
-                try { proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { Interlocked.Increment(ref s_ssKills); proc.Kill(entireProcessTree: false); } catch (Exception) { }
                 try { proc.WaitForExit(2000); } catch (Exception) { }
                 return null;
             }
@@ -457,7 +481,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             // with this file's Process usage; kill-if-running + wait).
             if (proc is not null)
             {
-                try { if (!proc.HasExited) proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { if (!proc.HasExited) Interlocked.Increment(ref s_ssKills); proc.Kill(entireProcessTree: false); } catch (Exception) { }
                 try { proc.WaitForExit(2000); } catch (Exception) { }
                 proc.Dispose();
             }
@@ -501,10 +525,11 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             proc = Process.Start(startInfo);
             if (proc is null)
                 return null;
+            Interlocked.Increment(ref s_ssStarts);
             var text = proc.StandardOutput.ReadToEnd();
             if (!proc.WaitForExit(5000))
             {
-                try { proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { Interlocked.Increment(ref s_ssKills); proc.Kill(entireProcessTree: false); } catch (Exception) { }
                 try { proc.WaitForExit(2000); } catch (Exception) { }
                 return null;
             }
@@ -519,7 +544,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             // Round 11: kill-if-running + wait + dispose on every path.
             if (proc is not null)
             {
-                try { if (!proc.HasExited) proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { if (!proc.HasExited) Interlocked.Increment(ref s_ssKills); proc.Kill(entireProcessTree: false); } catch (Exception) { }
                 try { proc.WaitForExit(2000); } catch (Exception) { }
                 proc.Dispose();
             }
@@ -815,6 +840,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: post-drain probe free+released");
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async first-row reader");
+        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
     }
 
     [Fact]
@@ -914,6 +940,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async first-row reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
     }
 
     // ---- i99-live-lag-retention (I99-4): production-position high-water ----
@@ -1044,6 +1071,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async lag reader");
+        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
     }
 
     [Fact]
@@ -1100,6 +1128,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async lag reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
     }
 
     // ---- i99-live-field-retention (I99-5): same-field byte position ----
@@ -1249,6 +1278,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             evidence, token);
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async field-retention reader");
+        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
     }
 
     [Fact]
@@ -1270,5 +1300,6 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async field-retention reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
+        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
     }
 }
