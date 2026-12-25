@@ -41,14 +41,7 @@ public sealed class EngineFixture : IDisposable
 
     public void Dispose()
     {
-        // DIAGNOSTIC (round 14, revert after diagnosis): shutdown-phase
-        // markers localizing the deterministic testhost abort after
-        // green suites (fixture dispose vs post-fixture runtime exit).
-        Console.WriteLine("S14-FIXTURE-BEFORE-DISPOSE");
-        Console.Out.Flush();
         Db.Dispose();
-        Console.WriteLine("S14-FIXTURE-AFTER-DB-DISPOSE");
-        Console.Out.Flush();
         try
         {
             Directory.Delete(DataDirectory, recursive: true);
@@ -60,8 +53,6 @@ public sealed class EngineFixture : IDisposable
         catch (UnauthorizedAccessException)
         {
         }
-        Console.WriteLine("S14-FIXTURE-AFTER-DISPOSE");
-        Console.Out.Flush();
     }
 }
 
