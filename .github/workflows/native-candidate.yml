@@ -105,15 +105,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace binutils
       # DIAGNOSTIC (S6 round 22, REVERT after capture with bridge/script
-      # diagnostic commit): diagnostic runs need gdb for stack capture;
-      # hosted runners do not ship it (run 51767403529 fell back silently).
-      - name: Install gdb for diagnostic capture
+      # diagnostic commit): diagnostic runs need strace for sender
+      # capture (kill-family syscall trace); hosted runners may not
+      # ship it, so install loudly in gated mode (no silent fallback).
+      - name: Install strace for diagnostic capture
         if: env.PGINLINE_DIAG_ABORT_TRACE == '1'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gdb
-          gdb --version | head -n 1
-          echo "PGDIAG-GDB-INSTALLED"
+          sudo apt-get install -y -qq strace
+          strace -V | head -n 1
+          echo "PGDIAG-STRACE-INSTALLED"
       - name: Verify the native build and all smoke tests
         shell: bash
         run: |

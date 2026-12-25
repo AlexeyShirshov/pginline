@@ -121,7 +121,12 @@ run_pgdiag_gdb() {
         echo "PGDIAG-SUPERVISOR-MISSING python3 not found; refusing fallback"
         return 1
     fi
-    if ! command -v gdb >/dev/null; then
+    if [[ "${PGDIAG_RUNNER:-strace}" == "strace" ]]; then
+        if ! command -v strace >/dev/null; then
+            echo "PGDIAG-STRACE-MISSING-FATAL strace not found in diagnostic mode; refusing uninstrumented fallback run" >&2
+            return 125
+        fi
+    elif ! command -v gdb >/dev/null; then
         echo "PGDIAG-GDB-MISSING-FATAL gdb not found in diagnostic mode; refusing uninstrumented fallback run" >&2
         return 125
     fi
@@ -326,10 +331,20 @@ def signal_cleanup(records, gdb_pid, timed_out):
     return signaled, skipped, survivors
 
 
-def outcome_from_log(log_file, gdb_status, timed_out):
+def outcome_from_log(log_file, gdb_status, timed_out, runner="gdb"):
     if timed_out:
         print("PGDIAG-GDB-INFERIOR=timeout", flush=True)
         return 1
+    if runner == "strace":
+        # strace exit status mirrors the traced apphost (0 normal,
+        # N exit code, 128+signal on signal death; verified locally).
+        print("PGDIAG-STRACE-INFERIOR-STATUS=strace-exit=%s" % gdb_status, flush=True)
+        if gdb_status == 0:
+            print("PGDIAG-STRACE-INFERIOR=exited-normally", flush=True)
+            return 0
+        print("PGDIAG-STRACE-INFERIOR=strace-exit=%s" % gdb_status, flush=True)
+        code = gdb_status if gdb_status > 0 else 1
+        return code if code < 124 else 1
     try:
         text = open(log_file, encoding="utf-8", errors="replace").read()
     except OSError:
@@ -404,10 +419,22 @@ def main(argv):
         fh.write(GDB_COMMANDS)
     records = {}
     timed_out = False
+    runner = os.environ.get("PGDIAG_RUNNER", "gdb")
+    strace_log = log_file + ".strace.log"
     with open(log_file, "wb") as log_fh:
-        proc = subprocess.Popen(["gdb", "-batch", "-nx", "-x", gdb_cmds, "--args"] + cmd,
-                                stdout=log_fh, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+        if runner == "strace":
+            proc = subprocess.Popen(
+                ["strace", "-f", "-e",
+                 "trace=execve,kill,tgkill,tkill,rt_sigqueueinfo,rt_tgsigqueueinfo",
+                 "-tt", "-yyyy", "-o", strace_log] + cmd,
+                stdout=log_fh, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            print("PGDIAG-STRACE-SPAWNED pid=%d trace-log=%s" % (proc.pid, strace_log),
+                  flush=True)
+        else:
+            proc = subprocess.Popen(["gdb", "-batch", "-nx", "-x", gdb_cmds, "--args"] + cmd,
+                                    stdout=log_fh, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
         gdb_pid = proc.pid
         deadline = time.monotonic() + timeout_secs
         while True:
@@ -438,9 +465,9 @@ def main(argv):
         except subprocess.TimeoutExpired:
             proc.kill()
             gdb_status = proc.wait(timeout=30)
-    print("PGDIAG-GDB-END gdb-exit=%s timeout=%d" % (gdb_status, 1 if timed_out else 0),
-          flush=True)
-    code = outcome_from_log(log_file, gdb_status, timed_out)
+    print("PGDIAG-GDB-END gdb-exit=%s timeout=%d runner=%s"
+          % (gdb_status, 1 if timed_out else 0, runner), flush=True)
+    code = outcome_from_log(log_file, gdb_status, timed_out, runner)
     if survivors:
         print("PGDIAG-SUPERVISOR-UNCLEAN-WRAPPER survivors=%s supervisor-exit=125"
               % survivors, flush=True)
@@ -459,7 +486,7 @@ PGDIAG_PY_EOF
 # PGDIAG-GDB-BLOCK-END
 
 if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
-    echo "PGDIAG-GDB-BEGIN diag-abort-trace direct-apphost"
+    echo "PGDIAG-STRACE-BEGIN diag-abort-trace direct-apphost runner=strace"
     export PGINLINE_DIAG_ABORT_TRACE=1
     echo "PGDIAG-ENV-CONFIRMED value=${PGINLINE_DIAG_ABORT_TRACE:-unset}"
     echo "PGDIAG-GDB-DIRECT-APPHOST coverlet-dropped=proven-unknown-option trx=result-trx"
@@ -471,7 +498,7 @@ if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
     fi
     # DIAGNOSTIC (round 29): build the sender-side LD_PRELOAD shim and
     # preload it ONLY into the diagnostic invocation environment below
-    # (gdb + inferior inherit it; shim logs SIGRTMIN-family sends).
+    # (runner + inferior inherit it; shim logs SIGRTMIN-family sends).
     shim_so="$fixture/pgdiag_shim.so"
     if ! cc -shared -fPIC -O2 -o "$shim_so" "$root/native/diag/pgdiag_tgkill_shim.c" -ldl; then
         echo "PGDIAG-SHIM-BUILD-FAIL cc failed building tgkill shim" >&2
@@ -479,30 +506,56 @@ if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
     fi
     echo "PGDIAG-SHIM-BUILT path=$shim_so"
     set +e
-    LD_PRELOAD="$shim_so" PGINLINE_SPAWN_CHILD_PROTOTYPE=1 ISSUE98_BASELINE_TIMELINE_FILE="$fixture/issue98-baseline-timeline.log" \
+    PGDIAG_RUNNER=strace LD_PRELOAD="$shim_so" PGINLINE_SPAWN_CHILD_PROTOTYPE=1 ISSUE98_BASELINE_TIMELINE_FILE="$fixture/issue98-baseline-timeline.log" \
         run_pgdiag_gdb "$fixture/pgdiag-gdb.log" \
         "$apphost" -result-trx PgInline.IntegrationTests.trx
     gdb_rc=$?
     set -e
-    inferior_pid=$(grep -oE "New process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$" || true)
+    strace_log="$fixture/pgdiag-gdb.log.strace.log"
+    if [[ -f "$strace_log" ]]; then
+        strace_lines=$(wc -l < "$strace_log")
+        echo "PGDIAG-STRACE-LINES total=$strace_lines path=$strace_log"
+        cp "$strace_log" "$fixture/pgdiag-strace-full.log"
+        echo "PGDIAG-STRACE-RETAINED path=$fixture/pgdiag-strace-full.log lines=$strace_lines"
+        anchor_pid=$(grep -oE "PGDIAG-SPAWN-SIGINT-SENT pid=[0-9]+ tid=[0-9]+ a=[0-9]+" "$fixture/pgdiag-gdb.log" | tail -n 1 | grep -oE "a=[0-9]+$" | cut -d= -f2 || true)
+        echo "PGDIAG-STRACE-LOG-BEGIN lines=$strace_lines anchor-pid=${anchor_pid:-none}"
+        if [[ -n "${anchor_pid:-}" ]] && grep -q "kill($anchor_pid, SIGINT)" "$strace_log"; then
+            echo "PGDIAG-STRACE-ANCHOR pid=$anchor_pid"
+            grep -B5 -A50 "kill($anchor_pid, SIGINT)" "$strace_log" | head -n 80
+            echo "PGDIAG-STRACE-ANCHOR-END"
+        elif [[ "$strace_lines" -gt 200000 ]]; then
+            echo "PGDIAG-STRACE-ANCHOR-MISSING pid=${anchor_pid:-none} showing-tail=200000"
+            tail -n 200000 "$strace_log"
+        else
+            cat "$strace_log"
+        fi
+        echo "PGDIAG-STRACE-LOG-END"
+    else
+        echo "PGDIAG-STRACE-LOG-MISSING path=$strace_log" >&2
+        exit 1
+    fi
+    inferior_pid=$(grep -m1 " execve(" "$strace_log" | awk '{print $1}' || true)
+    if [[ -z "$inferior_pid" ]]; then
+        inferior_pid=$(grep -oE "New process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$" || true)
+    fi
     if [[ -z "$inferior_pid" ]]; then
         inferior_pid=$(grep -oE "\* 1 +process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+" || true)
     fi
     init_pid=$(grep -oE "PGDIAG-INIT pid=[0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$" || true)
     if [[ -n "$inferior_pid" && "$inferior_pid" == "$init_pid" ]]; then
-        echo "PGDIAG-GDB-INFERIOR-MATCH pid=$inferior_pid"
+        echo "PGDIAG-STRACE-INFERIOR-MATCH pid=$inferior_pid"
     else
-        echo "PGDIAG-GDB-INFERIOR-MISMATCH inferior=${inferior_pid:-none} init=${init_pid:-none}" >&2
+        echo "PGDIAG-STRACE-INFERIOR-MISMATCH inferior=${inferior_pid:-none} init=${init_pid:-none}" >&2
         exit 1
     fi
     if [[ $gdb_rc -eq 125 ]]; then
-        echo "PGDIAG-DIAG-FAILURE rc=125 wrapper-exit=1 (source marker above: PGDIAG-GDB-MISSING-FATAL or PGDIAG-SUPERVISOR-UNCLEAN)" >&2
+        echo "PGDIAG-DIAG-FAILURE rc=125 wrapper-exit=1 (source marker above: PGDIAG-STRACE-MISSING-FATAL, PGDIAG-GDB-MISSING-FATAL or PGDIAG-SUPERVISOR-UNCLEAN)" >&2
         exit 1
     fi
     if [[ $gdb_rc -ne 0 ]]; then
         exit "$gdb_rc"
     fi
-    echo "PGDIAG-GDB-NONDIED inferior-exit=0"
+    echo "PGDIAG-STRACE-NONDIED inferior-exit=0"
 else
 PGINLINE_SPAWN_CHILD_PROTOTYPE=1 ISSUE98_BASELINE_TIMELINE_FILE="$fixture/issue98-baseline-timeline.log" \
     dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release \
