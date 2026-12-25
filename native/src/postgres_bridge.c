@@ -2480,7 +2480,7 @@ static int32_t submit_gated_stream(struct request req)
  * never a fallback to the default backend. */
 static int32_t submit_gated_stream(struct request req)
 {
-    return fail(req.out, PGINLINE_INVALID_STATE,
+    return fail(req.out, PGINLINE_INVALID_ARGUMENT,
         "Spawn-child gated lifetime: streaming/COPY transport is not available in the S4 foundation step; refusing to fall back to the default backend");
 }
 #endif /* __linux__ */
@@ -2722,7 +2722,7 @@ static int32_t exchange_request(pginline_session_handle session_handle,
         /* Unreachable while the gated branch above stands; kept as
          * the serialized worker route for completeness. */
         if (writer || copy_mode)
-            rc = fail(out, PGINLINE_INVALID_STATE,
+            rc = fail(out, PGINLINE_INVALID_ARGUMENT,
                 "Spawn-child gated lifetime: streaming/COPY transport is not available in the S4 foundation step; refusing to fall back to the default backend");
         else {
             struct request req = {.op = OP_EXCHANGE, .session_handle = session_handle,
