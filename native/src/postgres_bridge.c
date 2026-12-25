@@ -2185,6 +2185,30 @@ static int release_bridge_resources(void)
 static void *worker_main(void *unused)
 {
     (void)unused;
+#if defined(__linux__) && !defined(_WIN32)
+    /* Block SIGCHLD for this bridge-owned thread's lifetime: child-exit
+     * delivery while spawn_wait_ms sleeps in nanosleep reaches the .NET
+     * runtime's static POSIX handler, which self-aborts the process
+     * (strace-proven on both Linux arches; deterministic aborts in runs
+     * 51756316294/51805666793). Reaping is by waitpid polling, never by
+     * that handler; the fork child clears the inherited mask before
+     * exec (spawn_child_start). Mask failure is an invariant break
+     * (cf. worker_thread.h abort conventions): fail closed instead of
+     * running unmasked. Linux-only: the spawn poller exists only here
+     * (gated spawn transport is __linux__-gated; sigemptyset/sigaddset
+     * are unavailable on macOS builds of this file). */
+    {
+        sigset_t mask;
+        int saved_errno = errno;
+        int mask_rc;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        mask_rc = pthread_sigmask(SIG_BLOCK, &mask, NULL);
+        errno = saved_errno;
+        if (mask_rc)
+            abort();
+    }
+#endif
     pginline_mutex_lock(&work_lock);
     for (;;) {
         while (!pending) pginline_cond_wait(&work_changed, &work_lock);
