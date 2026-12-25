@@ -336,7 +336,21 @@ def outcome_from_log(log_file, gdb_status, timed_out):
         text = ""
     lines = [ln for ln in text.splitlines() if "terminated with signal" in ln]
     if lines:
+        print("PGDIAG-GDB-INFERIOR-STATUS=%s" % lines[-1], flush=True)
         print("PGDIAG-GDB-INFERIOR=%s" % lines[-1], flush=True)
+        return 1
+    # Catch-signal mode: gdb may exit via a later script error before
+    # printing the termination line (observed arm64 cap2). A fired
+    # SIGABRT catchpoint with captured frames is equivalent evidence.
+    if "received signal SIGABRT" in text or (
+        "Catchpoint 1 (signal SIGABRT)" in text and re.search(r"\n#0 ", text)
+    ):
+        print("PGDIAG-GDB-INFERIOR-STATUS=catchpoint-SIGABRT-bt-captured", flush=True)
+        print("PGDIAG-GDB-INFERIOR=catchpoint-SIGABRT-bt-captured", flush=True)
+        return 1
+    if "received signal SIGSEGV" in text or "terminated with signal SIGSEGV" in text:
+        print("PGDIAG-GDB-INFERIOR-STATUS=catchpoint-SIGSEGV", flush=True)
+        print("PGDIAG-GDB-INFERIOR=catchpoint-SIGSEGV", flush=True)
         return 1
     if "exited normally" in text:
         print("PGDIAG-GDB-INFERIOR=exited-normally", flush=True)
@@ -353,6 +367,10 @@ def outcome_from_log(log_file, gdb_status, timed_out):
 
 
 GDB_COMMANDS = """set pagination off
+set print thread-events off
+handle SIG32 nostop noprint pass
+handle SIG33 nostop noprint pass
+handle SIG34 nostop noprint pass
 info inferiors
 catch signal SIGABRT
 commands
@@ -371,7 +389,6 @@ info inferiors
 signal SIGSEGV
 end
 run
-info inferiors
 """
 
 def main(argv):
@@ -458,8 +475,11 @@ if [[ "${PGINLINE_DIAG_ABORT_TRACE:-}" == "1" ]]; then
         "$apphost" -result-trx PgInline.IntegrationTests.trx
     gdb_rc=$?
     set -e
-    inferior_pid=$(grep -oE "New process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$")
-    init_pid=$(grep -oE "PGDIAG-INIT pid=[0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$")
+    inferior_pid=$(grep -oE "New process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$" || true)
+    if [[ -z "$inferior_pid" ]]; then
+        inferior_pid=$(grep -oE "\* 1 +process [0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+" || true)
+    fi
+    init_pid=$(grep -oE "PGDIAG-INIT pid=[0-9]+" "$fixture/pgdiag-gdb.log" | head -n 1 | grep -oE "[0-9]+$" || true)
     if [[ -n "$inferior_pid" && "$inferior_pid" == "$init_pid" ]]; then
         echo "PGDIAG-GDB-INFERIOR-MATCH pid=$inferior_pid"
     else
