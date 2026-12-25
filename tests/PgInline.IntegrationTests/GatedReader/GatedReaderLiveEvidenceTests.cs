@@ -6,7 +6,7 @@ using Xunit;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// Issue #99, S6 evidence-only round (corrective round 8): live
+/// Issue #99, S6 evidence-only round (corrective round 10): live
 /// discriminating scenarios for the three findings left unverified by
 /// the whole-goal CHECK (<c>i99-live-first-row-order</c> I99-2,
 /// <c>i99-live-lag-retention</c> I99-4, <c>i99-live-field-retention</c>
@@ -101,7 +101,11 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     // Fixed advisory-lock key for the I99-2 causal gate. Sequential
     // one-lifetime tests reuse it; every take is paired with a release
     // (and session disposal releases session locks as a backstop).
-    private const long AdvisoryLockKey = 991002;
+    // Distinct key per I99-2 variant (round 10): sequential tests share
+    // one engine lifetime, so a fixed key could collide with a stale
+    // holder from the other variant; setup free-checks prove freedom.
+    private const long AdvisoryLockKeyPgInline = 991002;
+    private const long AdvisoryLockKeyPgSession = 991003;
 
     private const string FirstRowMarker = "I99FIRSTROW2";
     // Round-9 shape (CI attempt-1 diagnosis + recheck8): v7 lateral form
@@ -112,12 +116,12 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     // emits 100 complete rows x 1024-byte payload (~100 KiB ≫ pq
     // buffer), forcing flushes long before branch 2's first lock
     // attempt can block the backend. No ORDER BY (sort materializes).
-    private const string FirstRowLockSql =
+    private static string FirstRowLockSql(long key) =>
         "SELECT n, payload FROM (" +
         "SELECT i AS n, repeat('0123456789abcdef', 64) AS payload FROM generate_series(1, 100) AS i " +
         "UNION ALL " +
-        "SELECT i, repeat('0123456789abcdef', 64) FROM generate_series(101, 110) AS i " +
-        "WHERE pg_advisory_lock_shared(991002) IS NOT NULL) s " +
+        $"SELECT i, repeat('0123456789abcdef', 64) FROM generate_series(101, 110) AS i " +
+        $"WHERE pg_advisory_lock_shared({key}) IS NOT NULL) s " +
         "/*I99FIRSTROW2*/";
 
     private const string LagMarker = "I99LAG";
@@ -256,14 +260,14 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     private static Func<Task<string>> ObservedWaitInfo(PgSession observer, string marker, CancellationToken token) =>
         async () => (await observer.QueryAsync(WaitInfoSql(marker), token)).Get<string>(0, 0);
 
-    private static async Task TakeExclusiveAdvisoryLockAsync(PgSession observer, CancellationToken token) =>
-        _ = await observer.QueryAsync($"SELECT pg_advisory_lock({AdvisoryLockKey})", token);
+    private static async Task TakeExclusiveAdvisoryLockAsync(PgSession observer, long key, CancellationToken token) =>
+        _ = await observer.QueryAsync($"SELECT pg_advisory_lock({key})", token);
 
-    private static async Task<bool> ReleaseAdvisoryLockAsync(PgSession observer, CancellationToken token)
+    private static async Task<bool> ReleaseAdvisoryLockAsync(PgSession observer, long key, CancellationToken token)
     {
         try
         {
-            return (await observer.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
+            return (await observer.QueryAsync($"SELECT pg_advisory_unlock({key})", token)).Get<bool>(0, 0);
         }
         catch (Exception)
         {
@@ -702,18 +706,26 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         await AssertSessionBoundAsync(evidence, token, "evidence session before PgInline first-row reader");
 
         var observerPid = (await evidence.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
+        const long key = AdvisoryLockKeyPgInline;
+        // Setup guard (round 10): key must be provably free before we
+        // take it — a stale holder (prior test/variant) would otherwise
+        // block pg_advisory_lock below forever. Probe session is the
+        // holder-to-be itself; its try-lock is released immediately.
+        var setupFree = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({key})", token)).Get<bool>(0, 0);
+        Assert.True(setupFree, $"advisory key {key} must be free at setup (stale holder?)");
+        Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "setup probe unlock must report true");
         var lockHeld = false;
         PgRowReader? reader = null;
         try
         {
-            await TakeExclusiveAdvisoryLockAsync(evidence, token);
+            await TakeExclusiveAdvisoryLockAsync(evidence, key, token);
             lockHeld = true;
 
             // Phase guards (round 8): short WaitAsync deadlines on
             // open/first-read so a hang fails in seconds, never burns
             // the whole test budget or wedges the shared lifetime;
             // the finally below still releases the lock first.
-            reader = await Db.OpenReaderAsync(FirstRowLockSql, token)
+            reader = await Db.OpenReaderAsync(FirstRowLockSql(key), token)
                 .WaitAsync(TimeSpan.FromSeconds(30), token);
             Assert.Equal(2, reader.FieldCount);
 
@@ -733,13 +745,10 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
 
-            var released = await ReleaseAdvisoryLockAsync(evidence, token);
+            var released = await ReleaseAdvisoryLockAsync(evidence, key, token);
             lockHeld = released == false && lockHeld;
             Assert.True(released, "observer advisory unlock must report true");
-            var reacquired = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
-            Assert.True(reacquired, "exclusive lock must be free immediately after release (try-lock probe)");
-            _ = await evidence.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token);
-            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true, try-lock reacquired+released)");
+            Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true; free-probe deferred to after drain+unlock_all)");
 
             var count = 1;
             long sum = 1;
@@ -758,7 +767,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         finally
         {
             if (lockHeld)
-                await ReleaseAdvisoryLockAsync(evidence, token);
+                await ReleaseAdvisoryLockAsync(evidence, key, token);
             if (reader is not null)
             {
                 try { await reader.DisposeAsync(); } catch (Exception) { }
@@ -766,6 +775,17 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             await UnlockAllAdvisoryLocksAsync(
                 async () => _ = await Db.QueryAsync("SELECT pg_advisory_unlock_all()", token));
         }
+
+        // Post-drain free probe (round 10): reader disposed and its
+        // session-level shared locks cleared above, so an exclusive
+        // try-lock on the observer (which itself holds nothing after
+        // the verified unlock) must succeed — probed here, never
+        // immediately after release while the streaming backend can
+        // instantly re-acquire shared locks (CI attempt-1 race).
+        var probeFree = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({key})", token)).Get<bool>(0, 0);
+        Assert.True(probeFree, "advisory key must be free after release+drain+unlock_all (try-lock probe)");
+        Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "probe lock release must report true");
+        Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: post-drain probe free+released");
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async first-row reader");
     }
@@ -783,18 +803,26 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         await AssertSessionBoundAsync(evidence, token, "evidence session before PgSession first-row reader");
 
         var observerPid = (await evidence.QueryAsync("SELECT pg_backend_pid()", token)).Get<int>(0, 0);
+        const long key = AdvisoryLockKeyPgSession;
+        // Setup guard (round 10): key must be provably free before we
+        // take it — a stale holder (prior test/variant) would otherwise
+        // block pg_advisory_lock below forever. Probe session is the
+        // holder-to-be itself; its try-lock is released immediately.
+        var setupFree = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({key})", token)).Get<bool>(0, 0);
+        Assert.True(setupFree, $"advisory key {key} must be free at setup (stale holder?)");
+        Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "setup probe unlock must report true");
         var lockHeld = false;
         PgRowReader? reader = null;
         try
         {
-            await TakeExclusiveAdvisoryLockAsync(evidence, token);
+            await TakeExclusiveAdvisoryLockAsync(evidence, key, token);
             lockHeld = true;
 
             // Phase guards (round 8): short WaitAsync deadlines on
             // open/first-read so a hang fails in seconds, never burns
             // the whole test budget or wedges the shared lifetime;
             // the finally below still releases the lock first.
-            reader = await session.OpenReaderAsync(FirstRowLockSql, token)
+            reader = await session.OpenReaderAsync(FirstRowLockSql(key), token)
                 .WaitAsync(TimeSpan.FromSeconds(30), token);
             Assert.Equal(2, reader.FieldCount);
 
@@ -814,13 +842,10 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 ObservedWaitInfo(evidence, FirstRowMarker, token),
                 requiredObservations: 1, token);
 
-            var released = await ReleaseAdvisoryLockAsync(evidence, token);
+            var released = await ReleaseAdvisoryLockAsync(evidence, key, token);
             lockHeld = released == false && lockHeld;
             Assert.True(released, "observer advisory unlock must report true");
-            var reacquired = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({AdvisoryLockKey})", token)).Get<bool>(0, 0);
-            Assert.True(reacquired, "exclusive lock must be free immediately after release (try-lock probe)");
-            _ = await evidence.QueryAsync($"SELECT pg_advisory_unlock({AdvisoryLockKey})", token);
-            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true, try-lock reacquired+released)");
+            Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: release confirmed (unlock=true; free-probe deferred to after drain+unlock_all)");
 
             var count = 1;
             long sum = 1;
@@ -839,7 +864,7 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         finally
         {
             if (lockHeld)
-                await ReleaseAdvisoryLockAsync(evidence, token);
+                await ReleaseAdvisoryLockAsync(evidence, key, token);
             if (reader is not null)
             {
                 try { await reader.DisposeAsync(); } catch (Exception) { }
@@ -847,6 +872,17 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             await UnlockAllAdvisoryLocksAsync(
                 async () => _ = await session.QueryAsync("SELECT pg_advisory_unlock_all()", token));
         }
+
+        // Post-drain free probe (round 10): reader disposed and its
+        // session-level shared locks cleared above, so an exclusive
+        // try-lock on the observer (which itself holds nothing after
+        // the verified unlock) must succeed — probed here, never
+        // immediately after release while the streaming backend can
+        // instantly re-acquire shared locks (CI attempt-1 race).
+        var probeFree = (await evidence.QueryAsync($"SELECT pg_try_advisory_lock({key})", token)).Get<bool>(0, 0);
+        Assert.True(probeFree, "advisory key must be free after release+drain+unlock_all (try-lock probe)");
+        Assert.True(await ReleaseAdvisoryLockAsync(evidence, key, token), "probe lock release must report true");
+        Log($"{nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: post-drain probe free+released");
 
         await AssertSessionBoundAsync(session, token, "after PgSession async first-row reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
