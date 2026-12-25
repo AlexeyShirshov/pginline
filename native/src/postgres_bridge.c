@@ -34,8 +34,66 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <time.h>
 #endif
+
+/* DIAGNOSTIC (S6 round 16/17 product investigation, REVERT after abort
+ * localization; env-gated PGINLINE_DIAG_ABORT_TRACE=1, zero behavior
+ * change when unset): lifetime-end MILESTONES ONLY on fd 2. NO signal
+ * handlers here by design (recheck16): stack capture is external (gdb
+ * in scripts/smoke-linux.sh) so original signal death/core semantics
+ * are preserved and no unsafe work runs in a faulting handler. Gate
+ * initialized exactly once via pthread_once. */
+#if defined(__linux__) && !defined(_WIN32)
+#include <pthread.h>
+
+static int pgdiag_enabled = 0;
+static pthread_once_t pgdiag_once = PTHREAD_ONCE_INIT;
+
+static void pgdiag_read_env(void)
+{
+    const char *v = getenv("PGINLINE_DIAG_ABORT_TRACE");
+    pgdiag_enabled = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    if (pgdiag_enabled) {
+        const char msg[] = "PGDIAG-INIT milestones-enabled\n";
+        (void)!write(2, msg, sizeof(msg) - 1);
+    }
+}
+
+static void pgdiag_init_once(void)
+{
+    (void)pthread_once(&pgdiag_once, pgdiag_read_env);
+}
+
+static long pgdiag_tid(void)
+{
+    return (long)syscall(SYS_gettid);
+}
+
+static void pgdiag_log(const char *tag, long a, long b)
+{
+    (void)pthread_once(&pgdiag_once, pgdiag_read_env);
+    if (!pgdiag_enabled)
+        return;
+    char buf[192];
+    int len = snprintf(buf, sizeof(buf), "PGDIAG-%s pid=%ld tid=%ld a=%ld b=%ld\n",
+                       tag, (long)getpid(), pgdiag_tid(), a, b);
+    if (len <= 0)
+        return;
+    if (len >= (int)sizeof(buf))
+        len = (int)sizeof(buf) - 1;
+    ssize_t off = 0;
+    while (off < len) {
+        ssize_t w = write(2, buf + off, (size_t)(len - off));
+        if (w <= 0) break;
+        off += w;
+    }
+}
+#else
+#define pgdiag_init_once() ((void)0)
+#define pgdiag_log(tag, a, b) ((void)0)
+#endif /* __linux__ */
 
 /* Native engine ABI, pinned by the experimental build script. */
 struct Port;
@@ -798,8 +856,11 @@ static void gated_slot_stop_io(int slot)
     spawn_pool[slot].io_started = 0;
     pginline_cond_broadcast(&spawn_slot_changed[slot]);
     pginline_mutex_unlock(&spawn_slot_locks[slot]);
-    if (started)
+    if (started) {
+        pgdiag_log("SLOT-JOIN-BEGIN", slot, 0);
         pginline_thread_join(thread);
+        pgdiag_log("SLOT-JOIN-DONE", slot, 0);
+    }
 }
 
 /* Close every pooled connection and clear the map. Each slot's IO
@@ -809,6 +870,7 @@ static void gated_slot_stop_io(int slot)
  * cancel find no slot and publish nothing. Idempotent. */
 static void spawn_pool_close_all(void)
 {
+    pgdiag_log("POOL-CLOSE-BEGIN", 0, 0);
     for (int i = 0; i < SPAWN_POOL_USABLE; ++i) {
         gated_slot_stop_io(i);
         pginline_mutex_lock(&spawn_slot_locks[i]);
@@ -820,6 +882,7 @@ static void spawn_pool_close_all(void)
         pginline_mutex_unlock(&spawn_pool_lock);
         pginline_mutex_unlock(&spawn_slot_locks[i]);
     }
+    pgdiag_log("POOL-CLOSE-END", 0, 0);
 }
 
 static size_t spawn_append_bytes(uint8_t *out, size_t off, const char *text)
@@ -1359,6 +1422,7 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
 
 static int spawn_child_stop(char *err, size_t err_size)
 {
+    pgdiag_log("SPAWN-STOP-BEGIN", (long)spawn_pid, 0);
     /* Pooled connections close first: a racing cancel then finds no
      * slot (publishes nothing) instead of a stale pid/secret. */
     spawn_pool_close_all();
@@ -1372,6 +1436,7 @@ static int spawn_child_stop(char *err, size_t err_size)
     /* SIGINT to the postmaster requests fast shutdown (terminates
      * backends, checkpoints, exits); escalate to the process group. */
     (void)spawn_host_kill(pid, SIGINT);
+    pgdiag_log("SPAWN-SIGINT-SENT", (long)pid, 0);
     int done = spawn_wait_ms(pid, 10000, &status);
     if (done == 0) {
         (void)spawn_host_kill(-pid, SIGTERM);
@@ -1385,9 +1450,11 @@ static int spawn_child_stop(char *err, size_t err_size)
         } while (rc < 0 && errno == EINTR);
         done = rc == pid ? 1 : -1;
     }
+    pgdiag_log("SPAWN-REAP-DONE", (long)pid, (long)status);
     spawn_pid = -1;
     spawn_lifetime = 0;
     spawn_cleanup_sockdir();
+    pgdiag_log("SPAWN-STOP-END", (long)done, (long)status);
     if (done != 1) {
         spawn_set_error(err, err_size,
             "Spawn-child prototype: supervised child was not reaped");
@@ -2099,12 +2166,14 @@ static int32_t exchange_engine(const uint8_t *input, size_t length,
 
 static int32_t close_engine(pginline_buffer *out)
 {
+    pgdiag_log("CLOSE-ENGINE-BEGIN", spawn_lifetime ? 1 : 0, 0);
     if (spawn_lifetime) {
         /* No in-process backend was ever started in a gated lifetime;
          * supervised stop + reap is the whole shutdown. */
         char message[512];
         message[0] = '\0';
         int stopped = spawn_child_stop(message, sizeof(message));
+        pgdiag_log("CLOSE-ENGINE-SPAWN-STOPPED", stopped, 0);
         free(response); response = NULL; response_capacity = response_size = 0;
         return stopped == 0 ? PGINLINE_OK :
             fail(out, PGINLINE_ENGINE_FAILED,
@@ -2166,6 +2235,7 @@ static int release_bridge_resources(void)
      * pool, leaving the child to the PDEATHSIG backstop with no reap
      * and no socketdir cleanup. Idempotent after a healthy close: the
      * pid is already -1 and the socket directory already removed. */
+    pgdiag_log("RELEASE-BEGIN", 0, 0);
     (void)spawn_child_stop(NULL, 0);
     spawn_pool_close_all();
     end_exchange();
@@ -2176,7 +2246,10 @@ static int release_bridge_resources(void)
         free(backend_argv[i]);
         backend_argv[i] = NULL;
     }
-    return pginline_worker_release();
+    pgdiag_log("WORKER-RELEASE-BEGIN", 0, 0);
+    int wr = pginline_worker_release();
+    pgdiag_log("RELEASE-END", wr, 0);
+    return wr;
 }
 
 /* Do not attempt to reinitialize stale PostgreSQL globals. This cleanup
@@ -2221,6 +2294,7 @@ static void *worker_main(void *unused)
         pginline_mutex_lock(&work_lock);
         slot.result = rc; finished = true; pginline_cond_broadcast(&work_changed);
         if (stop) {
+            pgdiag_log("WORKER-EXIT", rc, 0);
             pginline_mutex_unlock(&work_lock);
             return NULL;
         }
@@ -2486,6 +2560,7 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_open(pginline_session_handle session
                                                const char *data_dir, const char *runtime_dir,
                                                pginline_buffer *out)
 {
+    pgdiag_init_once();
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
     /* A nonzero handle allocates one pooled connection only inside an
@@ -2775,6 +2850,7 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_copy(
 
 PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_session_handle session_handle, pginline_buffer *out)
 {
+    pgdiag_init_once();
     if (!out) return PGINLINE_INVALID_ARGUMENT;
     *out = (pginline_buffer){0};
     if (session_handle != PGINLINE_DEFAULT_SESSION && !spawn_prototype_enabled())
@@ -2803,9 +2879,13 @@ PGINLINE_API int32_t PGINLINE_CALL pginline_close(pginline_session_handle sessio
     bool reusable = false;
     if (worker_created) {
         bool closing = state == 1;
+        pgdiag_log("CLOSE-API-SUBMIT-BEGIN", closing ? 1 : 0, (long)session_handle);
         if (closing) rc = submit((struct request){.op = OP_CLOSE, .out = out});
         else rc = submit((struct request){.op = OP_STOP, .out = out});
+        pgdiag_log("CLOSE-API-SUBMIT-DONE", rc, 0);
+        pgdiag_log("JOIN-WORKER-BEGIN", 0, 0);
         join_worker();
+        pgdiag_log("JOIN-WORKER-DONE", 0, 0);
         reusable = closing && rc == PGINLINE_OK;
     }
     if (state != 0) state = reusable ? 0 : 2;
