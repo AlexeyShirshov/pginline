@@ -2185,7 +2185,7 @@ static int release_bridge_resources(void)
 static void *worker_main(void *unused)
 {
     (void)unused;
-#ifndef _WIN32
+#if defined(__linux__) && !defined(_WIN32)
     /* Block SIGCHLD for this bridge-owned thread's lifetime: child-exit
      * delivery while spawn_wait_ms sleeps in nanosleep reaches the .NET
      * runtime's static POSIX handler, which self-aborts the process
@@ -2194,7 +2194,9 @@ static void *worker_main(void *unused)
      * that handler; the fork child clears the inherited mask before
      * exec (spawn_child_start). Mask failure is an invariant break
      * (cf. worker_thread.h abort conventions): fail closed instead of
-     * running unmasked. */
+     * running unmasked. Linux-only: the spawn poller exists only here
+     * (gated spawn transport is __linux__-gated; sigemptyset/sigaddset
+     * are unavailable on macOS builds of this file). */
     {
         sigset_t mask;
         int saved_errno = errno;
