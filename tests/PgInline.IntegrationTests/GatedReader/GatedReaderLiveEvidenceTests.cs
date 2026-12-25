@@ -6,7 +6,7 @@ using Xunit;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// Issue #99, S6 evidence-only round (corrective round 12): live
+/// Issue #99, S6 evidence-only round (corrective round 13): live
 /// discriminating scenarios for the three findings left unverified by
 /// the whole-goal CHECK (<c>i99-live-first-row-order</c> I99-2,
 /// <c>i99-live-lag-retention</c> I99-4, <c>i99-live-field-retention</c>
@@ -98,25 +98,43 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
     // in v7 (double-counting vs drain chunk is safe/conservative).
     private const long CallbackHeldChunkBytes = 64L * 1024;
 
-    // DIAGNOSTIC (round 12, revert after diagnosis): shutdown-milestone
+    // DIAGNOSTIC (rounds 12-13, revert after diagnosis): shutdown-milestone
     // tracing for the deterministic testhost abort after green suites.
-    // Static ctor prints at load; ProcessExit/UnhandledException handlers
-    // print at shutdown with ss start/kill counters. Console-only.
+    // Round 13 transport: ALL markers via Console.Out (proven channel:
+    // v12 static-ctor Console line reached CI log while ITestOutputHelper
+    // per-test markers were suppressed on pass in console). Ticker gives
+    // ~1s hang-onset localization; disposed in ProcessExit handler.
     private static int s_ssStarts;
     private static int s_ssKills;
+    private static int s_aliveTicks;
+    private static readonly Timer s_aliveTicker = new(
+        _ =>
+        {
+            try
+            {
+                Console.WriteLine($"S13-ALIVE ticks={Interlocked.Increment(ref s_aliveTicks)} utc={DateTimeOffset.UtcNow:O}");
+                Console.Out.Flush();
+            }
+            catch (Exception)
+            {
+                // Diagnostic only.
+            }
+        },
+        null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 
     static GatedReaderLiveEvidenceTests()
     {
-        Console.WriteLine($"S12-MILESTONE static-ctor pid={Environment.ProcessId} utc={DateTimeOffset.UtcNow:O}");
+        Console.WriteLine($"S13-STATIC pid={Environment.ProcessId} utc={DateTimeOffset.UtcNow:O}");
         Console.Out.Flush();
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
-            Console.WriteLine($"S12-MILESTONE process-exit begin ssStarts={Volatile.Read(ref s_ssStarts)} ssKills={Volatile.Read(ref s_ssKills)} utc={DateTimeOffset.UtcNow:O}");
+            try { s_aliveTicker.Dispose(); } catch (Exception) { }
+            Console.WriteLine($"S13-PROCESS-EXIT ssStarts={Volatile.Read(ref s_ssStarts)} ssKills={Volatile.Read(ref s_ssKills)} aliveTicks={Volatile.Read(ref s_aliveTicks)} utc={DateTimeOffset.UtcNow:O}");
             Console.Out.Flush();
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
-            Console.WriteLine($"S12-MILESTONE unhandled terminating={e.IsTerminating} ex={e.ExceptionObject}");
+            Console.WriteLine($"S13-UNHANDLED terminating={e.IsTerminating} ex={e.ExceptionObject}");
             Console.Out.Flush();
         };
     }
@@ -840,7 +858,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         Log($"{nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}: post-drain probe free+released");
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async first-row reader");
-        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
+        Console.WriteLine($"S13-END {nameof(PgInlineAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
+        Console.Out.Flush();
     }
 
     [Fact]
@@ -940,7 +959,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async first-row reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
-        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
+        Console.WriteLine($"S13-END {nameof(PgSessionAsyncReader_Gated_FirstRowBeforeLockGateRelease_I99_2)}");
+        Console.Out.Flush();
     }
 
     // ---- i99-live-lag-retention (I99-4): production-position high-water ----
@@ -1071,7 +1091,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async lag reader");
-        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
+        Console.WriteLine($"S13-END {nameof(PgInlineAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
+        Console.Out.Flush();
     }
 
     [Fact]
@@ -1128,7 +1149,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async lag reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
-        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
+        Console.WriteLine($"S13-END {nameof(PgSessionAsyncReader_Gated_LagProductionPositionBound_I99_4)}");
+        Console.Out.Flush();
     }
 
     // ---- i99-live-field-retention (I99-5): same-field byte position ----
@@ -1278,7 +1300,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
             evidence, token);
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async field-retention reader");
-        Log($"S12-MILESTONE end {nameof(PgInlineAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
+        Console.WriteLine($"S13-END {nameof(PgInlineAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
+        Console.Out.Flush();
     }
 
     [Fact]
@@ -1300,6 +1323,31 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
         await AssertSessionBoundAsync(session, token, "after PgSession async field-retention reader");
         Assert.Equal(1, (await session.QueryAsync("SELECT 1", token)).Get<int>(0, 0));
-        Log($"S12-MILESTONE end {nameof(PgSessionAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
+        Console.WriteLine($"S13-END {nameof(PgSessionAsyncReader_Gated_FieldFirstPortionWhileBackendClientWriteBlocked_I99_5)}");
+        Console.Out.Flush();
+    }
+}
+
+/// <summary>
+/// DIAGNOSTIC sentinel (round 13, revert with tracing after diagnosis):
+/// sorts last by class name within the Engine collection. If
+/// S13-SENTINEL-ALIVE appears, every Engine-collection test incl. the
+/// evidence tests completed and the hang is in fixture dispose/runtime
+/// shutdown after; if absent while evidence S13-END markers are present,
+/// the hang is during/after the last evidence test's disposal scopes,
+/// before sentinel execution. Ordering assumption: xUnit/MTP default
+/// discovery executes collection classes in name order (documented
+/// assumption — sentinel presence/absence is interpreted with the
+/// S13-ALIVE ticker timestamps, not alone).
+/// </summary>
+[Collection("Engine")]
+public sealed class ZzzShutdownSentinelS13Tests(EngineFixture fixture) : EngineTestBase(fixture)
+{
+    [Fact]
+    public void Sentinel_AliveAfterEvidenceTests()
+    {
+        Console.WriteLine("S13-SENTINEL-ALIVE");
+        Console.Out.Flush();
+        Assert.True(true);
     }
 }
