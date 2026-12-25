@@ -87,11 +87,6 @@ jobs:
       VERIFIED_COMMIT: ${{ inputs.commit }}
       PACKAGE_VERSION: ${{ inputs.version }}
       MULTI: ${{ needs.plan.outputs.multi }}
-      # DIAGNOSTIC (S6 round 17, REVERT with bridge PGDIAG milestones +
-      # smoke-linux.sh gdb branch in one diagnostic commit): enables
-      # PGDIAG milestones + gdb capture in the linux smoke steps of
-      # this job (both matrix lanes) only; macOS/windows jobs untouched.
-      PGINLINE_DIAG_ABORT_TRACE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -104,16 +99,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake build-essential bison flex zlib1g-dev libssl-dev pkg-config strace binutils
-      # DIAGNOSTIC (S6 round 22, REVERT after capture with bridge/script
-      # diagnostic commit): diagnostic runs need gdb for stack capture;
-      # hosted runners do not ship it (run 51767403529 fell back silently).
-      - name: Install gdb for diagnostic capture
-        if: env.PGINLINE_DIAG_ABORT_TRACE == '1'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gdb
-          gdb --version | head -n 1
-          echo "PGDIAG-GDB-INSTALLED"
       - name: Verify the native build and all smoke tests
         shell: bash
         run: |
