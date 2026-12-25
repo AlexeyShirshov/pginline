@@ -6,7 +6,7 @@ using Xunit;
 namespace PgInline.IntegrationTests;
 
 /// <summary>
-/// Issue #99, S6 evidence-only round (corrective round 10): live
+/// Issue #99, S6 evidence-only round (corrective round 11): live
 /// discriminating scenarios for the three findings left unverified by
 /// the whole-goal CHECK (<c>i99-live-first-row-order</c> I99-2,
 /// <c>i99-live-lag-retention</c> I99-4, <c>i99-live-field-retention</c>
@@ -409,21 +409,23 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
     private static (long Send, long Recv, string Detail)? TrySsSocketQueues(int backendPid)
     {
+        Process? proc = null;
         try
         {
             var startInfo = new ProcessStartInfo("ss", "-x -a -p -n")
             {
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
+                RedirectStandardError = false,
                 UseShellExecute = false,
             };
-            using var proc = Process.Start(startInfo);
+            proc = Process.Start(startInfo);
             if (proc is null)
                 return null;
             var text = proc.StandardOutput.ReadToEnd();
             if (!proc.WaitForExit(5000))
             {
-                proc.Kill(entireProcessTree: true);
+                try { proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { proc.WaitForExit(2000); } catch (Exception) { }
                 return null;
             }
             long send = 0, recv = 0;
@@ -447,6 +449,18 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         catch (Exception)
         {
             return null;
+        }
+        finally
+        {
+            // Round 11: never leave a live ss child or unreaped handle
+            // behind on any path (deterministic testhost abort correlates
+            // with this file's Process usage; kill-if-running + wait).
+            if (proc is not null)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { proc.WaitForExit(2000); } catch (Exception) { }
+                proc.Dispose();
+            }
         }
     }
 
@@ -475,21 +489,23 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
 
     private static string? RunSsUnixTable()
     {
+        Process? proc = null;
         try
         {
             var startInfo = new ProcessStartInfo("ss", "-x -a -p -n")
             {
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
+                RedirectStandardError = false,
                 UseShellExecute = false,
             };
-            using var proc = Process.Start(startInfo);
+            proc = Process.Start(startInfo);
             if (proc is null)
                 return null;
             var text = proc.StandardOutput.ReadToEnd();
             if (!proc.WaitForExit(5000))
             {
-                proc.Kill(entireProcessTree: true);
+                try { proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { proc.WaitForExit(2000); } catch (Exception) { }
                 return null;
             }
             return text;
@@ -497,6 +513,16 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         catch (Exception)
         {
             return null;
+        }
+        finally
+        {
+            // Round 11: kill-if-running + wait + dispose on every path.
+            if (proc is not null)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: false); } catch (Exception) { }
+                try { proc.WaitForExit(2000); } catch (Exception) { }
+                proc.Dispose();
+            }
         }
     }
 
@@ -770,7 +796,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 await ReleaseAdvisoryLockAsync(evidence, key, token);
             if (reader is not null)
             {
-                try { await reader.DisposeAsync(); } catch (Exception) { }
+                try { await reader.DisposeAsync(); }
+                catch (Exception ex) { Log($"reader dispose failed in finally (best-effort): {ex.GetType().Name}: {ex.Message}"); }
             }
             await UnlockAllAdvisoryLocksAsync(
                 async () => _ = await Db.QueryAsync("SELECT pg_advisory_unlock_all()", token));
@@ -867,7 +894,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
                 await ReleaseAdvisoryLockAsync(evidence, key, token);
             if (reader is not null)
             {
-                try { await reader.DisposeAsync(); } catch (Exception) { }
+                try { await reader.DisposeAsync(); }
+                catch (Exception ex) { Log($"reader dispose failed in finally (best-effort): {ex.GetType().Name}: {ex.Message}"); }
             }
             await UnlockAllAdvisoryLocksAsync(
                 async () => _ = await session.QueryAsync("SELECT pg_advisory_unlock_all()", token));
@@ -1011,7 +1039,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         }
         finally
         {
-            try { _ = await evidence.QueryAsync("DROP SEQUENCE IF EXISTS i99_lag_seq", token); } catch (Exception) { }
+            try { _ = await evidence.QueryAsync("DROP SEQUENCE IF EXISTS i99_lag_seq", token); }
+            catch (Exception ex) { Log($"lag sequence drop failed (best-effort): {ex.GetType().Name}: {ex.Message}"); }
         }
 
         await AssertSameDbGatedLifetimeAsync(gatedLifetimeProbe, token, "after PgInline async lag reader");
@@ -1065,7 +1094,8 @@ public sealed class GatedReaderLiveEvidenceTests(EngineFixture fixture, ITestOut
         }
         finally
         {
-            try { _ = await evidence.QueryAsync("DROP SEQUENCE IF EXISTS i99_lag_seq", token); } catch (Exception) { }
+            try { _ = await evidence.QueryAsync("DROP SEQUENCE IF EXISTS i99_lag_seq", token); }
+            catch (Exception ex) { Log($"lag sequence drop failed (best-effort): {ex.GetType().Name}: {ex.Message}"); }
         }
 
         await AssertSessionBoundAsync(session, token, "after PgSession async lag reader");
