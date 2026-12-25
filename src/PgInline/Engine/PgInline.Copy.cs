@@ -143,17 +143,20 @@ public sealed partial class PgInline
                     // (backend pid+secret, no request-id correlation in
                     // the spawn path). FailedIo and CommandControl send
                     // it synchronously during the COPY, but the
-                    // postmaster processes it asynchronously; if the
-                    // backend finishes the COPY first (CopyFail/drain to
-                    // ReadyForQuery), the pending cancel lands on the
-                    // caller's next statement on this session (57014).
-                    // Absorb it here, before the original outcome is
-                    // thrown, with a barrier statement on the same
-                    // handle: the packet was sent before the barrier,
-                    // so a barrier that completes (after absorbing at
-                    // most a few 57014s) proves the backend has passed
-                    // the flag. Embedded exchanges need no barrier: their
-                    // cancel delivery is request-id scoped in-process.
+                    // postmaster processes it asynchronously on a separate
+                    // connection with no ack; if the backend finishes the
+                    // COPY first (CopyFail/drain to ReadyForQuery), the
+                    // pending cancel can still land on the caller's next
+                    // statement on this session (57014). Absorb it here,
+                    // before the original outcome is thrown, with a
+                    // bounded delayed barrier on the same handle (see
+                    // DrainLateGatedCancel): probing across a ~250 ms
+                    // window makes a late arrival land on a barrier
+                    // statement instead. This is a bounded drain, not
+                    // protocol proof — a cancel arriving after the window
+                    // can still land late. Embedded exchanges need no
+                    // barrier: their cancel delivery is request-id scoped
+                    // in-process.
                     if (SessionHandle.SpawnChildPrototypeEnabled &&
                         (transfer.IoError is not null || control.CancellationError() is not null))
                         DrainLateGatedCancel(handle, stateSink);
@@ -181,30 +184,48 @@ public sealed partial class PgInline
     // Absorbs a late gated cancel for the COPY that just ended on this
     // handle. Runs on the dispatch thread that ran the COPY, after the
     // native exchange has consumed ReadyForQuery, so no other operation
-    // on this session can interleave. Bounded: at most three barrier
-    // statements; a non-57014 SQL error ends the barrier quietly (it is
-    // cleanup — e.g. SELECT 1 inside an aborted transaction — and the
-    // original COPY outcome below is preserved). A native fault still
-    // propagates: a faulted session must surface, not be papered over.
+    // on this session can interleave. Bounded delayed barrier: attempts
+    // at ~0/25/75/150/250 ms; a clean attempt does NOT exit early,
+    // because the async CancelRequestPacket (separate connection, no
+    // ack, no request-id correlation) may still be in flight when the
+    // first barrier completes — probing across the window makes a late
+    // arrival land on a barrier SELECT (57014, swallowed) instead of
+    // the caller's next statement. This is a bounded drain, not
+    // protocol proof: a cancel arriving after the window can still
+    // land late (accepted residual). Worst-case added latency is the
+    // ~250 ms of sleeps plus barrier durations, paid only on this
+    // gated-cancel-abort path (the caller condition is unchanged, so
+    // no-cancel COPYs never enter here). A non-57014 SQL error ends
+    // the barrier quietly (it is cleanup — e.g. SELECT 1 inside an
+    // aborted transaction — and the original COPY outcome below is
+    // preserved). A native fault still propagates: a faulted session
+    // must surface, not be papered over. Synchronous by design:
+    // RunCopy executes on the dispatcher thread and the barrier uses
+    // default options (no token), so Thread.Sleep bounded delays are
+    // the correct primitive here (the COPY's own token is already
+    // cancelled on this path and must not gate the barrier).
     private void DrainLateGatedCancel(SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
-        for (int attempt = 0; attempt < 3; attempt++)
+        int[] delaysMs = { 25, 50, 75, 100 };
+        for (int attempt = 0; ; attempt++)
         {
             try
             {
                 _ = Exchange(WireRequest.Simple("SELECT 1"), ReplyKind.Query,
                     default, batchMember: false, handle, stateSink);
-                return;
             }
             catch (PgSqlException ex) when (ex.SqlState == "57014")
             {
                 // The late cancel was absorbed by this barrier statement;
-                // retry until one completes cleanly.
+                // keep probing until the window closes.
             }
             catch (PgSqlException)
             {
                 return;
             }
+            if (attempt >= delaysMs.Length)
+                return;
+            Thread.Sleep(delaysMs[attempt]);
         }
     }
 
