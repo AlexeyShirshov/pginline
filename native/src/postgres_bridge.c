@@ -35,6 +35,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
+#include "spawn/spawn_child_env.h"
 #endif
 
 /* Native engine ABI, pinned by the experimental build script. */
@@ -535,7 +536,7 @@ static void spawn_set_error(char *err, size_t err_size, const char *message)
 #if defined(__linux__) && !defined(_WIN32)
 /* S4-C5 link-risk mitigation (F-S3-1): the engine link wraps getenv/setenv/kill
  * for the embedded archive objects (host_isolation.c) via --wrap, which
- * makes __real_getenv/__real_setenv/__real_kill resolvable only in that link. A hard
+ * makes __real_getenv/__real_kill resolvable only in that link. A hard
  * __real_* reference here would fail to link (with -z,defs) in any other
  * context. The declarations are therefore WEAK: in the wrapped engine
  * link __real_* resolves to the real libc calls and is used; in an
@@ -545,23 +546,21 @@ static void spawn_set_error(char *err, size_t err_size, const char *message)
  * weak symbol is non-null) and are rewired by --wrap to __wrap_* only in
  * that same link, so no path reads the private worker environment via
  * the wrapped symbol. Inventory is pinned in step4-route-decision-update.md;
- * final link proof remains the CI native build. spawn_host_setenv exists
- * because spawn_child_start must publish LD_LIBRARY_PATH/PGINLINE_DATA_DIR
- * in the REAL environment for the fork+exec gated child: a plain setenv
- * here would be rewired to the private worker list and the child would
- * inherit neither (pr-102 corrective, CI run 51394239552). */
+ * final link proof remains the CI native build. spawn_child_start must
+ * give the fork+exec gated child LD_LIBRARY_PATH/PGINLINE_DATA_DIR
+ * without ever mutating the REAL host environment: a plain setenv here
+ * would be rewired to the private worker list, while the weak
+ * __real_setenv it used before (pr-102 corrective, CI run 51394239552)
+ * published into the real environ and left the host process polluted
+ * forever. The child instead receives a child-specific envp built
+ * parent-side (spawn_child_env_build over the real environ) and passed
+ * explicitly to execve; see spawn_child_start. */
 extern char *__real_getenv(const char *name) __attribute__((weak));
-extern int __real_setenv(const char *name, const char *value, int overwrite) __attribute__((weak));
 extern int __real_kill(pid_t pid, int signo) __attribute__((weak));
 
 static const char *spawn_host_getenv(const char *name)
 {
     return __real_getenv ? __real_getenv(name) : getenv(name);
-}
-
-static int spawn_host_setenv(const char *name, const char *value)
-{
-    return __real_setenv ? __real_setenv(name, value, 1) : setenv(name, value, 1);
 }
 
 static int spawn_host_kill(pid_t pid, int signo)
@@ -1253,34 +1252,52 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
      * library's loaded path (dladdr) -- never a search path guess --
      * and prepended to any inherited LD_LIBRARY_PATH. The data
      * directory is exported for the staged-identity dfmgr guard in
-     * the child (native/patches/0008). Both are published in the REAL
-     * environment via spawn_host_setenv (__real_setenv) worker-side before
-     * fork, so the exec'd child inherits them; a plain setenv would land
-     * in the wrapped private worker list and never reach the child. */
+     * the child (native/patches/0008). Both go into a child-specific
+     * envp built here, parent-side before fork, from the REAL host
+     * environ (spawn_child_env_build: every other inherited entry
+     * preserved, each replaced key present exactly once) and handed
+     * to execve in the child. The host environment is never written,
+     * not even briefly: the previous __real_setenv publication left
+     * LD_LIBRARY_PATH/PGINLINE_DATA_DIR polluted in the host process
+     * for the rest of its life, on success and failure alike (#103). */
+    char *provider_dir = NULL;
     {
         Dl_info info;
         if (dladdr((void *)spawn_child_start, &info) && info.dli_fname &&
             strrchr(info.dli_fname, '/')) {
-            char libpath[1200];
             const char *slash = strrchr(info.dli_fname, '/');
             size_t dir_len = (size_t)(slash - info.dli_fname);
-            const char *old = spawn_host_getenv("LD_LIBRARY_PATH");
-            if (dir_len && dir_len < sizeof(libpath)) {
-                if (old && *old)
-                    snprintf(libpath, sizeof(libpath), "%.*s:%s",
-                             (int)dir_len, info.dli_fname, old);
-                else
-                    snprintf(libpath, sizeof(libpath), "%.*s",
-                             (int)dir_len, info.dli_fname);
-                (void)spawn_host_setenv("LD_LIBRARY_PATH", libpath);
+            if (dir_len) {
+                provider_dir = malloc(dir_len + 1);
+                if (!provider_dir) {
+                    spawn_set_error(err, err_size,
+                        "Spawn-child prototype: cannot allocate provider directory");
+                    close(log_fd);
+                    spawn_cleanup_sockdir();
+                    free(program);
+                    return -1;
+                }
+                memcpy(provider_dir, info.dli_fname, dir_len);
+                provider_dir[dir_len] = '\0';
             }
         }
-        (void)spawn_host_setenv("PGINLINE_DATA_DIR", data_dir);
+    }
+    char **child_env = spawn_child_env_build(environ, data_dir, provider_dir);
+    free(provider_dir);
+    if (!child_env) {
+        spawn_set_error(err, err_size,
+            "Spawn-child prototype: cannot allocate child environment");
+        close(log_fd);
+        spawn_cleanup_sockdir();
+        free(program);
+        return -1;
     }
     pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child between fork and exec: async-signal-safe calls only. */
+        /* Child between fork and exec: async-signal-safe calls only.
+         * execve (like execv) is async-signal-safe; child_env was
+         * fully built before fork, so no allocation happens here. */
         (void)setsid();
         if (prctl(PR_SET_PDEATHSIG, SIGINT) != 0) _exit(126);
         if (getppid() != parent_pid) _exit(127);
@@ -1290,14 +1307,17 @@ static int spawn_child_start(const char *data_dir, const char *runtime_dir,
         if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0)
             _exit(126);
         close_range(3u, UINT_MAX, 0);
-        execv(program, args);
+        execve(program, args, child_env);
         _exit(127);
     }
+    int fork_error = pid < 0 ? errno : 0;
+    /* Parent only: freeing our copy cannot affect the child's
+     * post-fork address space. Runs on the fork-failure path too. */
+    spawn_child_env_free(child_env);
     close(log_fd);
     if (pid < 0) {
-        int saved = errno;
         snprintf(message, sizeof(message),
-            "Spawn-child prototype: fork failed: %s", strerror(saved));
+            "Spawn-child prototype: fork failed: %s", strerror(fork_error));
         spawn_set_error(err, err_size, message);
         spawn_cleanup_sockdir();
         free(program);
@@ -1506,9 +1526,9 @@ static int32_t open_engine(const char *data_dir, const char *runtime_dir, pginli
     }
     free(program); backend_argv[argc] = NULL;
     /* PGINLINE_DATA_DIR is the dfmgr product marker (native/patches/0008):
-     * the gated spawn child receives it through the real environment in
-     * spawn_child_start; the embedded backend receives it here through
-     * the worker-private environment (its getenv is wrapped). Stock
+     * the gated spawn child receives it in the child-specific envp
+     * spawn_child_start hands to execve; the embedded backend receives it
+     * through the worker-private environment (its getenv is wrapped). Stock
      * initdb sets PGDATA itself but never this variable, so its absence
      * reliably marks a non-product process where the guard is inactive. */
     if (pginline_env_set("PGDATA", data_dir) ||

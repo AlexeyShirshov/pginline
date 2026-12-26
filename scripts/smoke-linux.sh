@@ -36,7 +36,7 @@ python3 "$root/scripts/audit-bootstrap-source.py" "$build/pglite-rs/postgres-pgl
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/native-bad-startup" "$fixture/abi-smoke"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/native-bad-startup" "$fixture/abi-smoke" "$fixture/spawn-child-env-test"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
 
 ## The cluster does NOT exist yet: the traced managed Open must initialize it.
 ## Build-time seed creation is separate from application execution.
@@ -91,6 +91,10 @@ grep -Fx 'PASS: native-owned-buffers' "$fixture/abi-regular-stdout.log"
 echo "PASS: linux-native-regular-stdout"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
 "$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
+
+gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/src" \
+    "$root/tests/native/spawn_child_env_test.c" -o "$fixture/spawn-child-env-test"
+"$fixture/spawn-child-env-test"
 
 # Issue #91 Linux CI wiring (F-A4-CIWIRE-04): build the test-only consumer
 # extension fixture against the pinned headers of this same source build,

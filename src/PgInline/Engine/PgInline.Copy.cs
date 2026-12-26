@@ -251,134 +251,36 @@ public sealed partial class PgInline
             ['M'] = message,
         });
 
+    private static PgSqlException GatedCopyMatchingError() => GatedCopyGuardError("0A000",
+        "use the matching PgInline COPY streaming API for one STDIN/STDOUT operation");
+
+    private static PgSqlException GatedCopyExactlyOneError() => GatedCopyGuardError("0A000",
+        "COPY API requires exactly one COPY statement");
+
+    internal sealed record GatedCopyParse(
+        bool From, bool Subquery, string[] QualifiedName, string[]? Columns, bool FormatBinary);
+
     private void ValidateGatedCopy(byte[] packet, bool import, uint[]? types,
         PgCommandOptions options, SessionHandle handle, Action<PgTransactionState>? stateSink)
     {
         // Simple-query packet: 'Q' + int32 length + sql + NUL.
         int declared = BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(1));
         string sql = Encoding.UTF8.GetString(packet.AsSpan(5, declared - 5));
-        var tokens = TokenizeCopySql(sql);
-        int pos = 0;
-
-        PgSqlException Matching() => GatedCopyGuardError("0A000",
-            "use the matching PgInline COPY streaming API for one STDIN/STDOUT operation");
-        PgSqlException ExactlyOne() => GatedCopyGuardError("0A000",
-            "COPY API requires exactly one COPY statement");
-
-        (string? Text, bool Quoted, char Sym) Peek() =>
-            pos < tokens.Count ? tokens[pos] : (null, false, '\0');
-        bool IsWord(string word) =>
-            Peek().Text is { } t && !Peek().Quoted &&
-            string.Equals(t, word, StringComparison.OrdinalIgnoreCase);
-        string TakeIdent()
-        {
-            var tok = Peek();
-            if (tok.Text is null) throw Matching();
-            pos++;
-            return tok.Text;
-        }
-        void SkipBalancedParens()
-        {
-            // Peek() == '(' on entry.
-            int depth = 0;
-            do
-            {
-                var tok = Peek();
-                if (tok.Text is null && tok.Sym == '\0') throw ExactlyOne();
-                pos++;
-                if (tok.Sym == '(') depth++;
-                else if (tok.Sym == ')') depth--;
-            } while (depth > 0);
-        }
-
-        if (!IsWord("COPY")) throw Matching();
-        pos++;
-        var qualified = new List<string>();
-        List<string>? columns = null;
-        bool subquery = false;
-        if (Peek().Sym == '(')
-        {
-            subquery = true;
-            SkipBalancedParens();
-        }
-        else
-        {
-            qualified.Add(TakeIdent());
-            while (Peek().Sym == '.')
-            {
-                pos++;
-                qualified.Add(TakeIdent());
-            }
-            if (Peek().Sym == '(')
-            {
-                pos++;
-                columns = new List<string>();
-                if (Peek().Sym != ')')
-                {
-                    for (;;)
-                    {
-                        columns.Add(TakeIdent());
-                        if (Peek().Sym != ',') break;
-                        pos++;
-                    }
-                }
-                if (Peek().Sym != ')') throw ExactlyOne();
-                pos++;
-            }
-        }
-
-        bool from = IsWord("FROM");
-        if (!from && !IsWord("TO")) throw Matching();
-        pos++;
-        if (from != import) throw Matching();
-        if (subquery && from) throw Matching();
-        if (from)
-        {
-            if (!IsWord("STDIN")) throw Matching();
-        }
-        else if (!IsWord("STDOUT")) throw Matching();
-        pos++;
-
-        bool formatBinary = false;
-        if (Peek().Sym == '(')
-        {
-            // Option list: scan for FORMAT <word> at any nesting depth 1.
-            pos++;
-            int depth = 1;
-            string? previousWord = null;
-            while (depth > 0)
-            {
-                var tok = Peek();
-                if (tok.Text is null && tok.Sym == '\0') throw ExactlyOne();
-                pos++;
-                if (tok.Sym == '(') depth++;
-                else if (tok.Sym == ')') depth--;
-                else if (tok.Text is { } word && !tok.Quoted)
-                {
-                    if (previousWord is not null &&
-                        string.Equals(previousWord, "FORMAT", StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(word, "binary", StringComparison.OrdinalIgnoreCase))
-                        formatBinary = true;
-                    previousWord = word;
-                }
-                else if (tok.Sym != '\0') previousWord = null;
-            }
-        }
-        if (Peek().Sym == ';') pos++;
-        if (pos != tokens.Count) throw ExactlyOne();
+        var parsed = ParseGatedCopySql(sql, import);
 
         if (types is null)
             return;
         // Typed binary FROM: FORMAT binary + count + OID equivalence,
         // checked before the COPY packet is ever sent (hence before
         // the first source read and with no partial write).
-        if (!formatBinary)
+        if (!parsed.FormatBinary)
             throw GatedCopyGuardError("42804", "binary COPY format or column count mismatch");
-        string qualifiedName = string.Join(".", qualified.Select(
+        ValidateGatedTypedCopyColumns(parsed.Columns, types.Length);
+        string qualifiedName = string.Join(".", parsed.QualifiedName.Select(
             q => "\"" + q.Replace("\"", "\"\"") + "\""));
         string tableLiteral = "'" + qualifiedName.Replace("'", "''") + "'";
         string query;
-        if (columns is { } cols)
+        if (parsed.Columns is { } cols)
         {
             string names = string.Join(",", cols.Select(
                 c => "'" + c.Replace("'", "''") + "'"));
@@ -409,6 +311,226 @@ public sealed partial class PgInline
             if (actual[i] != types[i])
                 throw GatedCopyGuardError("42804", "binary COPY column OID mismatch");
         }
+    }
+
+    // Typed-binary column-list shape, checked before the OID lookup
+    // query is sent (hence before any source read): the listed count
+    // must match the supplied OID count, and a duplicated listed
+    // column is a count mismatch. Column names arrive here already
+    // folded (unquoted lower-cased, quoted verbatim), so comparison
+    // is ordinal over stored names. The OID lookup in
+    // ValidateGatedCopy matches with attname IN (...), which
+    // deduplicates names; without this
+    // check a duplicated column would false-count against
+    // types.Length (passing when the OID count matches the distinct
+    // names, although PostgreSQL rejects a duplicated COPY column).
+    internal static void ValidateGatedTypedCopyColumns(string[]? columns, int typeCount)
+    {
+        if (columns is null)
+            return;
+        if (columns.Length != typeCount)
+            throw GatedCopyGuardError("42804", "binary COPY format or column count mismatch");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string column in columns)
+        {
+            if (!seen.Add(column))
+                throw GatedCopyGuardError("42804", "binary COPY format or column count mismatch");
+        }
+    }
+
+    // Pure COPY-statement shape parse for the gated guard: direction,
+    // the one-statement rule and binary-format detection. Throws the
+    // guard's 0A000 errors; performs no engine exchange, so the shape
+    // (including identifier folding) is unit-testable without a live
+    // engine. The caller checks, for typed binary COPY, column OIDs
+    // before any source read.
+    internal static GatedCopyParse ParseGatedCopySql(string sql, bool import)
+    {
+        var tokens = TokenizeCopySql(sql);
+        int pos = 0;
+
+        (string? Text, bool Quoted, char Sym) Peek() =>
+            pos < tokens.Count ? tokens[pos] : (null, false, '\0');
+        bool IsWord(string word) =>
+            Peek().Text is { } t && !Peek().Quoted &&
+            string.Equals(t, word, StringComparison.OrdinalIgnoreCase);
+        string TakeIdent()
+        {
+            var tok = Peek();
+            if (tok.Text is null) throw GatedCopyMatchingError();
+            pos++;
+            if (tok.Quoted) return tok.Text;
+            // The PostgreSQL lexer folds only ASCII letters in UTF-8.
+            char[]? folded = null;
+            for (int i = 0; i < tok.Text.Length; i++)
+            {
+                char c = tok.Text[i];
+                if (c is < 'A' or > 'Z') continue;
+                folded ??= tok.Text.ToCharArray();
+                folded[i] = (char)(c + ('a' - 'A'));
+            }
+            return folded is null ? tok.Text : new string(folded);
+        }
+        void SkipBalancedParens()
+        {
+            // Peek() == '(' on entry.
+            int depth = 0;
+            do
+            {
+                var tok = Peek();
+                if (tok.Text is null && tok.Sym == '\0') throw GatedCopyExactlyOneError();
+                pos++;
+                if (tok.Sym == '(') depth++;
+                else if (tok.Sym == ')') depth--;
+            } while (depth > 0);
+        }
+
+        if (!IsWord("COPY")) throw GatedCopyMatchingError();
+        pos++;
+        // Pre-7.3 leading form: COPY BINARY table ... (opt_binary in
+        // the PG 17 grammar; a DefElem format=binary option).
+        bool formatBinary = IsWord("BINARY");
+        if (formatBinary) pos++;
+        var qualified = new List<string>();
+        List<string>? columns = null;
+        bool subquery = false;
+        if (Peek().Sym == '(')
+        {
+            subquery = true;
+            SkipBalancedParens();
+        }
+        else
+        {
+            qualified.Add(TakeIdent());
+            while (Peek().Sym == '.')
+            {
+                pos++;
+                qualified.Add(TakeIdent());
+            }
+            if (Peek().Sym == '(')
+            {
+                pos++;
+                columns = new List<string>();
+                if (Peek().Sym != ')')
+                {
+                    for (;;)
+                    {
+                        columns.Add(TakeIdent());
+                        if (Peek().Sym != ',') break;
+                        pos++;
+                    }
+                }
+                if (Peek().Sym != ')') throw GatedCopyExactlyOneError();
+                pos++;
+            }
+        }
+
+        bool from = IsWord("FROM");
+        if (!from && !IsWord("TO")) throw GatedCopyMatchingError();
+        pos++;
+        if (from != import) throw GatedCopyMatchingError();
+        if (subquery && from) throw GatedCopyMatchingError();
+        if (from)
+        {
+            if (!IsWord("STDIN")) throw GatedCopyMatchingError();
+        }
+        else if (!IsWord("STDOUT")) throw GatedCopyMatchingError();
+        pos++;
+
+        // Trailing COPY options (PG 17 grammar, table form):
+        //   copy_delimiter opt_with copy_options
+        // copy_delimiter is the pre-7.3 [USING] DELIMITERS 'x' slot;
+        // opt_with is an optional WITH; copy_options is either the
+        // modern '(' option list ')' or the legacy copy_opt_list of
+        // independent keywords (BINARY, CSV, ...), still supported.
+        if (IsWord("USING")) pos++;
+        if (IsWord("DELIMITERS"))
+        {
+            pos++;
+            if (Peek().Sym != 'S') throw GatedCopyExactlyOneError();
+            pos++;
+        }
+        if (IsWord("WITH")) pos++;
+        if (Peek().Sym == '(')
+        {
+            // Option list: scan for FORMAT <word> at any nesting depth 1.
+            pos++;
+            int depth = 1;
+            string? previousWord = null;
+            while (depth > 0)
+            {
+                var tok = Peek();
+                if (tok.Text is null && tok.Sym == '\0') throw GatedCopyExactlyOneError();
+                pos++;
+                if (tok.Sym == '(') depth++;
+                else if (tok.Sym == ')') depth--;
+                else if (tok.Text is { } word && !tok.Quoted)
+                {
+                    if (previousWord is not null &&
+                        string.Equals(previousWord, "FORMAT", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(word, "binary", StringComparison.OrdinalIgnoreCase))
+                        formatBinary = true;
+                    previousWord = word;
+                }
+                else if (tok.Sym != '\0') previousWord = null;
+            }
+        }
+        else
+        {
+            // Legacy option items, in grammar order-insensitive
+            // sequence (copy_opt_item): BINARY sets binary format;
+            // CSV selects csv format (not binary). String arguments
+            // are single 'S' tokens from the tokenizer.
+            void TakeOptionString(bool allowAs)
+            {
+                if (allowAs && IsWord("AS")) pos++;
+                if (Peek().Sym != 'S') throw GatedCopyExactlyOneError();
+                pos++;
+            }
+            for (;;)
+            {
+                if (IsWord("BINARY")) { formatBinary = true; pos++; }
+                else if (IsWord("CSV") || IsWord("FREEZE") || IsWord("HEADER")) pos++;
+                else if (IsWord("DELIMITER") || IsWord("NULL") ||
+                         IsWord("QUOTE") || IsWord("ESCAPE"))
+                {
+                    pos++;
+                    TakeOptionString(allowAs: true);
+                }
+                else if (IsWord("ENCODING"))
+                {
+                    pos++;
+                    TakeOptionString(allowAs: false);
+                }
+                else if (IsWord("FORCE"))
+                {
+                    pos++;
+                    if (IsWord("QUOTE")) pos++;
+                    else if (IsWord("NOT"))
+                    {
+                        pos++;
+                        if (!IsWord("NULL")) throw GatedCopyExactlyOneError();
+                        pos++;
+                    }
+                    else if (IsWord("NULL")) pos++;
+                    else throw GatedCopyExactlyOneError();
+                    if (Peek().Sym == '*') pos++;
+                    else
+                    {
+                        _ = TakeIdent();
+                        while (Peek().Sym == ',')
+                        {
+                            pos++;
+                            _ = TakeIdent();
+                        }
+                    }
+                }
+                else break;
+            }
+        }
+        if (Peek().Sym == ';') pos++;
+        if (pos != tokens.Count) throw GatedCopyExactlyOneError();
+        return new GatedCopyParse(from, subquery, qualified.ToArray(), columns?.ToArray(), formatBinary);
     }
 
     // Minimal COPY-statement tokenizer: words, quoted identifiers,

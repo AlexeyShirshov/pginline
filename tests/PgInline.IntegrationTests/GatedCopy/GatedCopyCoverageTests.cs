@@ -569,6 +569,59 @@ public sealed class GatedCopyCoverageTests(EngineFixture fixture) : EngineTestBa
         AssertSameDbGatedLifetimeSync(probe, "after PgInline sync COPY TO raw binary");
     }
 
+    // Valid PG 17 option spellings the gated guard must accept (the
+    // embedded backend accepts all of them via the parsed CopyStmt):
+    // WITH before the parenthesized list, and the legacy trailing
+    // BINARY keyword without WITH. The pure shape parse (including
+    // unquoted-identifier folding and the WITH BINARY spelling) is
+    // covered without an engine by GatedCopyParseTests in
+    // PgInline.Tests; these live facts prove the gated transport
+    // reaches and completes the transfer for the WITH forms. The
+    // mixed-case table spelling below is unquoted, so PostgreSQL
+    // folds it to the stored lower-case name.
+    [Fact]
+    public void PgInlineSyncCopyBinaryWithUnquotedMixedCase_Gated_TransfersCorrectRows()
+    {
+        RequireGate(nameof(PgInlineSyncCopyBinaryWithUnquotedMixedCase_Gated_TransfersCorrectRows));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var table = CreateSmallTable();
+        var mixedTable = table.ToUpperInvariant();
+        using var probe = Db.OpenSession();
+        AssertSameDbGatedLifetimeSync(probe, "before PgInline sync COPY FROM raw binary WITH");
+
+        var rows = TextBinaryRows.Select(row =>
+            new[] { PgParameter.Int32(row.Id), PgParameter.Text(row.Label) });
+        var result = Db.CopyBinary(
+            $"COPY {mixedTable} (Id, Label) FROM STDIN WITH (FORMAT binary)",
+            [(uint)PgType.Int32, (uint)PgType.Text], rows, new PgCommandOptions(timeout.Token));
+        AssertCopyResult(result, 3, PgFormat.Binary, BuildBinaryCopy(TextBinaryRows).Length);
+        AssertSameDbGatedLifetimeSync(probe, "after PgInline sync COPY FROM raw binary WITH");
+        AssertIdLabelRows(Db.Query($"SELECT id, label FROM {table} ORDER BY id"), TextBinaryRows);
+    }
+
+    [Fact]
+    public void PgInlineSyncCopyFromRawBinaryTrailingBinary_Gated_TransfersCorrectRows()
+    {
+        RequireGate(nameof(PgInlineSyncCopyFromRawBinaryTrailingBinary_Gated_TransfersCorrectRows));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var table = CreateSmallTable();
+        using var probe = Db.OpenSession();
+        AssertSameDbGatedLifetimeSync(probe, "before PgInline sync COPY FROM raw binary trailing BINARY");
+
+        var inputBytes = BuildBinaryCopy(TextBinaryRows);
+        PgCopyResult result;
+        using (var source = new MemoryStream(inputBytes))
+        {
+            result = Db.CopyFrom(
+                $"COPY {table} FROM STDIN BINARY",
+                source, new PgCommandOptions(timeout.Token));
+        }
+
+        AssertCopyResult(result, 3, PgFormat.Binary, inputBytes.Length);
+        AssertSameDbGatedLifetimeSync(probe, "after PgInline sync COPY FROM raw binary trailing BINARY");
+        AssertIdLabelRows(Db.Query($"SELECT id, label FROM {table} ORDER BY id"), TextBinaryRows);
+    }
+
     [Fact]
     public async Task PgInlineAsyncCopyFromText_Gated_TransfersCorrectRows_I100_1_I100_2()
     {
