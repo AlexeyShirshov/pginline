@@ -357,6 +357,28 @@ static int staged_register(void *handle)
 }
 
 char *dlerror(void) { return error_text[0] ? error_text : NULL; }
+
+/* Preserve the caller-visible process error mode across a real OS load.
+ * Upstream win32dlopen (removed from the private archive) sets an
+ * absolute SEM_FAILCRITICALERRORS|SEM_NOOPENFILEERRORBOX (0x8001)
+ * around LoadLibrary and restores the previous mode afterwards, which
+ * transiently clears the caller's SEM_NOGPFAULTERRORBOX bit; a load
+ * performed here without any dance instead exposes CRT-init-at-load
+ * clearing of that bit process-wide until the isolation scope ends.
+ * Capture the caller mode, add only the popup-suppression bits for the
+ * duration of the load (never clear a caller bit), and restore the
+ * captured mode exactly. */
+static UINT load_error_mode_begin(void)
+{
+    UINT previous = GetErrorMode();
+    SetErrorMode(previous | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    return previous;
+}
+static void load_error_mode_end(UINT previous)
+{
+    SetErrorMode(previous);
+}
+
 void *dlopen(const char *file,int mode)
 {
     (void)mode;
@@ -378,7 +400,9 @@ void *dlopen(const char *file,int mode)
         return &vector_handle;
     }
     if (!strcmp(base,"plpgsql") || !strcmp(base,"plpgsql.dll")) {
+        UINT previous = load_error_mode_begin();
         void *handle = pgl_ext_dlopen(file);
+        load_error_mode_end(previous);
         if (!handle) snprintf(error_text,sizeof(error_text),"PgInline Windows: static PL/pgSQL registry missing");
         else error_text[0] = 0;
         return handle;
@@ -386,13 +410,17 @@ void *dlopen(const char *file,int mode)
     wchar_t *canonical = staged_canonical(file);
     if (canonical) {
         /* Load exactly the identity-checked canonical file. */
+        UINT previous = load_error_mode_begin();
         HMODULE module = LoadLibraryW(canonical);
-        free(canonical);
         if (module && staged_register((void *)module) == 0) {
+            load_error_mode_end(previous);
+            free(canonical);
             error_text[0] = 0;
             return (void *)module;
         }
         if (module) FreeLibrary(module);
+        load_error_mode_end(previous);
+        free(canonical);
         snprintf(error_text,sizeof(error_text),"PgInline Windows: staged library failed to load");
         return NULL;
     }

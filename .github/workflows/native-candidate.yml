@@ -155,6 +155,7 @@ jobs:
             artifacts/pginline-smoke.*/*.trace
             artifacts/pginline-smoke.*/*.log
             TestResults/*.cobertura.*.xml
+            TestResults/*.trx
             ${{ runner.temp }}/pginline-candidate/*.nupkg
           if-no-files-found: warn
 

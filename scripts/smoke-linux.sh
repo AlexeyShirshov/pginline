@@ -36,7 +36,7 @@ python3 "$root/scripts/audit-bootstrap-source.py" "$build/pglite-rs/postgres-pgl
 
 fixture="$(mktemp -d "$root/artifacts/pginline-smoke.XXXXXX")"
 # Keep the fixture/logs on failure for diagnosis. Remove test data after success.
-trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/native-bad-startup" "$fixture/abi-smoke"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
+trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$fixture/data" "$fixture/managed" "$fixture/host-control" "$fixture/host-write" "$fixture/host-read" "$fixture/bad-startup" "$fixture/fatal-data" "$fixture/native-bad-startup" "$fixture/abi-smoke" "$fixture/spawn-child-env-test"; else echo "Failure evidence: $fixture" >&2; fi' EXIT
 
 ## The cluster does NOT exist yet: the traced managed Open must initialize it.
 ## Build-time seed creation is separate from application execution.
@@ -92,6 +92,10 @@ echo "PASS: linux-native-regular-stdout"
 "$fixture/abi-smoke" fatal "$fixture/fatal-data" "$runtime"
 "$fixture/abi-smoke" startup "$fixture/native-bad-startup" "$runtime"
 
+gcc -std=c11 -Wall -Wextra -Werror -I "$root/native/src" \
+    "$root/tests/native/spawn_child_env_test.c" -o "$fixture/spawn-child-env-test"
+"$fixture/spawn-child-env-test"
+
 # Issue #91 Linux CI wiring (F-A4-CIWIRE-04): build the test-only consumer
 # extension fixture against the pinned headers of this same source build,
 # linked against the staged provider, and point the integration tests at
@@ -104,7 +108,13 @@ bash "$root/tests/native/consumer_fixture/build-linux.sh" \
     "$build/bridge" "$consumer_fixture"
 export PGINLINE_CONSUMER_FIXTURE_DIR="$consumer_fixture"
 
-dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
+PGINLINE_SPAWN_CHILD_PROTOTYPE=1 ISSUE98_BASELINE_TIMELINE_FILE="$fixture/issue98-baseline-timeline.log" \
+    dotnet test "$root/tests/PgInline.IntegrationTests/PgInline.IntegrationTests.csproj" -c Release \
+    --report-xunit-trx --report-xunit-trx-filename PgInline.IntegrationTests.trx \
+    -- --coverlet --coverlet-output-format cobertura --coverlet-file-prefix PgInline.IntegrationTests
+if [[ -f "$fixture/issue98-baseline-timeline.log" ]]; then
+    cat "$fixture/issue98-baseline-timeline.log"
+fi
 echo "PASS: integration-tests"
 
 echo "PASS: linux-native-rid"

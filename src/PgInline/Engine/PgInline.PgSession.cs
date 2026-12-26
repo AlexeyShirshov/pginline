@@ -21,9 +21,11 @@ internal interface IPreparedStatementOwner
 }
 
 /// <summary>Transport seam under <see cref="PgSession"/> (#88 S5).
-/// Production traffic goes through the engine's FIFO dispatcher to the
-/// gated native child-transport pool (S4); unit tests substitute a fake
-/// (internal only, never public surface) so session admission,
+/// Production buffered traffic runs per-session (see
+/// <see cref="PgInline.SessionTransport"/>, #98 S2) against the gated
+/// native child-transport pool (S4) while streaming/COPY producer
+/// jobs keep the engine's FIFO dispatcher; unit tests substitute a
+/// fake (internal only, never public surface) so session admission,
 /// transaction-state attribution and reservations are proved at the
 /// managed level without a live socket or engine.</summary>
 internal interface ISessionTransport
@@ -76,13 +78,18 @@ public sealed partial class PgInline
 
     Task IPreparedStatementOwner.ClosePreparedAsync(string name) => ClosePreparedAsync(name);
 
-    /// <summary>Production session transport: FIFO dispatch on the
-    /// owning engine, then the handle-parameterized native paths.
-    /// Execution stays serialized by the one dispatcher — session
-    /// reservations are admission control, not parallelism.</summary>
+    /// <summary>Production session transport (#98 S2): buffered
+    /// exchanges are serialized per session by this transport's own
+    /// gate (one transport instance per <see cref="PgSession"/>), so
+    /// commands on one session keep submission order while different
+    /// gated sessions execute concurrently against their own native
+    /// connections. The default session is untouched and keeps the
+    /// engine FIFO dispatcher. Streaming/COPY producer jobs still run
+    /// on that dispatcher, as before.</summary>
     private sealed class SessionTransport : ISessionTransport
     {
         private readonly PgInline _owner;
+        private readonly SemaphoreSlim _exchangeGate = new(1, 1);
 
         internal SessionTransport(PgInline owner) => _owner = owner;
 
@@ -105,13 +112,38 @@ public sealed partial class PgInline
             finally { NativeMethods.Free(output.Data); }
         }
 
-        public Task<WireReply> ExchangeAsync(SessionHandle handle, byte[] packet, ReplyKind kind,
+        public async Task<WireReply> ExchangeAsync(SessionHandle handle, byte[] packet, ReplyKind kind,
             PgCommandOptions options, Action<PgTransactionState> stateSink)
-            => _owner._dispatch.Enqueue(() =>
+        {
+            // Per-session FIFO (#98 S2): waiters queue here in
+            // submission order; cancellation while queued completes
+            // without executing (the old dispatcher semantics), and
+            // cancellation while running goes through Exchange's
+            // CommandControl to this session's own native cancel.
+            // The blocking native call itself runs on a threadpool
+            // thread, never on the async caller's thread.
+            _owner.EnterGatedExchange();
+            try
             {
-                _owner.EnsureUsable();
-                return _owner.Exchange(packet, kind, options, batchMember: false, handle, stateSink);
-            }, options.CancellationToken);
+                await _exchangeGate.WaitAsync(options.CancellationToken).ConfigureAwait(false);
+                try
+                {
+                    return await Task.Run(() =>
+                    {
+                        _owner.EnsureUsable();
+                        return _owner.Exchange(packet, kind, options, batchMember: false, handle, stateSink);
+                    }, options.CancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _exchangeGate.Release();
+                }
+            }
+            finally
+            {
+                _owner.ExitGatedExchange();
+            }
+        }
 
         public Task<PgRowReader> OpenReaderAsync(SessionHandle handle, byte[] packet, PgCommandOptions options,
             IReaderOwner owner, Action<PgTransactionState> stateSink)
@@ -149,9 +181,10 @@ public sealed partial class PgInline
 /// own managed transaction state on top of the gated child transport:
 /// beginning/committing/rolling back here never changes another
 /// session's managed state, and a streaming reader or COPY reserves
-/// only this session. Execution itself still runs serialized through
-/// the engine's single FIFO dispatcher — a reservation is admission
-/// control, not parallel execution.</summary>
+/// only this session. Buffered execution is serialized per session
+/// (submission order on this session's own connection) and runs
+/// concurrently across sessions (#98 S2); streaming/COPY producer
+/// jobs still run on the engine's FIFO dispatcher.</summary>
 /// <remarks>Without the child transport gate
 /// (`PGINLINE_SPAWN_CHILD_PROTOTYPE=1`) every native-bound operation
 /// is rejected explicitly before any native call; there is no silent
@@ -400,8 +433,9 @@ public sealed class PgSession : IDisposable, IAsyncDisposable, IReaderOwner, IPr
     /// <summary>Open a streaming reader on this session. The reader
     /// reserves only this session until consumed or disposed; a
     /// second reservation on the same session is rejected, other
-    /// sessions stay usable (execution still serializes on the FIFO
-    /// dispatcher — reservation is not parallelism).</summary>
+    /// sessions stay usable and their buffered commands run
+    /// concurrently (#98 S2); the streaming producer itself still
+    /// runs on the FIFO dispatcher.</summary>
     public Task<PgRowReader> OpenReaderAsync(string sql, CancellationToken cancellationToken = default) =>
         OpenReaderPacketAsync(WireRequest.Simple(sql), new PgCommandOptions(cancellationToken));
 
